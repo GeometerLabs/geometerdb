@@ -592,6 +592,7 @@ dependencies = [
  "geometerdb-index",
  "geometerdb-sql",
  "geometerdb-storage",
+ "geometerdb-verify",
  "hex",
  "hkdf",
  "parking_lot",

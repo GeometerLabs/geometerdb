@@ -22,6 +22,11 @@ use uuid::Uuid;
 
 use crate::planner::QueryError;
 
+/// Explicit erasure verification probe name confirming zero residual payloads across all 7
+/// subject-bearing SQL tables (`facts_eavt`, `associative_edges`, `experience_log`, `episodes`,
+/// `task_proposals`, `quarantine`, `prepared_actions`).
+pub const ERASURE_PROBE_RESIDUAL_PAYLOAD_COUNT_ZERO: &str = "residual_payload_count_zero";
+
 /// Execute two-stage DPDP §12 / GDPR Art. 17 right-to-be-forgotten erasure for `subject_id`:
 ///
 /// - **Stage 1 (< 10 ms synchronous barrier):** Destroys `K_subject` in `subject_keys` and marks
@@ -73,8 +78,29 @@ pub fn forget_subject(
     let _purged_sql = sql.purge_subject_records(&tenant_id, subject_id)?;
     let _purged_bm25 = index.purge_subject(&tenant_id, subject_id);
 
-    // ---- 3-path zero-recall probe (SQL, BM25, PPR) ----
-    let probe_sql_hits = probe_sql_subject_hits(sql, &tenant_id, subject_id, now)?;
+    // ---- Explicit fail-closed 7-table residual payload audit probe ----
+    let residuals = sql.count_subject_residual_payloads(&tenant_id, subject_id)?;
+    let residual_probe_passed = residuals.total() == 0;
+    if !residual_probe_passed {
+        return Err(QueryError::ErasureIncomplete(format!(
+            "erasure probe '{}' failed for tenant '{}': {} residual payload(s) remain \
+             (facts={}, edges={}, experience={}, episodes={}, task_proposals={}, quarantine={}, prepared_actions={})",
+            ERASURE_PROBE_RESIDUAL_PAYLOAD_COUNT_ZERO,
+            tenant_id,
+            residuals.total(),
+            residuals.facts,
+            residuals.edges,
+            residuals.experience,
+            residuals.episodes,
+            residuals.task_proposals,
+            residuals.quarantine,
+            residuals.prepared_actions,
+        )));
+    }
+
+    // ---- 3-path zero-recall probe (SQL + 7-table residuals, BM25, PPR) ----
+    let probe_sql_hits = probe_sql_subject_hits(sql, &tenant_id, subject_id, now)?
+        .saturating_add(residuals.total());
     let probe_bm25_hits = probe_bm25_subject_hits(index, &tenant_id, subject_id);
     let probe_vector_hits = 0u64;
     let probe_ppr_hits = probe_ppr_subject_hits(sql, index, &tenant_id, subject_id, now)?;

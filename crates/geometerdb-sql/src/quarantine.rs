@@ -272,13 +272,14 @@ pub fn promote_quarantine_item(
     let canonical_val = to_jcs_bytes(&spec.value)
         .map_err(|e| StoreError::InvalidData(format!("value JCS canonicalization failed: {e}")))?;
 
+    let subject_id = spec.subject_id.or_else(|| item.subject_id.clone());
     let fact_digest = compute_fact_digest(
         tenant_id.as_bytes(),
         &fact_id,
         EpistemicPlane::World,
         &spec.predicate,
         AuthorityTier::HumanApproved,
-        spec.subject_id.as_deref(),
+        subject_id.as_deref(),
         &canonical_val,
         valid_from,
         valid_to,
@@ -295,7 +296,7 @@ pub fn promote_quarantine_item(
         value_cipher: None,
         authority_tier: AuthorityTier::HumanApproved,
         sensitivity: spec.sensitivity,
-        subject_id: spec.subject_id,
+        subject_id,
         branch_prefix_hex,
         episode_id: spec.episode_id,
         episode_sha256: item.episode_sha256.clone(),
@@ -309,6 +310,7 @@ pub fn promote_quarantine_item(
         superseded_at: INFINITY_TS,
         fact_digest,
         erased: false,
+        search_text: None,
     };
 
     insert_fact_with_conn(&tx, &promoted_fact)?;

@@ -3,10 +3,58 @@
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 
 use crate::acl::Sensitivity;
 use crate::authority::AuthorityTier;
 use crate::epistemic::EpistemicPlane;
+
+const PROPOSAL_FACT_ID_DOMAIN: &[u8] = b"geometerdb-proposal-fact/1\0";
+const PROPOSAL_QUARANTINE_ID_DOMAIN: &[u8] = b"geometerdb-proposal-quarantine/1\0";
+
+fn derive_scoped_proposal_id(
+    domain: &[u8],
+    prefix: &str,
+    tenant_id: &str,
+    task_id: &str,
+    proposal_id: &str,
+) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(domain);
+    hasher.update(tenant_id.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(task_id.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(proposal_id.as_bytes());
+    let digest_hex = hex::encode(hasher.finalize().as_slice());
+    format!("{prefix}{}", &digest_hex[..24])
+}
+
+/// Deterministically derive an idempotent fact ID for an accepted task proposal.
+///
+/// Format: `"fact_p_" + first 24 lowercase hex chars of SHA-256("geometerdb-proposal-fact/1\0" || tenant_id || "\0" || task_id || "\0" || proposal_id)`.
+pub fn derive_proposal_fact_id(tenant_id: &str, task_id: &str, proposal_id: &str) -> String {
+    derive_scoped_proposal_id(
+        PROPOSAL_FACT_ID_DOMAIN,
+        "fact_p_",
+        tenant_id,
+        task_id,
+        proposal_id,
+    )
+}
+
+/// Deterministically derive an idempotent quarantine ID for a quarantined task proposal.
+///
+/// Format: `"q_p_" + first 24 lowercase hex chars of SHA-256("geometerdb-proposal-quarantine/1\0" || tenant_id || "\0" || task_id || "\0" || proposal_id)`.
+pub fn derive_proposal_quarantine_id(tenant_id: &str, task_id: &str, proposal_id: &str) -> String {
+    derive_scoped_proposal_id(
+        PROPOSAL_QUARANTINE_ID_DOMAIN,
+        "q_p_",
+        tenant_id,
+        task_id,
+        proposal_id,
+    )
+}
 
 /// Lifecycle state of an agent task collecting proposed writes prior to re-validated merge.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -323,5 +371,47 @@ mod tests {
         );
         assert_eq!(TaskStatus::Open.as_str(), "open");
         assert_eq!(MergeDisposition::Quarantined.as_str(), "quarantined");
+    }
+
+    #[test]
+    fn derive_proposal_ids_are_deterministic_and_scoped() {
+        let f1 = derive_proposal_fact_id("t_acme", "task_01", "prop_01");
+        let f1_repeat = derive_proposal_fact_id("t_acme", "task_01", "prop_01");
+        assert_eq!(f1, f1_repeat);
+        assert!(f1.starts_with("fact_p_"));
+        assert_eq!(f1.len(), "fact_p_".len() + 24);
+        assert!(f1["fact_p_".len()..]
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)));
+
+        let q1 = derive_proposal_quarantine_id("t_acme", "task_01", "prop_01");
+        let q1_repeat = derive_proposal_quarantine_id("t_acme", "task_01", "prop_01");
+        assert_eq!(q1, q1_repeat);
+        assert!(q1.starts_with("q_p_"));
+        assert_eq!(q1.len(), "q_p_".len() + 24);
+        assert!(q1["q_p_".len()..]
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)));
+
+        // Domain separation between fact and quarantine IDs for the same triple
+        assert_ne!(&f1["fact_p_".len()..], &q1["q_p_".len()..]);
+
+        // Cross-tenant, cross-task, and cross-proposal uniqueness
+        assert_ne!(f1, derive_proposal_fact_id("t_other", "task_01", "prop_01"));
+        assert_ne!(f1, derive_proposal_fact_id("t_acme", "task_02", "prop_01"));
+        assert_ne!(f1, derive_proposal_fact_id("t_acme", "task_01", "prop_02"));
+
+        assert_ne!(
+            q1,
+            derive_proposal_quarantine_id("t_other", "task_01", "prop_01")
+        );
+        assert_ne!(
+            q1,
+            derive_proposal_quarantine_id("t_acme", "task_02", "prop_01")
+        );
+        assert_ne!(
+            q1,
+            derive_proposal_quarantine_id("t_acme", "task_01", "prop_02")
+        );
     }
 }

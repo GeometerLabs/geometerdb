@@ -18,8 +18,7 @@ use geometerdb_core::snapshot::compute_fact_digest;
 use geometerdb_core::taxonomy::{PrefixCode, TaxonomyNodeInput, TaxonomySkeleton};
 use geometerdb_query::GeometerDb;
 use geometerdb_sql::{
-    GeometerSqlStore, StoredAclGrant, StoredEdge, StoredEntity, StoredEpisode, StoredFact,
-    StoredTaxonomy,
+    StoredAclGrant, StoredEdge, StoredEntity, StoredEpisode, StoredFact, StoredTaxonomy,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -242,6 +241,7 @@ pub fn make_stored_fact(
         superseded_at: INFINITY_TS,
         fact_digest,
         erased: false,
+        search_text: None,
     }
 }
 

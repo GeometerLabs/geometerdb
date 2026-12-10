@@ -15,10 +15,10 @@ pub use types::{
     ActionOutcome, ActionPrecondition, ActionReceipt, ActionReceiptPayload,
     ConditionalWriteSupport, ContextReceipt, ContextReceiptPayload, ErasureReceipt,
     ErasureReceiptPayload, ReceiptFactEntry, SnapshotManifest, SnapshotManifestPayload,
-    TermsAcceptancePayload, TermsAcceptanceReceipt, VerificationReport, VerificationResult,
-    VerifyStatus, ATTEST_DOMAIN_PREFIX, KIND_ACTION_RECEIPT, KIND_CONTEXT_RECEIPT,
-    KIND_ERASURE_RECEIPT, KIND_RECEIPT_CHAIN, KIND_SNAPSHOT_MANIFEST, KIND_TERMS_ACCEPTANCE,
-    PRIVACY_MODE_STANDARD_VPC, SCHEMA_VERSION,
+    TermsAcceptancePayload, TermsAcceptanceReceipt, ValidityScope, VerificationReport,
+    VerificationResult, VerifyStatus, ATTEST_DOMAIN_PREFIX, INFINITY_TS, KIND_ACTION_RECEIPT,
+    KIND_CONTEXT_RECEIPT, KIND_ERASURE_RECEIPT, KIND_RECEIPT_CHAIN, KIND_SNAPSHOT_MANIFEST,
+    KIND_TERMS_ACCEPTANCE, PRIVACY_MODE_STANDARD_VPC, SCHEMA_VERSION,
 };
 pub use verify::{
     receipt_chain_hash, receipt_chain_hash_from_value, signing_preimage,

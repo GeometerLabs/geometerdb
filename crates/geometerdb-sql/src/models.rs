@@ -2,7 +2,7 @@
 // Architectural layer: crates/geometerdb-sql (data models & error definitions).
 
 use geometerdb_core::acl::{BranchGrant, GrantEffect, Operation, Role, Sensitivity};
-use geometerdb_core::action::{ActionOutcome, ConditionalWriteSupport};
+use geometerdb_core::action::{ActionOutcome, ActionPrecondition, ConditionalWriteSupport};
 use geometerdb_core::authority::AuthorityTier;
 use geometerdb_core::bitemporal::{BitemporalError, BitemporalWindow};
 use geometerdb_core::epistemic::EpistemicPlane;
@@ -127,6 +127,8 @@ pub struct StoredFact {
     pub superseded_at: i64,
     pub fact_digest: String,
     pub erased: bool,
+    #[serde(default)]
+    pub search_text: Option<String>,
 }
 
 impl StoredFact {
@@ -295,6 +297,10 @@ pub struct QuarantineItem {
     pub decided_at: Option<i64>,
     pub decided_by: Option<String>,
     pub decision_note: Option<String>,
+    #[serde(default)]
+    pub subject_id: Option<String>,
+    #[serde(default)]
+    pub erased: bool,
 }
 
 /// Lifecycle status of a per-subject cryptographic key epoch (`subject_keys.status`).
@@ -619,6 +625,130 @@ pub struct StoredTaskProposal {
     pub disposition: MergeDisposition,
     pub reason_code: Option<String>,
     pub created_at: i64,
+    #[serde(default)]
+    pub created_fact_id: Option<String>,
+    #[serde(default)]
+    pub quarantine_id: Option<String>,
+    #[serde(default)]
+    pub erased: bool,
+}
+
+/// Lifecycle state of a durable prepared action (`prepared_actions.status`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PreparedActionStatus {
+    Prepared,
+    Committed,
+    Aborted,
+    Reconciling,
+    Erased,
+}
+
+impl PreparedActionStatus {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Prepared => "prepared",
+            Self::Committed => "committed",
+            Self::Aborted => "aborted",
+            Self::Reconciling => "reconciling",
+            Self::Erased => "erased",
+        }
+    }
+
+    pub fn parse(s: &str) -> Result<Self, StoreError> {
+        match s {
+            "prepared" => Ok(Self::Prepared),
+            "committed" => Ok(Self::Committed),
+            "aborted" => Ok(Self::Aborted),
+            "reconciling" => Ok(Self::Reconciling),
+            "erased" => Ok(Self::Erased),
+            other => Err(StoreError::InvalidData(format!(
+                "invalid prepared_action status '{other}'"
+            ))),
+        }
+    }
+}
+
+/// Durable prepared-action record (`prepared_actions` table).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StoredPreparedAction {
+    pub tenant_id: String,
+    pub prepared_action_id: String,
+    pub idempotency_key: String,
+    pub principal_id: String,
+    pub delegated_subject_id: Option<String>,
+    pub action_kind: String,
+    pub target_entity_ids: Vec<String>,
+    pub args_digest: Option<String>,
+    pub context_receipt_id: String,
+    pub context_receipt_hash: String,
+    pub context_envelope_json: Option<String>,
+    pub acl_revision_prepared: u64,
+    pub taxonomy_snapshot_id: String,
+    pub memory_snapshot_id: String,
+    pub preconditions: Vec<ActionPrecondition>,
+    pub valid_until_ms: i64,
+    pub source_enforcement_mode: ConditionalWriteSupport,
+    pub status: PreparedActionStatus,
+    pub action_receipt_id: Option<String>,
+    pub created_at_ms: i64,
+    pub finalized_at_ms: Option<i64>,
+}
+
+/// Outcome of an atomic action commit transaction (`commit_action_atomic`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ActionCommitTxOutcome {
+    CommittedNew(StoredActionCommit),
+    AlreadyFinalized(StoredActionCommit),
+}
+
+/// Per-proposal write specification executed atomically inside `merge_task_atomic`.
+#[derive(Debug, Clone)]
+pub struct TaskMergeItemWrite {
+    pub proposal_id: String,
+    pub disposition: MergeDisposition,
+    pub reason_code: String,
+    pub fact_to_insert: Option<StoredFact>,
+    pub quarantine_to_insert: Option<QuarantineItem>,
+}
+
+/// Counts of un-erased residual payloads for a subject across all 7 subject-bearing tables.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SubjectResidualCounts {
+    pub facts: u64,
+    pub edges: u64,
+    pub experience: u64,
+    pub episodes: u64,
+    pub task_proposals: u64,
+    pub quarantine: u64,
+    pub prepared_actions: u64,
+}
+
+impl SubjectResidualCounts {
+    /// Total un-erased payload count across all 7 subject-bearing tables.
+    pub fn total(&self) -> u64 {
+        self.facts
+            + self.edges
+            + self.experience
+            + self.episodes
+            + self.task_proposals
+            + self.quarantine
+            + self.prepared_actions
+    }
+}
+
+/// Safely inspect a parsed JSON value for any `"subject_id"` field matching `subject_id`.
+pub(crate) fn json_contains_subject_id(value: &Value, subject_id: &str) -> bool {
+    match value {
+        Value::Object(map) => {
+            if map.get("subject_id").and_then(Value::as_str) == Some(subject_id) {
+                return true;
+            }
+            map.values().any(|v| json_contains_subject_id(v, subject_id))
+        }
+        Value::Array(arr) => arr.iter().any(|v| json_contains_subject_id(v, subject_id)),
+        _ => false,
+    }
 }
 
 pub(crate) fn conditional_write_as_str(m: ConditionalWriteSupport) -> &'static str {
@@ -647,6 +777,7 @@ pub(crate) fn action_outcome_as_str(o: ActionOutcome) -> &'static str {
         ActionOutcome::AbortedRevokedAcl => "aborted_revoked_acl",
         ActionOutcome::AbortedExpired => "aborted_expired",
         ActionOutcome::CommittedUnconditionalWarning => "committed_unconditional_warning",
+        ActionOutcome::AwaitingReconciliation => "awaiting_reconciliation",
     }
 }
 
@@ -657,6 +788,7 @@ pub(crate) fn action_outcome_from_str(s: &str) -> Result<ActionOutcome, StoreErr
         "aborted_revoked_acl" => Ok(ActionOutcome::AbortedRevokedAcl),
         "aborted_expired" => Ok(ActionOutcome::AbortedExpired),
         "committed_unconditional_warning" => Ok(ActionOutcome::CommittedUnconditionalWarning),
+        "awaiting_reconciliation" => Ok(ActionOutcome::AwaitingReconciliation),
         other => Err(StoreError::InvalidData(format!(
             "invalid action outcome '{other}'"
         ))),

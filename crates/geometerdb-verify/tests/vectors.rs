@@ -15,8 +15,8 @@ use geometerdb_verify::{
     ActionOutcome, ActionPrecondition, ActionReceipt, ActionReceiptPayload,
     ConditionalWriteSupport, ContextReceipt, ContextReceiptPayload, ErasureReceipt,
     ErasureReceiptPayload, ReceiptFactEntry, SnapshotManifest, SnapshotManifestPayload,
-    VerifyStatus, KIND_ACTION_RECEIPT, KIND_CONTEXT_RECEIPT, KIND_ERASURE_RECEIPT,
-    KIND_SNAPSHOT_MANIFEST, PRIVACY_MODE_STANDARD_VPC, SCHEMA_VERSION,
+    ValidityScope, VerifyStatus, INFINITY_TS, KIND_ACTION_RECEIPT, KIND_CONTEXT_RECEIPT,
+    KIND_ERASURE_RECEIPT, KIND_SNAPSHOT_MANIFEST, PRIVACY_MODE_STANDARD_VPC, SCHEMA_VERSION,
 };
 
 const TEST_ED25519_SEED: [u8; 32] = [0x42u8; 32];
@@ -408,10 +408,12 @@ fn verifies_action_receipt_and_enforces_cas_honesty_and_context_binding() {
         schema_version: SCHEMA_VERSION.to_string(),
         kind: KIND_ACTION_RECEIPT.to_string(),
         receipt_id: "rcpt_act_0001".to_string(),
+        prepared_action_id: Some("prep_act_0001".to_string()),
         tenant_id: ctx.payload.tenant_id.clone(),
         principal_id: ctx.payload.principal_id.clone(),
         delegated_subject_id: ctx.payload.delegated_subject_id.clone(),
         action_kind: "issue_billing_credit".to_string(),
+        args_digest: Some(sha256_hex(b"{\"amount_minor\":5000,\"currency\":\"INR\"}")),
         target_entity_ids: vec!["ent_org_india".to_string(), "ent_policy_refund".to_string()],
         context_receipt_id: ctx.payload.receipt_id.clone(),
         context_receipt_hash: ctx_hash.clone(),
@@ -425,7 +427,9 @@ fn verifies_action_receipt_and_enforces_cas_honesty_and_context_binding() {
             entity_id: "ent_policy_refund".to_string(),
             predicate: "credit_cap_minor".to_string(),
             expected_valid_from: ctx.payload.facts[0].valid_from,
+            expected_valid_to: INFINITY_TS,
             expected_recorded_at: ctx.payload.recorded_as_of,
+            validity_scope: ValidityScope::ExecutionTime,
             external_version_token: Some("etag-v42".to_string()),
         }],
         valid_until_ms: 1765100060000,
@@ -434,6 +438,7 @@ fn verifies_action_receipt_and_enforces_cas_honesty_and_context_binding() {
         outcome: ActionOutcome::Committed,
         external_commit_ref: Some("ledger_tx_9001".to_string()),
         abort_reason: None,
+        reconciliation_note: None,
         prev_receipt_hash: Some(ctx_hash.clone()),
         privacy_mode: PRIVACY_MODE_STANDARD_VPC.to_string(),
     };
@@ -570,7 +575,7 @@ fn verifies_action_receipt_and_enforces_cas_honesty_and_context_binding() {
         .any(|f| f.contains("signature verification failed")));
 
     // 6. Non-monotonic ACL revision and expired Committed fail.
-    let mut bad_timing = base_action_payload;
+    let mut bad_timing = base_action_payload.clone();
     bad_timing.acl_revision_prepared = 10;
     bad_timing.acl_revision_committed = 9;
     bad_timing.committed_at_ms = bad_timing.valid_until_ms + 1;
@@ -590,4 +595,103 @@ fn verifies_action_receipt_and_enforces_cas_honesty_and_context_binding() {
         .failures
         .iter()
         .any(|f| f.contains("exceeds preparation TTL")));
+
+    // 7. AwaitingReconciliation (e.g. local TTL/ACL failure after external commit) passes verification
+    //    AND emits the explicit `action_outcome_awaiting_external_reconciliation` boundary.
+    let mut reconciliation_payload = base_action_payload.clone();
+    reconciliation_payload.outcome = ActionOutcome::AwaitingReconciliation;
+    reconciliation_payload.acl_revision_committed = 8;
+    reconciliation_payload.committed_at_ms = reconciliation_payload.valid_until_ms + 500;
+    reconciliation_payload.abort_reason =
+        Some("ACL revision changed after external commit".to_string());
+    reconciliation_payload.reconciliation_note = Some(
+        "local_precondition_failed_after_external_commit_requires_reconciliation".to_string(),
+    );
+    reconciliation_payload.preconditions[0].validity_scope = ValidityScope::CaseTime;
+    let (pk, sig) = sign_payload(&sk, &reconciliation_payload);
+    let reconciliation_receipt = ActionReceipt {
+        payload: reconciliation_payload,
+        signer_public_key_hex: pk,
+        signature_hex: sig,
+    };
+    let rec_report = verify_action_receipt(&reconciliation_receipt, Some(&ctx));
+    assert_eq!(
+        rec_report.status,
+        VerifyStatus::ProvedForModel,
+        "failures: {:?}",
+        rec_report.failures
+    );
+    assert!(rec_report
+        .checked_claims
+        .iter()
+        .any(|c| c == "args_digest_valid_sha256_hex"));
+    assert!(rec_report
+        .untested_boundaries
+        .iter()
+        .any(|b| b == "action_outcome_awaiting_external_reconciliation"));
+
+    // 8. Malformed `args_digest` (not 64-char lowercase hex) fails verification even if signed.
+    let mut bad_args_digest = base_action_payload;
+    bad_args_digest.args_digest = Some("ABCDEF".to_string());
+    let (pk, sig) = sign_payload(&sk, &bad_args_digest);
+    let bad_args_receipt = ActionReceipt {
+        payload: bad_args_digest,
+        signer_public_key_hex: pk,
+        signature_hex: sig,
+    };
+    let bad_args_report = verify_action_receipt(&bad_args_receipt, Some(&ctx));
+    assert_eq!(bad_args_report.status, VerifyStatus::Counterexample);
+    assert!(bad_args_report
+        .failures
+        .iter()
+        .any(|f| f.contains("args_digest")));
+
+    // 9. Backwards compatibility: legacy ActionReceipt JSON omitting expected_valid_to,
+    //    validity_scope, prepared_action_id, args_digest, and reconciliation_note verifies cleanly.
+    let legacy_payload_json = serde_json::json!({
+        "schema_version": SCHEMA_VERSION,
+        "kind": KIND_ACTION_RECEIPT,
+        "receipt_id": "rcpt_act_legacy_0001",
+        "tenant_id": ctx.payload.tenant_id,
+        "principal_id": ctx.payload.principal_id,
+        "delegated_subject_id": ctx.payload.delegated_subject_id,
+        "action_kind": "issue_billing_credit",
+        "target_entity_ids": ["ent_org_india"],
+        "context_receipt_id": ctx.payload.receipt_id,
+        "context_receipt_hash": ctx_hash,
+        "acl_revision_prepared": 7,
+        "acl_revision_committed": 7,
+        "taxonomy_snapshot_id": ctx.payload.taxonomy_snapshot_id,
+        "memory_snapshot_id": ctx.payload.memory_snapshot_id,
+        "preconditions": [{
+            "fact_id": ctx.payload.facts[0].fact_id,
+            "fact_digest": ctx.payload.facts[0].fact_digest,
+            "entity_id": "ent_policy_refund",
+            "predicate": "credit_cap_minor",
+            "expected_valid_from": ctx.payload.facts[0].valid_from,
+            "expected_recorded_at": ctx.payload.recorded_as_of
+        }],
+        "valid_until_ms": 1765100060000i64,
+        "committed_at_ms": 1765100005000i64,
+        "source_enforcement_mode": "enforced_cas",
+        "outcome": "committed",
+        "privacy_mode": PRIVACY_MODE_STANDARD_VPC
+    });
+    let (pk, sig) = sign_payload(&sk, &legacy_payload_json);
+    let legacy_envelope = serde_json::json!({
+        "payload": legacy_payload_json,
+        "signer_public_key_hex": pk,
+        "signature_hex": sig
+    });
+    let legacy_report = verify_action_receipt_with_context_json(
+        &serde_json::to_string(&legacy_envelope).unwrap(),
+        Some(&ctx_json),
+        Some(&pubkey),
+    );
+    assert_eq!(
+        legacy_report.status,
+        VerifyStatus::ProvedForModel,
+        "failures: {:?}",
+        legacy_report.failures
+    );
 }

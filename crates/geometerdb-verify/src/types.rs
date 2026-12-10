@@ -32,8 +32,15 @@ pub const KIND_RECEIPT_CHAIN: &str = "receipt_chain";
 /// Default open-source privacy mode identifier.
 pub const PRIVACY_MODE_STANDARD_VPC: &str = "standard-vpc";
 
+/// Open-ended timestamp sentinel representing infinity (`2^53 - 1`, IEEE-754 / RFC 8785 safe integer).
+pub const INFINITY_TS: i64 = 9_007_199_254_740_991;
+
 fn default_privacy_mode() -> String {
     PRIVACY_MODE_STANDARD_VPC.to_string()
+}
+
+fn default_infinity_ts() -> i64 {
+    INFINITY_TS
 }
 
 /// Geometer's seven-state formal verification outcome vocabulary.
@@ -158,8 +165,17 @@ pub enum ConditionalWriteSupport {
     Unknown,
 }
 
+/// Temporal validity scope for an action precondition.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ValidityScope {
+    CaseTime,
+    #[default]
+    ExecutionTime,
+}
+
 /// Recorded execution outcome of a prepared action (ADR 0003).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ActionOutcome {
     Committed,
@@ -167,6 +183,7 @@ pub enum ActionOutcome {
     AbortedRevokedAcl,
     AbortedExpired,
     CommittedUnconditionalWarning,
+    AwaitingReconciliation,
 }
 
 /// Explicit commit-time fact precondition emitted by `prepare_action` (ADR 0003).
@@ -178,7 +195,11 @@ pub struct ActionPrecondition {
     pub entity_id: String,
     pub predicate: String,
     pub expected_valid_from: i64,
+    #[serde(default = "default_infinity_ts")]
+    pub expected_valid_to: i64,
     pub expected_recorded_at: i64,
+    #[serde(default)]
+    pub validity_scope: ValidityScope,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub external_version_token: Option<String>,
 }
@@ -190,11 +211,15 @@ pub struct ActionReceiptPayload {
     pub schema_version: String,
     pub kind: String,
     pub receipt_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prepared_action_id: Option<String>,
     pub tenant_id: String,
     pub principal_id: String,
     #[serde(default)]
     pub delegated_subject_id: Option<String>,
     pub action_kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub args_digest: Option<String>,
     pub target_entity_ids: Vec<String>,
     pub context_receipt_id: String,
     pub context_receipt_hash: String,
@@ -211,6 +236,8 @@ pub struct ActionReceiptPayload {
     pub external_commit_ref: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub abort_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reconciliation_note: Option<String>,
     #[serde(default)]
     pub prev_receipt_hash: Option<String>,
     #[serde(default = "default_privacy_mode")]

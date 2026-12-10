@@ -1,6 +1,6 @@
-// Purpose: Phase 3 Task-Scoped Proposed Writes & Re-Validated Merge Engine (`open_task`,
-//          `propose_write`, `merge_task`) preventing silent `world` mutation and enforcing live
-//          ACL/delegation/snapshot re-validation (ADR 0003).
+// Purpose: Phase 3 Task-Scoped Proposed Writes & Re-Validated Atomic Merge Engine (`open_task`,
+//          `propose_write`, `merge_task`) preventing silent `world` mutation, enforcing live
+//          ACL/delegation/snapshot re-validation, and executing idempotent atomic merges (ADR 0003).
 // Architectural layer: crates/geometerdb-query (task proposal & merge adjudication layer).
 
 use std::collections::BTreeSet;
@@ -14,12 +14,13 @@ use geometerdb_core::jcs::to_jcs_bytes;
 use geometerdb_core::poison::{scan_json_value, scan_text, PoisonVerdict};
 use geometerdb_core::snapshot::compute_fact_digest;
 use geometerdb_core::task::{
-    evaluate_proposal_merge, MergeContext, MergeDisposition, ProposedDelta, TaskStatus,
+    derive_proposal_fact_id, derive_proposal_quarantine_id, evaluate_proposal_merge, MergeContext,
+    MergeDisposition, ProposedDelta, TaskStatus,
 };
 use geometerdb_index::{Bm25Doc, MultiTenantIndex};
 use geometerdb_sql::{
     GeometerSqlStore, QuarantineItem, QuarantineKind, QuarantineStatus, StoredAgentTask,
-    StoredFact, StoredTaskProposal,
+    StoredFact, StoredTaskProposal, TaskMergeItemWrite,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -191,6 +192,9 @@ pub fn propose_write(
         disposition: MergeDisposition::Pending,
         reason_code: None,
         created_at: now,
+        created_fact_id: None,
+        quarantine_id: None,
+        erased: false,
     };
 
     sql.insert_task_proposal(&proposal)?;
@@ -198,11 +202,14 @@ pub fn propose_write(
 }
 
 /// Re-validate every proposal in `task_id` against live ACL revision, delegation status,
-/// referenced fact versions, and `world` plane / guarded-predicate invariants:
+/// referenced fact versions, and `world` plane / guarded-predicate invariants, then persist
+/// the entire merge in a single atomic transaction (`merge_task_atomic`):
 ///
-/// - `Accepted` -> inserts into `facts_eavt` (strictly non-`world` plane!) and indexes into BM25.
-/// - `Quarantined` -> inserts a `QuarantineItem` preserving `episode_sha256` and spans for human
-///   Quarantine Diff review (zero mutation to `facts_eavt`).
+/// - Already-closed tasks replay idempotently from persisted `task_proposals` with zero writes.
+/// - `Accepted` -> deterministic `derive_proposal_fact_id`, inserted into `facts_eavt` (strictly
+///   non-`world` plane!) and indexed into BM25 only after atomic SQL commit succeeds.
+/// - `Quarantined` -> deterministic `derive_proposal_quarantine_id`, inserted into `quarantine`
+///   with `subject_id` and source provenance preserved (zero mutation to `facts_eavt`).
 /// - `RejectedStale` / `RejectedRevoked` -> persists disposition & reason on `task_proposals`
 ///   with zero mutation to `facts_eavt`.
 pub fn merge_task(
@@ -219,21 +226,30 @@ pub fn merge_task(
         .get_task(&tenant_id, task_id)?
         .ok_or_else(|| QueryError::NotFound(format!("task '{task_id}' not found")))?;
 
-    if task.status != TaskStatus::Open {
-        return Err(QueryError::InvalidArgument(format!(
-            "task '{}' is already '{}' and cannot be merged again",
-            task.task_id,
-            task.status.as_str()
-        )));
-    }
-
     let current_acl_revision = sql.get_acl_revision(&tenant_id)?;
     let current_snapshot_id = current_snapshot_id_or_empty(sql, &tenant_id)?;
+
+    // Idempotent replay when the task is already closed: zero additional writes.
+    if task.status != TaskStatus::Open {
+        let proposals = sql.list_task_proposals(&tenant_id, task_id)?;
+        let results = proposals_to_merge_results(proposals);
+        return Ok(TaskMergeReport {
+            task_id: task.task_id,
+            status: task.status,
+            base_snapshot_id: task.base_snapshot_id,
+            current_snapshot_id,
+            base_acl_revision: task.base_acl_revision,
+            current_acl_revision,
+            results,
+        });
+    }
+
     let erased_subjects = collect_erased_subjects(sql, index, &tenant_id)?;
     let protected_ns = ProtectedNamespaces::default_enterprise();
     let proposals = sql.list_task_proposals(&tenant_id, task_id)?;
 
-    let mut results: Vec<TaskMergeItemResult> = Vec::with_capacity(proposals.len());
+    let mut writes: Vec<TaskMergeItemWrite> = Vec::with_capacity(proposals.len());
+    let mut facts_to_index: Vec<StoredFact> = Vec::new();
 
     for prop in proposals {
         // 1. Live delegation check.
@@ -264,7 +280,10 @@ pub fn merge_task(
         // authorized agent trying to write World gets cleanly Quarantined (ERR_WORLD_WRITE_BLOCKED)
         // rather than misclassified, while a revoked/branch-denied agent gets RejectedRevoked.
         let acl_plane = if prop.plane == EpistemicPlane::World
-            && !principal.effective.allowed_planes.contains(&EpistemicPlane::World)
+            && !principal
+                .effective
+                .allowed_planes
+                .contains(&EpistemicPlane::World)
         {
             principal
                 .effective
@@ -280,7 +299,7 @@ pub fn merge_task(
             principal,
             &AclTarget {
                 tenant_id: tenant_id.clone(),
-                branch_prefix: branch_prefix.clone(),
+                branch_prefix,
                 sensitivity: prop.sensitivity,
                 plane: acl_plane,
                 subject_id: prop.subject_id.clone(),
@@ -294,16 +313,17 @@ pub fn merge_task(
                 .is_some_and(|s| erased_subjects.contains(s));
 
         // 3. Re-check every referenced fact ID for staleness (superseded, erased, or replaced).
-        let referenced_facts_unchanged =
-            check_referenced_facts_unchanged(sql, &tenant_id, &prop.referenced_fact_ids, as_of, &erased_subjects)?;
+        let referenced_facts_unchanged = check_referenced_facts_unchanged(
+            sql,
+            &tenant_id,
+            &prop.referenced_fact_ids,
+            as_of,
+            &erased_subjects,
+        )?;
 
         // 4. Check world conflict and guarded predicates.
-        let existing_world = sql.get_active_world_fact(
-            &tenant_id,
-            &prop.entity_id,
-            &prop.predicate,
-            as_of,
-        )?;
+        let existing_world =
+            sql.get_active_world_fact(&tenant_id, &prop.entity_id, &prop.predicate, as_of)?;
         let conflicts_with_world = existing_world
             .as_ref()
             .is_some_and(|w| w.value_json.as_ref() != Some(&prop.value_json));
@@ -368,32 +388,28 @@ pub fn merge_task(
                 // Hard safety fence: task merge NEVER writes directly to EpistemicPlane::World.
                 debug_assert_ne!(prop.plane, EpistemicPlane::World);
                 if prop.plane == EpistemicPlane::World {
-                    let q_id = enqueue_proposal_quarantine(
-                        sql,
+                    let q_id =
+                        derive_proposal_quarantine_id(&tenant_id, task_id, &prop.proposal_id);
+                    let q_item = build_proposal_quarantine_item(
                         &tenant_id,
+                        &q_id,
                         &prop,
                         existing_world.as_ref(),
                         "ERR_WORLD_WRITE_BLOCKED",
                         conflicts_with_world,
                         now,
-                    )?;
-                    sql.update_task_proposal_disposition(
-                        &tenant_id,
-                        &prop.proposal_id,
-                        MergeDisposition::Quarantined,
-                        Some("ERR_WORLD_WRITE_BLOCKED"),
-                    )?;
-                    results.push(TaskMergeItemResult {
+                    );
+                    writes.push(TaskMergeItemWrite {
                         proposal_id: prop.proposal_id,
                         disposition: MergeDisposition::Quarantined,
                         reason_code: "ERR_WORLD_WRITE_BLOCKED".to_string(),
-                        created_fact_id: None,
-                        quarantine_id: Some(q_id),
+                        fact_to_insert: None,
+                        quarantine_to_insert: Some(q_item),
                     });
                     continue;
                 }
 
-                let fact_id = format!("fact_{}", Uuid::new_v4().simple());
+                let fact_id = derive_proposal_fact_id(&tenant_id, task_id, &prop.proposal_id);
                 let canonical_val = to_jcs_bytes(&prop.value_json).unwrap_or_default();
                 let episodes: Vec<String> = if prop.episode_sha256.trim().is_empty() {
                     Vec::new()
@@ -415,25 +431,25 @@ pub fn merge_task(
 
                 let stored_fact = StoredFact {
                     tenant_id: tenant_id.clone(),
-                    fact_id: fact_id.clone(),
+                    fact_id,
                     plane: prop.plane,
-                    entity_id: prop.entity_id.clone(),
-                    predicate: prop.predicate.clone(),
-                    value_json: Some(prop.value_json.clone()),
+                    entity_id: prop.entity_id,
+                    predicate: prop.predicate,
+                    value_json: Some(prop.value_json),
                     value_cipher: None,
                     authority_tier: prop.authority_tier,
                     sensitivity: prop.sensitivity,
-                    subject_id: prop.subject_id.clone(),
-                    branch_prefix_hex: prop.branch_prefix_hex.clone(),
+                    subject_id: prop.subject_id,
+                    branch_prefix_hex: prop.branch_prefix_hex,
                     episode_id: None,
                     episode_sha256: if prop.episode_sha256.trim().is_empty() {
                         None
                     } else {
-                        Some(prop.episode_sha256.clone())
+                        Some(prop.episode_sha256)
                     },
                     span_start: prop.span_start.map(u64::from),
                     span_end: prop.span_end.map(u64::from),
-                    extractor_id: prop.extractor_id.clone(),
+                    extractor_id: prop.extractor_id,
                     confidence: prop.confidence,
                     valid_from: as_of,
                     valid_to: INFINITY_TS,
@@ -441,124 +457,79 @@ pub fn merge_task(
                     superseded_at: INFINITY_TS,
                     fact_digest,
                     erased: false,
+                    search_text: None,
                 };
 
-                sql.insert_fact(&stored_fact)?;
-
-                // Immediately index the accepted fact in BM25.
-                let branch_bytes = prop
-                    .branch_prefix_hex
-                    .as_deref()
-                    .and_then(|h| hex::decode(h).ok())
-                    .unwrap_or_default();
-                let lexical_text = build_lexical_text(
-                    &prop.entity_id,
-                    &prop.predicate,
-                    &prop.value_json,
-                );
-                index.upsert_bm25_doc(Bm25Doc {
-                    doc_id: fact_id.clone(),
-                    tenant_id: tenant_id.clone(),
-                    entity_id: prop.entity_id.clone(),
-                    subject_id: prop.subject_id.clone(),
-                    plane: prop.plane.as_str().to_string(),
-                    authority_tier: prop.authority_tier.rank(),
-                    branch_prefix: branch_bytes,
-                    text: lexical_text,
-                });
-
-                sql.update_task_proposal_disposition(
-                    &tenant_id,
-                    &prop.proposal_id,
-                    MergeDisposition::Accepted,
-                    Some(&reason),
-                )?;
-
-                results.push(TaskMergeItemResult {
+                facts_to_index.push(stored_fact.clone());
+                writes.push(TaskMergeItemWrite {
                     proposal_id: prop.proposal_id,
                     disposition: MergeDisposition::Accepted,
                     reason_code: reason,
-                    created_fact_id: Some(fact_id),
-                    quarantine_id: None,
+                    fact_to_insert: Some(stored_fact),
+                    quarantine_to_insert: None,
                 });
             }
             MergeDisposition::Quarantined => {
-                let q_id = enqueue_proposal_quarantine(
-                    sql,
+                let q_id = derive_proposal_quarantine_id(&tenant_id, task_id, &prop.proposal_id);
+                let q_item = build_proposal_quarantine_item(
                     &tenant_id,
+                    &q_id,
                     &prop,
                     existing_world.as_ref(),
                     &reason,
                     conflicts_with_world,
                     now,
-                )?;
-                sql.update_task_proposal_disposition(
-                    &tenant_id,
-                    &prop.proposal_id,
-                    MergeDisposition::Quarantined,
-                    Some(&reason),
-                )?;
-                results.push(TaskMergeItemResult {
+                );
+                writes.push(TaskMergeItemWrite {
                     proposal_id: prop.proposal_id,
                     disposition: MergeDisposition::Quarantined,
                     reason_code: reason,
-                    created_fact_id: None,
-                    quarantine_id: Some(q_id),
+                    fact_to_insert: None,
+                    quarantine_to_insert: Some(q_item),
                 });
             }
             MergeDisposition::RejectedStale | MergeDisposition::RejectedRevoked => {
-                sql.update_task_proposal_disposition(
-                    &tenant_id,
-                    &prop.proposal_id,
-                    disposition,
-                    Some(&reason),
-                )?;
-                results.push(TaskMergeItemResult {
+                writes.push(TaskMergeItemWrite {
                     proposal_id: prop.proposal_id,
                     disposition,
                     reason_code: reason,
-                    created_fact_id: None,
-                    quarantine_id: None,
+                    fact_to_insert: None,
+                    quarantine_to_insert: None,
                 });
             }
             MergeDisposition::Pending => {
                 // `evaluate_proposal_merge` never emits Pending; treat defensively as quarantined.
-                let q_id = enqueue_proposal_quarantine(
-                    sql,
+                let q_id = derive_proposal_quarantine_id(&tenant_id, task_id, &prop.proposal_id);
+                let q_item = build_proposal_quarantine_item(
                     &tenant_id,
+                    &q_id,
                     &prop,
                     existing_world.as_ref(),
                     "ERR_UNEXPECTED_PENDING",
                     conflicts_with_world,
                     now,
-                )?;
-                sql.update_task_proposal_disposition(
-                    &tenant_id,
-                    &prop.proposal_id,
-                    MergeDisposition::Quarantined,
-                    Some("ERR_UNEXPECTED_PENDING"),
-                )?;
-                results.push(TaskMergeItemResult {
+                );
+                writes.push(TaskMergeItemWrite {
                     proposal_id: prop.proposal_id,
                     disposition: MergeDisposition::Quarantined,
                     reason_code: "ERR_UNEXPECTED_PENDING".to_string(),
-                    created_fact_id: None,
-                    quarantine_id: Some(q_id),
+                    fact_to_insert: None,
+                    quarantine_to_insert: Some(q_item),
                 });
             }
         }
     }
 
-    let accepted_count = results
+    let accepted_count = writes
         .iter()
-        .filter(|r| r.disposition == MergeDisposition::Accepted)
+        .filter(|w| w.disposition == MergeDisposition::Accepted)
         .count();
-    let quarantined_count = results
+    let quarantined_count = writes
         .iter()
-        .filter(|r| r.disposition == MergeDisposition::Quarantined)
+        .filter(|w| w.disposition == MergeDisposition::Quarantined)
         .count();
 
-    let status = if results.is_empty() || accepted_count == results.len() {
+    let final_status = if writes.is_empty() || accepted_count == writes.len() {
         TaskStatus::Merged
     } else if accepted_count > 0 || quarantined_count > 0 {
         TaskStatus::PartiallyMerged
@@ -566,18 +537,69 @@ pub fn merge_task(
         TaskStatus::Rejected
     };
 
-    sql.update_task_status(&tenant_id, task_id, status, Some(now))?;
+    // Persist the entire task merge in ONE atomic SQL transaction.
+    let persisted_proposals =
+        sql.merge_task_atomic(&tenant_id, task_id, final_status, now, &writes)?;
+
+    // Only AFTER atomic commit succeeds, index newly accepted facts into BM25.
+    let persisted_fact_ids: BTreeSet<&str> = persisted_proposals
+        .iter()
+        .filter_map(|p| p.created_fact_id.as_deref())
+        .collect();
+    for fact in &facts_to_index {
+        if persisted_fact_ids.contains(fact.fact_id.as_str()) {
+            let branch_bytes = fact
+                .branch_prefix_hex
+                .as_deref()
+                .and_then(|h| hex::decode(h).ok())
+                .unwrap_or_default();
+            let lexical_text = build_lexical_text(
+                &fact.entity_id,
+                &fact.predicate,
+                fact.value_json.as_ref().unwrap_or(&Value::Null),
+            );
+            index.upsert_bm25_doc(Bm25Doc {
+                doc_id: fact.fact_id.clone(),
+                tenant_id: fact.tenant_id.clone(),
+                entity_id: fact.entity_id.clone(),
+                subject_id: fact.subject_id.clone(),
+                plane: fact.plane.as_str().to_string(),
+                authority_tier: fact.authority_tier.rank(),
+                branch_prefix: branch_bytes,
+                text: lexical_text,
+            });
+        }
+    }
+
+    let persisted_status = sql
+        .get_task(&tenant_id, task_id)?
+        .map(|t| t.status)
+        .unwrap_or(final_status);
     let final_snapshot_id = current_snapshot_id_or_empty(sql, &tenant_id)?;
+    let results = proposals_to_merge_results(persisted_proposals);
 
     Ok(TaskMergeReport {
         task_id: task.task_id,
-        status,
+        status: persisted_status,
         base_snapshot_id: task.base_snapshot_id,
         current_snapshot_id: final_snapshot_id,
         base_acl_revision: task.base_acl_revision,
         current_acl_revision,
         results,
     })
+}
+
+fn proposals_to_merge_results(proposals: Vec<StoredTaskProposal>) -> Vec<TaskMergeItemResult> {
+    proposals
+        .into_iter()
+        .map(|p| TaskMergeItemResult {
+            proposal_id: p.proposal_id,
+            disposition: p.disposition,
+            reason_code: p.reason_code.unwrap_or_default(),
+            created_fact_id: p.created_fact_id,
+            quarantine_id: p.quarantine_id,
+        })
+        .collect()
 }
 
 fn check_referenced_facts_unchanged(
@@ -613,16 +635,15 @@ fn check_referenced_facts_unchanged(
     Ok(true)
 }
 
-fn enqueue_proposal_quarantine(
-    sql: &dyn GeometerSqlStore,
+fn build_proposal_quarantine_item(
     tenant_id: &str,
+    quarantine_id: &str,
     prop: &StoredTaskProposal,
     existing_world: Option<&StoredFact>,
     reason: &str,
     conflicts_with_world: bool,
     now: i64,
-) -> Result<String, QueryError> {
-    let quarantine_id = format!("quar_{}", Uuid::new_v4().simple());
+) -> QuarantineItem {
     let guard_code = reason
         .split(':')
         .next()
@@ -643,9 +664,9 @@ fn enqueue_proposal_quarantine(
         "proposal_id": prop.proposal_id,
     });
 
-    let item = QuarantineItem {
+    QuarantineItem {
         tenant_id: tenant_id.to_string(),
-        quarantine_id: quarantine_id.clone(),
+        quarantine_id: quarantine_id.to_string(),
         kind: if conflicts_with_world {
             QuarantineKind::Contradiction
         } else {
@@ -673,10 +694,9 @@ fn enqueue_proposal_quarantine(
         decided_at: None,
         decided_by: None,
         decision_note: Some(reason.to_string()),
-    };
-
-    sql.insert_quarantine(&item)?;
-    Ok(quarantine_id)
+        subject_id: prop.subject_id.clone(),
+        erased: false,
+    }
 }
 
 fn current_snapshot_id_or_empty(

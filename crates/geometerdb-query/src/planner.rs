@@ -64,6 +64,12 @@ pub enum QueryError {
     },
     #[error("not found: {0}")]
     NotFound(String),
+    #[error("missing required evidence: {0}")]
+    MissingRequiredEvidence(String),
+    #[error("forbidden: {0}")]
+    Forbidden(String),
+    #[error("erasure incomplete: {0}")]
+    ErasureIncomplete(String),
     #[error("invalid argument: {0}")]
     InvalidArgument(String),
     #[error("serialization error: {0}")]

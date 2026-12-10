@@ -1,20 +1,26 @@
-// Purpose: Embedded `GeometerDb` facade uniting SQLite bitemporal persistence (`geometerdb-sql`),
-//          scoped BM25 + erasure mask (`geometerdb-index`), Phase 1 scoped recall, Phase 2 action
-//          preconditions & `ActionReceipt`, Phase 3 task merge, erasure, and ACL-fenced visualiser.
-// Architectural layer: crates/geometerdb-query (high-level embedded database facade).
+// Purpose: Backend-agnostic `GeometerDb` facade uniting SQLite / PostgreSQL RLS bitemporal
+//          persistence (`geometerdb-sql`), auto-hydrated scoped BM25 + erasure mask
+//          (`geometerdb-index`), Phase 1 scoped recall, Phase 2 durable action preconditions &
+//          `ActionReceipt`, Phase 3 atomic task merge, erasure, and ACL-fenced visualiser.
+// Architectural layer: crates/geometerdb-query (high-level database engine facade).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
+use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use ed25519_dalek::SigningKey;
 use geometerdb_core::acl::PrincipalContext;
+use geometerdb_core::bitemporal::INFINITY_TS;
 use geometerdb_core::receipt::ErasureReceipt;
 use geometerdb_index::{Bm25Doc, MultiTenantIndex};
 use geometerdb_sql::{
-    FactQueryFilter, GeometerSqlStore, SqliteStore, StoredAgentTask, StoredFact, StoredTaskProposal,
+    FactQueryFilter, GeometerSqlStore, SqliteStore, StoredAgentTask, StoredFact,
+    StoredTaskProposal, SyncPostgresStore,
 };
 use hkdf::Hkdf;
 use parking_lot::{Mutex, RwLock};
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::Sha256;
 
@@ -32,15 +38,26 @@ use crate::visualiser::{self, VisualiserNeighborhoodRequest, VisualiserNeighborh
 const TENANT_MASTER_KEY_INFO: &[u8] = b"geometerdb tenant-master-key v1\0";
 const TENANT_HMAC_SALT_INFO: &[u8] = b"geometerdb tenant-hmac-salt v1\0";
 
-/// Embedded, thread-safe **GeometerDB** engine facade combining:
+/// Diagnostic readiness status for a tenant's in-memory BM25 lexical index and erasure mask.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IndexReadiness {
+    pub tenant_id: String,
+    pub hydrated: bool,
+    pub bm25_doc_count: usize,
+}
+
+/// Backend-agnostic, thread-safe **GeometerDB** engine facade combining:
+/// - Interchangeable SQLite (WAL) and PostgreSQL RLS persistence (`Arc<dyn GeometerSqlStore>`)
+/// - Automatic on-open and lazy per-tenant BM25 + `ErasedSubjects` hydration
 /// - Phase 1 scoped recall (`recall`) + legacy full-scan oracle (`recall_full_scan_reference`)
-/// - Phase 2 action-time preconditions & commit receipts (`prepare_action`, `commit_action_outcome`, `explain_action`)
-/// - Phase 3 task-scoped proposed writes & re-validated merge (`open_task`, `propose_write`, `merge_task`)
-/// - Two-stage cryptographic erasure (`forget_subject`)
+/// - Phase 2 durable action-time preconditions & commit receipts (`prepare_action`, `commit_action`, `explain_action`)
+/// - Phase 3 task-scoped proposed writes & atomic re-validated merge (`open_task`, `propose_write`, `merge_task`)
+/// - Two-stage cryptographic erasure with 7-table residual audit (`forget_subject`)
 /// - ACL-fenced bounded k-hop visualiser (`visualiser_neighborhood`)
 pub struct GeometerDb {
-    store: SqliteStore,
+    store: Arc<dyn GeometerSqlStore>,
     index: RwLock<MultiTenantIndex>,
+    hydrated_tenants: RwLock<HashSet<String>>,
     signing_key: SigningKey,
     master_seed: [u8; 32],
     tenant_master_keys: RwLock<HashMap<String, [u8; 32]>>,
@@ -49,44 +66,69 @@ pub struct GeometerDb {
 }
 
 impl GeometerDb {
-    /// Open (or create) a durable WAL-mode SQLite-backed [`GeometerDb`] at `path`.
-    pub fn open_sqlite(path: &Path, signing_key: SigningKey) -> Result<Self, QueryError> {
-        if let Some(parent) = path.parent() {
+    /// Open (or create) a durable WAL-mode SQLite-backed [`GeometerDb`] at `path`, automatically
+    /// hydrating BM25 lexical indexes and erasure masks for all persisted tenants.
+    pub fn open_sqlite(path: impl AsRef<Path>, signing_key: SigningKey) -> Result<Self, QueryError> {
+        let path_ref = path.as_ref();
+        if let Some(parent) = path_ref.parent() {
             if !parent.as_os_str().is_empty() {
                 std::fs::create_dir_all(parent)?;
             }
         }
-        let store = SqliteStore::open_file(path)?;
-        let master_seed = derive_master_seed(&signing_key);
-        Ok(Self {
-            store,
-            index: RwLock::new(MultiTenantIndex::new()),
-            signing_key,
-            master_seed,
-            tenant_master_keys: RwLock::new(HashMap::new()),
-            tenant_hmac_salts: RwLock::new(HashMap::new()),
-            audit_lock: Mutex::new(()),
-        })
+        let store = SqliteStore::open_file(path_ref)?;
+        Self::from_store(Arc::new(store), signing_key)
     }
 
     /// Open an isolated in-memory SQLite [`GeometerDb`] (ideal for tests, benchmarks, and ephemeral demos).
     pub fn open_in_memory(signing_key: SigningKey) -> Result<Self, QueryError> {
         let store = SqliteStore::open_in_memory()?;
+        Self::from_store(Arc::new(store), signing_key)
+    }
+
+    /// Connect to a PostgreSQL RLS-backed [`GeometerDb`]. Applies idempotent schema migrations
+    /// automatically if the database has not been initialized yet; skips DDL when connecting as
+    /// least-privilege `memory_app` against an already-migrated schema. Tenants behind RLS are
+    /// hydrated lazily on first tenant access.
+    pub fn open_postgres(url: &str, signing_key: SigningKey) -> Result<Self, QueryError> {
+        let store = SyncPostgresStore::connect(url)?;
+        if !store.schema_is_initialized()? {
+            store.apply_migrations()?;
+        }
+        Self::from_store(Arc::new(store), signing_key)
+    }
+
+    /// Construct a [`GeometerDb`] around any [`GeometerSqlStore`] backend, automatically hydrating
+    /// every tenant discoverable via `store.list_tenants()`.
+    pub fn from_store(
+        store: Arc<dyn GeometerSqlStore>,
+        signing_key: SigningKey,
+    ) -> Result<Self, QueryError> {
         let master_seed = derive_master_seed(&signing_key);
-        Ok(Self {
+        let db = Self {
             store,
             index: RwLock::new(MultiTenantIndex::new()),
+            hydrated_tenants: RwLock::new(HashSet::new()),
             signing_key,
             master_seed,
             tenant_master_keys: RwLock::new(HashMap::new()),
             tenant_hmac_salts: RwLock::new(HashMap::new()),
             audit_lock: Mutex::new(()),
-        })
+        };
+        let tenants = db.store.list_tenants()?;
+        for tenant_id in tenants {
+            db.ensure_tenant_hydrated(&tenant_id)?;
+        }
+        Ok(db)
     }
 
-    /// Borrow the underlying [`SqliteStore`].
-    pub fn store(&self) -> &SqliteStore {
-        &self.store
+    /// Borrow the underlying backend-agnostic [`GeometerSqlStore`].
+    pub fn store(&self) -> &dyn GeometerSqlStore {
+        self.store.as_ref()
+    }
+
+    /// Clone a shared `Arc` handle to the underlying [`GeometerSqlStore`].
+    pub fn store_arc(&self) -> Arc<dyn GeometerSqlStore> {
+        Arc::clone(&self.store)
     }
 
     /// Borrow the in-memory [`MultiTenantIndex`] (BM25 + `ErasedSubjects`).
@@ -102,6 +144,77 @@ impl GeometerDb {
     /// Lowercase hex encoding of this engine's Ed25519 attestation verifying key.
     pub fn verifying_key_hex(&self) -> String {
         hex::encode(self.signing_key.verifying_key().to_bytes())
+    }
+
+    /// Return current BM25 hydration readiness for `tenant_id`.
+    pub fn index_readiness(&self, tenant_id: &str) -> IndexReadiness {
+        let hydrated = self.hydrated_tenants.read().contains(tenant_id);
+        let bm25_doc_count = self.index.read().bm25().doc_count(tenant_id);
+        IndexReadiness {
+            tenant_id: tenant_id.to_string(),
+            hydrated,
+            bm25_doc_count,
+        }
+    }
+
+    /// Ensure `tenant_id`'s in-memory BM25 index and `ErasedSubjects` mask have been hydrated
+    /// from the persistent store. Fast read-lock no-op once hydrated; critical for PostgreSQL
+    /// RLS connections where `list_tenants()` returns `[]` outside tenant-bound transactions.
+    pub fn ensure_tenant_hydrated(&self, tenant_id: &str) -> Result<(), QueryError> {
+        if self.hydrated_tenants.read().contains(tenant_id) {
+            return Ok(());
+        }
+        let mut hydrated_guard = self.hydrated_tenants.write();
+        if hydrated_guard.contains(tenant_id) {
+            return Ok(());
+        }
+        self.hydrate_tenant_locked(tenant_id)?;
+        hydrated_guard.insert(tenant_id.to_string());
+        Ok(())
+    }
+
+    /// Explicitly refresh the in-memory BM25 index and `ErasedSubjects` mask for `tenant_id` from
+    /// persisted active facts (including persisted `search_text`), returning the indexed doc count.
+    pub fn hydrate_bm25_for_tenant(&self, tenant_id: &str) -> Result<usize, QueryError> {
+        let mut hydrated_guard = self.hydrated_tenants.write();
+        let count = self.hydrate_tenant_locked(tenant_id)?;
+        hydrated_guard.insert(tenant_id.to_string());
+        Ok(count)
+    }
+
+    fn hydrate_tenant_locked(&self, tenant_id: &str) -> Result<usize, QueryError> {
+        let destroyed = self.store.list_destroyed_subjects(tenant_id)?;
+        let mut facts = self
+            .store
+            .query_facts(tenant_id, &FactQueryFilter::live(INFINITY_TS - 1))?;
+
+        // Also capture live wall-clock facts with finite `valid_to` windows.
+        let now_ms = current_unix_ms();
+        let mut seen_ids: HashSet<String> = facts.iter().map(|f| f.fact_id.clone()).collect();
+        if now_ms > 0 && now_ms < INFINITY_TS - 1 {
+            for fact in self
+                .store
+                .query_facts(tenant_id, &FactQueryFilter::live(now_ms))?
+            {
+                if seen_ids.insert(fact.fact_id.clone()) {
+                    facts.push(fact);
+                }
+            }
+        }
+
+        let mut index_guard = self.index.write();
+        for s in &destroyed {
+            index_guard.erased_subjects().mark_erased(tenant_id, s);
+        }
+
+        let mut indexed = 0usize;
+        for fact in &facts {
+            if !fact.erased {
+                index_fact_into_bm25(&mut index_guard, fact, fact.search_text.as_deref());
+                indexed += 1;
+            }
+        }
+        Ok(indexed)
     }
 
     /// Deterministically derive (and cache) the 32-byte per-tenant master key via HKDF-SHA256.
@@ -134,42 +247,31 @@ impl GeometerDb {
         out
     }
 
-    /// Insert `fact` into SQLite (updating incremental snapshot buckets atomically) AND index it
-    /// into the tenant's BM25 lexical index with immediate write visibility.
+    /// Persist `fact` (including `extra_search_text` stored in `fact.search_text` for deterministic
+    /// restart BM25 parity) into the SQL store AND immediately index it into the tenant's BM25 index.
+    pub fn insert_fact(
+        &self,
+        fact: &StoredFact,
+        extra_search_text: Option<&str>,
+    ) -> Result<(), QueryError> {
+        self.ensure_tenant_hydrated(&fact.tenant_id)?;
+        let mut stored = fact.clone();
+        stored.search_text = extra_search_text
+            .map(ToString::to_string)
+            .or_else(|| fact.search_text.clone());
+        self.store.insert_fact(&stored)?;
+        let mut index_guard = self.index.write();
+        index_fact_into_bm25(&mut index_guard, &stored, stored.search_text.as_deref());
+        Ok(())
+    }
+
+    /// Alias for [`Self::insert_fact`].
     pub fn insert_fact_and_index(
         &self,
         fact: &StoredFact,
         extra_search_text: Option<&str>,
     ) -> Result<(), QueryError> {
-        self.store.insert_fact(fact)?;
-        self.index_fact_bm25(fact, extra_search_text);
-        Ok(())
-    }
-
-    /// Re-hydrate the in-memory BM25 index and `ErasedSubjects` mask for `tenant_id` from
-    /// persisted SQLite rows (useful right after reopening a durable SQLite database file).
-    pub fn hydrate_bm25_for_tenant(
-        &self,
-        tenant_id: &str,
-        as_of: i64,
-    ) -> Result<usize, QueryError> {
-        let destroyed = self.store.list_destroyed_subjects(tenant_id)?;
-        {
-            let idx = self.index.read();
-            for s in &destroyed {
-                idx.erased_subjects().mark_erased(tenant_id, s);
-            }
-        }
-        let facts = self
-            .store
-            .query_facts(tenant_id, &FactQueryFilter::live(as_of))?;
-        let count = facts.len();
-        for fact in &facts {
-            if !fact.erased {
-                self.index_fact_bm25(fact, None);
-            }
-        }
-        Ok(count)
+        self.insert_fact(fact, extra_search_text)
     }
 
     /// Execute Phase 1 scoped recall (zero full-tenant scans, O(1) incremental snapshot digest).
@@ -179,10 +281,11 @@ impl GeometerDb {
         req: &RecallRequest,
     ) -> Result<RecallResponse, QueryError> {
         let tenant_id = &principal.effective.tenant_id;
+        self.ensure_tenant_hydrated(tenant_id)?;
         let master_key = self.tenant_master_key(tenant_id);
         let index_guard = self.index.read();
         let ctx = QueryContext::new(
-            &self.store,
+            self.store.as_ref(),
             &index_guard,
             &self.signing_key,
             &self.audit_lock,
@@ -198,10 +301,11 @@ impl GeometerDb {
         req: &RecallRequest,
     ) -> Result<RecallResponse, QueryError> {
         let tenant_id = &principal.effective.tenant_id;
+        self.ensure_tenant_hydrated(tenant_id)?;
         let master_key = self.tenant_master_key(tenant_id);
         let index_guard = self.index.read();
         let ctx = QueryContext::new(
-            &self.store,
+            self.store.as_ref(),
             &index_guard,
             &self.signing_key,
             &self.audit_lock,
@@ -210,16 +314,19 @@ impl GeometerDb {
         recall_full_scan_reference(&ctx, principal, req)
     }
 
-    /// Execute Phase 2 [`prepare_action`]: scoped recall + live `acl_revision` + explicit preconditions.
+    /// Execute Phase 2 [`prepare_action`]: scoped recall + mandatory evidence verification + durable
+    /// `prepared_actions` persistence + explicit preconditions.
     pub fn prepare_action(
         &self,
         principal: &PrincipalContext,
         req: &ActionPrepRequest,
     ) -> Result<ActionPrepResponse, QueryError> {
-        let master_key = self.tenant_master_key(&req.tenant_id);
+        let tenant_id = &principal.effective.tenant_id;
+        self.ensure_tenant_hydrated(tenant_id)?;
+        let master_key = self.tenant_master_key(tenant_id);
         let index_guard = self.index.read();
         let ctx = QueryContext::new(
-            &self.store,
+            self.store.as_ref(),
             &index_guard,
             &self.signing_key,
             &self.audit_lock,
@@ -228,22 +335,32 @@ impl GeometerDb {
         prepare_action(&ctx, principal, req)
     }
 
-    /// Execute Phase 2 [`commit_action_outcome`]: live precondition/ACL/TTL check + signed `ActionReceipt`.
-    pub fn commit_action_outcome(
+    /// Execute Phase 2 [`commit_action_outcome`]: verify durable prepared action bindings, live
+    /// preconditions (respecting `ValidityScope`), ACL revision, TTL, and external outcome; sign and
+    /// atomically persist an [`ActionReceipt`].
+    pub fn commit_action(
         &self,
-        principal: &PrincipalContext,
         req: &ActionCommitRequest,
     ) -> Result<ActionCommitResponse, QueryError> {
+        self.ensure_tenant_hydrated(&req.tenant_id)?;
         let master_key = self.tenant_master_key(&req.tenant_id);
         let index_guard = self.index.read();
         let ctx = QueryContext::new(
-            &self.store,
+            self.store.as_ref(),
             &index_guard,
             &self.signing_key,
             &self.audit_lock,
             master_key,
         );
-        commit_action_outcome(&ctx, principal, req)
+        commit_action_outcome(&ctx, req)
+    }
+
+    /// Alias for [`Self::commit_action`].
+    pub fn commit_action_outcome(
+        &self,
+        req: &ActionCommitRequest,
+    ) -> Result<ActionCommitResponse, QueryError> {
+        self.commit_action(req)
     }
 
     /// Execute Phase 2 [`explain_action`]: reconstruct a disputed-action timeline from persisted receipts.
@@ -252,10 +369,11 @@ impl GeometerDb {
         tenant_id: &str,
         action_receipt_id: &str,
     ) -> Result<ActionExplanation, QueryError> {
+        self.ensure_tenant_hydrated(tenant_id)?;
         let master_key = self.tenant_master_key(tenant_id);
         let index_guard = self.index.read();
         let ctx = QueryContext::new(
-            &self.store,
+            self.store.as_ref(),
             &index_guard,
             &self.signing_key,
             &self.audit_lock,
@@ -270,7 +388,8 @@ impl GeometerDb {
         principal: &PrincipalContext,
         now: i64,
     ) -> Result<StoredAgentTask, QueryError> {
-        task_engine::open_task(&self.store, principal, now)
+        self.ensure_tenant_hydrated(&principal.effective.tenant_id)?;
+        task_engine::open_task(self.store.as_ref(), principal, now)
     }
 
     /// Execute Phase 3 [`propose_write`]: attach a sourced write proposal to an open task.
@@ -281,10 +400,12 @@ impl GeometerDb {
         input: ProposalInput,
         now: i64,
     ) -> Result<StoredTaskProposal, QueryError> {
-        task_engine::propose_write(&self.store, principal, task_id, input, now)
+        self.ensure_tenant_hydrated(&principal.effective.tenant_id)?;
+        task_engine::propose_write(self.store.as_ref(), principal, task_id, input, now)
     }
 
-    /// Execute Phase 3 [`merge_task`]: re-validate live ACLs, snapshot freshness, and `world` guards.
+    /// Execute Phase 3 [`merge_task`]: atomically re-validate live ACLs, snapshot freshness, and
+    /// `world` guards with idempotent retry support.
     pub fn merge_task(
         &self,
         principal: &PrincipalContext,
@@ -293,10 +414,11 @@ impl GeometerDb {
         now: i64,
     ) -> Result<TaskMergeReport, QueryError> {
         let tenant_id = &principal.effective.tenant_id;
+        self.ensure_tenant_hydrated(tenant_id)?;
         let salt = self.tenant_hmac_salt(tenant_id);
         let mut index_guard = self.index.write();
         task_engine::merge_task(
-            &self.store,
+            self.store.as_ref(),
             &mut index_guard,
             &salt,
             principal,
@@ -306,7 +428,8 @@ impl GeometerDb {
         )
     }
 
-    /// Execute two-stage cryptographic subject erasure and return a signed zero-PII [`ErasureReceipt`].
+    /// Execute two-stage cryptographic subject erasure with fail-closed 7-table residual audit
+    /// and return a signed zero-PII [`ErasureReceipt`].
     pub fn forget_subject(
         &self,
         principal: &PrincipalContext,
@@ -315,10 +438,11 @@ impl GeometerDb {
         now: i64,
     ) -> Result<ErasureReceipt, QueryError> {
         let tenant_id = &principal.effective.tenant_id;
+        self.ensure_tenant_hydrated(tenant_id)?;
         let salt = self.tenant_hmac_salt(tenant_id);
         let mut index_guard = self.index.write();
         erasure::forget_subject(
-            &self.store,
+            self.store.as_ref(),
             &mut index_guard,
             &self.signing_key,
             &self.audit_lock,
@@ -339,42 +463,54 @@ impl GeometerDb {
         principal: &PrincipalContext,
         req: &VisualiserNeighborhoodRequest,
     ) -> Result<VisualiserNeighborhoodResponse, QueryError> {
+        self.ensure_tenant_hydrated(&principal.effective.tenant_id)?;
         let index_guard = self.index.read();
-        visualiser::visualiser_neighborhood(&self.store, &index_guard, principal, req)
+        visualiser::visualiser_neighborhood(self.store.as_ref(), &index_guard, principal, req)
     }
+}
 
-    fn index_fact_bm25(&self, fact: &StoredFact, extra_search_text: Option<&str>) {
-        if fact.erased {
-            return;
-        }
-        let branch_prefix = fact
-            .branch_prefix_hex
-            .as_deref()
-            .and_then(|h| hex::decode(h).ok())
-            .unwrap_or_default();
-        let val_text = match fact.value_json.as_ref() {
-            Some(Value::String(s)) => s.clone(),
-            Some(other) => other.to_string(),
-            None => String::new(),
-        };
-        let mut text = format!("{} {} {}", fact.entity_id, fact.predicate, val_text);
-        if let Some(extra) = extra_search_text {
-            if !extra.trim().is_empty() {
-                text.push(' ');
-                text.push_str(extra.trim());
-            }
-        }
-        self.index.write().upsert_bm25_doc(Bm25Doc {
-            doc_id: fact.fact_id.clone(),
-            tenant_id: fact.tenant_id.clone(),
-            entity_id: fact.entity_id.clone(),
-            subject_id: fact.subject_id.clone(),
-            plane: fact.plane.as_str().to_string(),
-            authority_tier: fact.authority_tier.rank(),
-            branch_prefix,
-            text,
-        });
+fn index_fact_into_bm25(
+    index: &mut MultiTenantIndex,
+    fact: &StoredFact,
+    extra_search_text: Option<&str>,
+) {
+    if fact.erased {
+        return;
     }
+    let branch_prefix = fact
+        .branch_prefix_hex
+        .as_deref()
+        .and_then(|h| hex::decode(h).ok())
+        .unwrap_or_default();
+    let val_text = match fact.value_json.as_ref() {
+        Some(Value::String(s)) => s.clone(),
+        Some(other) => other.to_string(),
+        None => String::new(),
+    };
+    let mut text = format!("{} {} {}", fact.entity_id, fact.predicate, val_text);
+    if let Some(extra) = extra_search_text {
+        if !extra.trim().is_empty() {
+            text.push(' ');
+            text.push_str(extra.trim());
+        }
+    }
+    index.upsert_bm25_doc(Bm25Doc {
+        doc_id: fact.fact_id.clone(),
+        tenant_id: fact.tenant_id.clone(),
+        entity_id: fact.entity_id.clone(),
+        subject_id: fact.subject_id.clone(),
+        plane: fact.plane.as_str().to_string(),
+        authority_tier: fact.authority_tier.rank(),
+        branch_prefix,
+        text,
+    });
+}
+
+fn current_unix_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis().min(i64::MAX as u128) as i64)
+        .unwrap_or(0)
 }
 
 fn derive_master_seed(signing_key: &SigningKey) -> [u8; 32] {

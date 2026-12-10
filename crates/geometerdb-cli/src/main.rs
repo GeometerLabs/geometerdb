@@ -1,5 +1,5 @@
-// Purpose: Top-level `geometerdb` CLI binary with plain-English ergonomics for local setup,
-//          scoped queries, Phase 2 action precondition checks/commits/incident replay,
+// Purpose: Top-level `geometerdb` CLI binary with plain-English ergonomics for local SQLite
+//          or PostgreSQL RLS setup, scoped queries, Phase 2 durable action preparation/commit/replay,
 //          Phase 3 task-scoped proposals & re-validated merges, offline receipt verification,
 //          and the Phase 1 scoped-read benchmark runner.
 // Architectural layer: crates/geometerdb-cli (binary entry point).
@@ -11,23 +11,27 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use chrono::DateTime;
-use clap::{ArgAction, Args, Parser, Subcommand, ValueEnum};
+use clap::{Args, Parser, Subcommand, ValueEnum};
 use geometerdb_core::acl::Sensitivity;
-use geometerdb_core::action::{ActionOutcome, ConditionalWriteSupport};
+use geometerdb_core::action::{
+    compute_args_digest, ActionOutcome, ConditionalWriteSupport, ExternalOutcome, RequiredEvidence,
+    ValidityScope,
+};
 use geometerdb_core::authority::AuthorityTier;
 use geometerdb_core::epistemic::EpistemicPlane;
 use geometerdb_core::receipt::receipt_envelope_hash;
 use geometerdb_core::task::MergeDisposition;
 use geometerdb_query::{
-    ActionCommitRequest, ActionPrepRequest, ActionPrepResponse, GeometerDb, ProposalInput,
-    QueryError, RecallRequest,
+    ActionCommitRequest, ActionPrepRequest, GeometerDb, ProposalInput, QueryError, RecallRequest,
 };
-use geometerdb_sql::{GeometerSqlStore, QuarantineStatus};
+use geometerdb_sql::QuarantineStatus;
 use geometerdb_verify::{verify_action_receipt_with_context_json, verify_any_json};
-use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::bench_scoped::{format_markdown_report, run_scoped_read_benchmark, BenchConfig};
+use crate::bench_scoped::{
+    format_markdown_report, format_postgres_markdown_report, run_postgres_scoped_read_benchmark,
+    run_scoped_read_benchmark, BenchConfig,
+};
 use crate::demo::{
     build_principal_context_allowing_revoked, build_principal_context_from_store,
     load_or_create_signing_key, now_unix_ms, seed_billing_credit_demo, DEMO_TENANT_ID,
@@ -41,15 +45,18 @@ use crate::demo::{
     about = "Verifiable, policy-aware database for the facts an AI agent relies on before acting — and for validating what it proposes to change afterward."
 )]
 struct Cli {
+    /// Optional PostgreSQL connection URL (overrides `--db` SQLite path when set).
+    #[arg(long = "postgres-url", global = true, env = "GEOMETERDB_POSTGRES_URL")]
+    postgres_url: Option<String>,
     #[command(subcommand)]
     command: Commands,
 }
 
 #[derive(Debug, Subcommand)]
 enum Commands {
-    /// Initialize a local GeometerDB SQLite database (optionally seeding a 30-second demo).
+    /// Initialize a GeometerDB SQLite or PostgreSQL database (optionally seeding a demo).
     Init {
-        /// Path to the local SQLite WAL database file.
+        /// Path to the local SQLite WAL database file (ignored when `--postgres-url` is set).
         #[arg(long, default_value = "./geometer.db")]
         db: PathBuf,
         /// Optional built-in demo dataset to seed (supported: `billing-credit`).
@@ -58,7 +65,7 @@ enum Commands {
     },
     /// Show snapshot root, ACL revision, active fact count, pending reviews, and action commits.
     Status {
-        /// Path to the SQLite database file.
+        /// Path to the SQLite database file (ignored when `--postgres-url` is set).
         #[arg(long, default_value = "./geometer.db")]
         db: PathBuf,
         /// Tenant identifier to inspect.
@@ -90,7 +97,7 @@ enum Commands {
         #[arg(long)]
         save_receipt: Option<PathBuf>,
     },
-    /// Pre-action safety check (`prepare_action`): emit authorized facts, preconditions, and TTL.
+    /// Pre-action safety check (`prepare_action`): persist a prepared action, preconditions, and TTL.
     CheckAction {
         #[arg(long, default_value = "./geometer.db")]
         db: PathBuf,
@@ -114,41 +121,52 @@ enum Commands {
         /// Plain-English description of what the agent wants to check.
         #[arg(long)]
         ask: String,
+        /// Mandatory evidence (`<ENTITY_ID:PREDICATE[:case|exec]>`, repeatable).
+        #[arg(long = "require")]
+        require: Vec<String>,
+        /// Optional JSON object string binding action arguments via SHA-256 JCS digest.
+        #[arg(long = "args-json")]
+        args_json: Option<String>,
+        /// Optional idempotency key for deduplicating action preparation retries.
+        #[arg(long = "idempotency-key")]
+        idempotency_key: Option<String>,
         /// Precondition TTL window in milliseconds.
         #[arg(long, default_value_t = 60_000)]
         ttl_ms: i64,
         /// Downstream conditional-write capability (`enforced_cas`, `advisory_only`, `unknown`).
         #[arg(long, value_enum, default_value_t = CliEnforcementMode::EnforcedCas)]
         enforcement: CliEnforcementMode,
-        /// Optional path to save the prepared action bundle for `commit-action --prep`.
-        #[arg(long)]
-        save_prep: Option<PathBuf>,
+        /// Optional path to save the full prepared action JSON.
+        #[arg(long = "out", alias = "save-prep")]
+        out: Option<PathBuf>,
     },
-    /// Record and validate an action outcome (`commit_action_outcome`) and sign an ActionReceipt.
+    /// Record and validate an action outcome by prepared action ID and sign an ActionReceipt.
     CommitAction {
         #[arg(long, default_value = "./geometer.db")]
         db: PathBuf,
-        /// Path to the saved action preparation JSON from `check-action --save-prep`.
-        #[arg(long)]
-        prep: PathBuf,
-        /// Whether the downstream target's conditional CAS / ETag write succeeded (`true` or `false`).
-        #[arg(long, default_value_t = true, action = ArgAction::Set)]
-        cas_ok: bool,
-        /// External transaction or ledger reference returned by the downstream system.
-        #[arg(long)]
+        #[arg(long, default_value = DEMO_TENANT_ID)]
+        tenant: String,
+        /// Prepared action ID returned by `geometerdb check-action`.
+        #[arg(long = "id")]
+        id: String,
+        /// Downstream execution outcome (`committed`, `aborted`, or `reconciling`).
+        #[arg(long, value_enum, default_value_t = CliExternalOutcome::Committed)]
+        outcome: CliExternalOutcome,
+        /// External transaction or ledger reference (used with `--outcome committed`).
+        #[arg(long = "ref", alias = "commit-ref")]
         commit_ref: Option<String>,
-        /// Optional external abort reason reported by the downstream system.
+        /// External abort or timeout reason (used with `--outcome aborted` or `reconciling`).
         #[arg(long)]
-        abort_reason: Option<String>,
-        /// Override enforcement mode reported at commit time (defaults to the prepared mode).
-        #[arg(long, value_enum)]
-        enforcement: Option<CliEnforcementMode>,
-        /// Optional path to save the signed ActionReceipt JSON.
-        #[arg(long)]
-        save_receipt: Option<PathBuf>,
-        /// Optional path to also save the paired ContextReceipt JSON for offline cross-verification.
-        #[arg(long)]
-        save_context: Option<PathBuf>,
+        reason: Option<String>,
+        /// Optional JSON arguments to hash and verify against the prepared `args_digest`.
+        #[arg(long = "args-json")]
+        args_json: Option<String>,
+        /// Commit timestamp in Unix milliseconds (defaults to current epoch ms).
+        #[arg(long = "committed-at")]
+        committed_at: Option<i64>,
+        /// Optional path to write the signed ActionReceipt JSON.
+        #[arg(long = "out", alias = "save-receipt")]
+        out: Option<PathBuf>,
     },
     /// Reconstruct a disputed action's timeline and verify its receipts offline in under a second.
     ExplainAction {
@@ -292,6 +310,16 @@ impl From<CliEnforcementMode> for ConditionalWriteSupport {
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
+enum CliExternalOutcome {
+    #[value(name = "committed")]
+    Committed,
+    #[value(name = "aborted")]
+    Aborted,
+    #[value(name = "reconciling")]
+    Reconciling,
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
 enum CliPlane {
     #[value(name = "world")]
     World,
@@ -314,17 +342,6 @@ impl From<CliPlane> for EpistemicPlane {
     }
 }
 
-/// Self-contained JSON bundle written by `check-action --save-prep` and consumed by `commit-action --prep`.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-struct SavedActionPrep {
-    tenant_id: String,
-    principal_id: String,
-    delegated_subject_id: Option<String>,
-    action_kind: String,
-    target_entity_ids: Vec<String>,
-    prep: ActionPrepResponse,
-}
-
 fn main() -> ExitCode {
     let cli = Cli::parse();
     match run(cli) {
@@ -337,9 +354,10 @@ fn main() -> ExitCode {
 }
 
 fn run(cli: Cli) -> Result<ExitCode, String> {
+    let pg_url = cli.postgres_url.as_deref();
     match cli.command {
-        Commands::Init { db, demo } => cmd_init(&db, demo.as_deref()),
-        Commands::Status { db, tenant } => cmd_status(&db, &tenant),
+        Commands::Init { db, demo } => cmd_init(&db, pg_url, demo.as_deref()),
+        Commands::Status { db, tenant } => cmd_status(&db, pg_url, &tenant),
         Commands::Query {
             db,
             tenant,
@@ -351,6 +369,7 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
             save_receipt,
         } => cmd_query(
             &db,
+            pg_url,
             &tenant,
             &agent,
             for_subject.as_deref(),
@@ -368,11 +387,15 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
             action,
             targets,
             ask,
+            require,
+            args_json,
+            idempotency_key,
             ttl_ms,
             enforcement,
-            save_prep,
+            out,
         } => cmd_check_action(
             &db,
+            pg_url,
             &tenant,
             &agent,
             for_subject.as_deref(),
@@ -380,49 +403,55 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
             &action,
             targets,
             &ask,
+            require,
+            args_json.as_deref(),
+            idempotency_key,
             ttl_ms,
             enforcement.into(),
-            save_prep.as_deref(),
+            out.as_deref(),
         ),
         Commands::CommitAction {
             db,
-            prep,
-            cas_ok,
+            tenant,
+            id,
+            outcome,
             commit_ref,
-            abort_reason,
-            enforcement,
-            save_receipt,
-            save_context,
+            reason,
+            args_json,
+            committed_at,
+            out,
         } => cmd_commit_action(
             &db,
-            &prep,
-            cas_ok,
+            pg_url,
+            &tenant,
+            &id,
+            outcome,
             commit_ref,
-            abort_reason,
-            enforcement.map(Into::into),
-            save_receipt.as_deref(),
-            save_context.as_deref(),
+            reason,
+            args_json.as_deref(),
+            committed_at,
+            out.as_deref(),
         ),
         Commands::ExplainAction {
             db,
             tenant,
             action_receipt_id,
-        } => cmd_explain_action(&db, &tenant, &action_receipt_id),
+        } => cmd_explain_action(&db, pg_url, &tenant, &action_receipt_id),
         Commands::Task { sub } => match sub {
             TaskCommands::Open {
                 db,
                 tenant,
                 agent,
                 for_subject,
-            } => cmd_task_open(&db, &tenant, &agent, for_subject.as_deref()),
-            TaskCommands::Propose(args) => cmd_task_propose(args),
+            } => cmd_task_open(&db, pg_url, &tenant, &agent, for_subject.as_deref()),
+            TaskCommands::Propose(args) => cmd_task_propose(args, pg_url),
             TaskCommands::Merge {
                 db,
                 tenant,
                 agent,
                 for_subject,
                 task,
-            } => cmd_task_merge(&db, &tenant, &agent, for_subject.as_deref(), &task),
+            } => cmd_task_merge(&db, pg_url, &tenant, &agent, for_subject.as_deref(), &task),
         },
         Commands::Verify {
             receipt,
@@ -435,27 +464,86 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
                 base_facts,
                 iterations,
                 json,
-            } => cmd_bench_scoped_read(scales, base_facts, iterations, json),
+            } => cmd_bench_scoped_read(pg_url, scales, base_facts, iterations, json),
         },
     }
 }
 
-fn open_db(db_path: &Path) -> Result<(GeometerDb, PathBuf), String> {
-    let (signing_key, key_path, _) = load_or_create_signing_key(db_path)?;
-    let db = GeometerDb::open_sqlite(db_path, signing_key).map_err(format_query_error)?;
-    Ok((db, key_path))
+fn open_db(
+    db_path: &Path,
+    postgres_url: Option<&str>,
+) -> Result<(GeometerDb, PathBuf, bool), String> {
+    let (signing_key, key_path, key_created) = load_or_create_signing_key(db_path)?;
+    let db = match postgres_url {
+        Some(url) => GeometerDb::open_postgres(url, signing_key).map_err(format_query_error)?,
+        None => GeometerDb::open_sqlite(db_path, signing_key).map_err(format_query_error)?,
+    };
+    Ok((db, key_path, key_created))
 }
 
-fn cmd_init(db_path: &Path, demo: Option<&str>) -> Result<ExitCode, String> {
-    let (signing_key, key_path, key_created) = load_or_create_signing_key(db_path)?;
-    let db = GeometerDb::open_sqlite(db_path, signing_key).map_err(format_query_error)?;
+fn describe_backend(db_path: &Path, postgres_url: Option<&str>) -> String {
+    match postgres_url {
+        Some(_) => "PostgreSQL RLS (via --postgres-url / GEOMETERDB_POSTGRES_URL)".to_string(),
+        None => db_path.display().to_string(),
+    }
+}
+
+fn parse_required_evidence(spec: &str) -> Result<RequiredEvidence, String> {
+    let parts: Vec<&str> = spec.split(':').collect();
+    let (entity_id, predicate, scope) = match parts.as_slice() {
+        [entity, pred] => (*entity, *pred, ValidityScope::ExecutionTime),
+        [entity, pred, scope_str] => {
+            let scope = match scope_str.trim().to_ascii_lowercase().as_str() {
+                "case" | "case_time" => ValidityScope::CaseTime,
+                "exec" | "execution" | "execution_time" => ValidityScope::ExecutionTime,
+                other => {
+                    return Err(format!(
+                        "Invalid validity scope '{other}' in --require '{spec}'. Expected `:case` or `:exec`."
+                    ));
+                }
+            };
+            (*entity, *pred, scope)
+        }
+        _ => {
+            return Err(format!(
+                "Invalid --require value '{spec}'. Expected `<ENTITY_ID:PREDICATE[:case|exec]>` (e.g. `policy_india_credit_v1:policy.max_credit_inr:exec`)."
+            ));
+        }
+    };
+
+    let entity_id = entity_id.trim();
+    let predicate = predicate.trim();
+    if entity_id.is_empty() || predicate.is_empty() {
+        return Err(format!(
+            "Invalid --require value '{spec}': both entity ID and predicate must be non-empty."
+        ));
+    }
+
+    Ok(RequiredEvidence {
+        entity_id: entity_id.to_string(),
+        predicate: predicate.to_string(),
+        validity_scope: scope,
+        min_authority: None,
+    })
+}
+
+fn cmd_init(
+    db_path: &Path,
+    postgres_url: Option<&str>,
+    demo: Option<&str>,
+) -> Result<ExitCode, String> {
+    let (db, key_path, key_created) = open_db(db_path, postgres_url)?;
 
     println!("Initialized GeometerDB");
-    println!("  Database:   {}", db_path.display());
+    println!("  Database:   {}", describe_backend(db_path, postgres_url));
     println!(
         "  SigningKey: {} ({})",
         key_path.display(),
-        if key_created { "created" } else { "reused existing" }
+        if key_created {
+            "created"
+        } else {
+            "reused existing"
+        }
     );
     println!("  PublicKey:  {}", db.verifying_key_hex());
 
@@ -466,7 +554,10 @@ fn cmd_init(db_path: &Path, demo: Option<&str>) -> Result<ExitCode, String> {
                 let summary = seed_billing_credit_demo(&db)?;
                 println!("\nSeeded Demo: billing-credit");
                 println!("  Tenant:             {}", summary.tenant_id);
-                println!("  Taxonomy Snapshot:  {}", short_hex(&summary.taxonomy_snapshot_id));
+                println!(
+                    "  Taxonomy Snapshot:  {}",
+                    short_hex(&summary.taxonomy_snapshot_id)
+                );
                 println!(
                     "  Branches:           Org -> India Retail (0x{}) -> Billing & Credits (0x{}), Support (0x{}); Payroll (0x{}, restricted)",
                     summary.india_retail_prefix_hex,
@@ -484,15 +575,13 @@ fn cmd_init(db_path: &Path, demo: Option<&str>) -> Result<ExitCode, String> {
                 println!("\nNext 3 commands to try:");
                 println!("  1. geometerdb status --db {db_arg}");
                 println!(
-                    "  2. geometerdb check-action --db {db_arg} --agent agent_support_1 --for customer_418 --branch india_retail --action billing.issue_credit --target customer_418 --target policy_india_credit_v1 --ask \"Can I issue a 5000 INR credit?\" --save-prep ./prep.json"
+                    "  2. geometerdb check-action --db {db_arg} --agent agent_support_1 --for customer_418 --branch india_retail --action billing.issue_credit --target customer_418 --target policy_india_credit_v1 --require policy_india_credit_v1:policy.max_credit_inr --require customer_418:billing.remaining_credit_inr:exec --args-json '{{\"amount_inr\":5000}}' --ask \"Can I issue a 5000 INR credit?\""
                 );
                 println!(
-                    "  3. geometerdb commit-action --db {db_arg} --prep ./prep.json --cas-ok true --commit-ref ledger_tx_1001 --save-receipt ./action_receipt.json --save-context ./context_receipt.json"
+                    "  3. geometerdb commit-action --db {db_arg} --id <PREPARED_ACTION_ID> --outcome committed --ref ledger_tx_1001 --args-json '{{\"amount_inr\":5000}}' --out ./action_receipt.json"
                 );
                 println!("\nThen verify offline:");
-                println!(
-                    "     geometerdb verify ./action_receipt.json --context ./context_receipt.json"
-                );
+                println!("     geometerdb verify ./action_receipt.json");
             }
             other => {
                 return Err(format!(
@@ -510,15 +599,19 @@ fn cmd_init(db_path: &Path, demo: Option<&str>) -> Result<ExitCode, String> {
     Ok(ExitCode::SUCCESS)
 }
 
-fn cmd_status(db_path: &Path, tenant: &str) -> Result<ExitCode, String> {
-    if !db_path.exists() {
+fn cmd_status(
+    db_path: &Path,
+    postgres_url: Option<&str>,
+    tenant: &str,
+) -> Result<ExitCode, String> {
+    if postgres_url.is_none() && !db_path.exists() {
         return Err(format!(
             "Database file '{}' does not exist yet. Run `geometerdb init --db {} --demo billing-credit` first.",
             db_path.display(),
             db_path.display()
         ));
     }
-    let (db, _) = open_db(db_path)?;
+    let (db, _, _) = open_db(db_path, postgres_url)?;
     let snap = db
         .store()
         .get_current_snapshot(tenant)
@@ -541,7 +634,7 @@ fn cmd_status(db_path: &Path, tenant: &str) -> Result<ExitCode, String> {
         .map_err(|e| format!("Failed to read taxonomy: {e}"))?;
 
     println!("GeometerDB Status");
-    println!("  Database:           {}", db_path.display());
+    println!("  Database:           {}", describe_backend(db_path, postgres_url));
     println!("  Tenant:             {tenant}");
     println!("  Privacy Mode:       standard-vpc");
     println!("  Signer Public Key:  {}", db.verifying_key_hex());
@@ -583,6 +676,7 @@ fn cmd_status(db_path: &Path, tenant: &str) -> Result<ExitCode, String> {
 #[allow(clippy::too_many_arguments)]
 fn cmd_query(
     db_path: &Path,
+    postgres_url: Option<&str>,
     tenant: &str,
     agent: &str,
     for_subject: Option<&str>,
@@ -591,11 +685,8 @@ fn cmd_query(
     top_k: usize,
     save_receipt: Option<&Path>,
 ) -> Result<ExitCode, String> {
-    let (db, _) = open_db(db_path)?;
+    let (db, _, _) = open_db(db_path, postgres_url)?;
     let as_of = now_unix_ms();
-    let _ = db
-        .hydrate_bm25_for_tenant(tenant, as_of)
-        .map_err(format_query_error)?;
     let principal = build_principal_context_from_store(&db, tenant, agent, for_subject)?;
 
     let mut req = RecallRequest::action_grade(ask, as_of);
@@ -667,6 +758,7 @@ fn cmd_query(
 #[allow(clippy::too_many_arguments)]
 fn cmd_check_action(
     db_path: &Path,
+    postgres_url: Option<&str>,
     tenant: &str,
     agent: &str,
     for_subject: Option<&str>,
@@ -674,29 +766,47 @@ fn cmd_check_action(
     action: &str,
     targets: Vec<String>,
     ask: &str,
+    require_specs: Vec<String>,
+    args_json_raw: Option<&str>,
+    idempotency_key: Option<String>,
     ttl_ms: i64,
     enforcement: ConditionalWriteSupport,
-    save_prep: Option<&Path>,
+    out_path: Option<&Path>,
 ) -> Result<ExitCode, String> {
-    let (db, _) = open_db(db_path)?;
+    let (db, _, _) = open_db(db_path, postgres_url)?;
     let as_of = now_unix_ms();
-    let _ = db
-        .hydrate_bm25_for_tenant(tenant, as_of)
-        .map_err(format_query_error)?;
     let principal = build_principal_context_from_store(&db, tenant, agent, for_subject)?;
 
+    let required_evidence = require_specs
+        .iter()
+        .map(|spec| parse_required_evidence(spec))
+        .collect::<Result<Vec<_>, _>>()?;
+
+    let args_json: Option<Value> = match args_json_raw {
+        Some(raw) => {
+            let parsed: Value = serde_json::from_str(raw)
+                .map_err(|e| format!("Invalid --args-json payload: {e}"))?;
+            Some(parsed)
+        }
+        None => None,
+    };
+
+    let mut recall = RecallRequest::action_grade(ask, as_of);
+    recall.subject_id = for_subject.map(str::to_string);
+    recall.branch_id = branch.map(str::to_string);
+    recall.top_k = 10;
+    recall.seed_entity_ids = targets.clone();
+
     let prep_req = ActionPrepRequest {
-        tenant_id: tenant.to_string(),
+        recall,
         action_kind: action.to_string(),
-        query_text: ask.to_string(),
         target_entity_ids: targets.clone(),
-        subject_id: for_subject.map(str::to_string),
-        branch_id: branch.map(str::to_string),
-        as_of,
-        recorded_as_of: None,
         ttl_ms,
         source_enforcement_mode: enforcement,
-        top_k: 10,
+        required_evidence,
+        args_json,
+        idempotency_key,
+        case_as_of: None,
     };
 
     let prep = db
@@ -705,12 +815,13 @@ fn cmd_check_action(
 
     let verdict_banner = if prep.authorized_facts.is_empty() {
         "NEEDS REVIEW (no authorized action-grade facts found for this scope)"
-    } else if enforcement == ConditionalWriteSupport::EnforcedCas {
+    } else if prep.source_enforcement_mode == ConditionalWriteSupport::EnforcedCas {
         "ALLOW WITH PRECONDITIONS (downstream CAS enforced)"
     } else {
         "PROCEED WITH WARNING (downstream target is NOT CAS-enforced)"
     };
 
+    println!("Prepared Action ID: {}", prep.prepared_action_id);
     println!("PRE-ACTION CHECK");
     println!("  Verdict:          {verdict_banner}");
     println!("  Action:           {action}");
@@ -722,8 +833,12 @@ fn cmd_check_action(
             .unwrap_or_default()
     );
     println!("  Targets:          {}", targets.join(", "));
-    println!("  Enforcement Mode: {}", enforcement.as_str());
-    println!("  ACL Revision:     {}", prep.acl_revision);
+    println!("  Idempotency Key:  {}", prep.idempotency_key);
+    if let Some(ref digest) = prep.args_digest {
+        println!("  Args Digest:      {digest}");
+    }
+    println!("  Enforcement Mode: {}", prep.source_enforcement_mode.as_str());
+    println!("  ACL Revision:     {}", prep.acl_revision_prepared);
     println!(
         "  Valid Until:      {} (TTL {} ms)",
         format_ts_ms(prep.valid_until_ms),
@@ -744,31 +859,29 @@ fn cmd_check_action(
             .map(|t| format!("  etag/version={t}"))
             .unwrap_or_default();
         println!(
-            "  {}. {} ({}:{})  digest={}{}",
+            "  {}. {} ({}:{}) [{}]  digest={}{}",
             idx + 1,
             pre.fact_id,
             pre.entity_id,
             pre.predicate,
+            pre.validity_scope.as_str(),
             short_hex(&pre.fact_digest),
             tok
         );
     }
 
-    if let Some(path) = save_prep {
-        let saved = SavedActionPrep {
-            tenant_id: tenant.to_string(),
-            principal_id: agent.to_string(),
-            delegated_subject_id: for_subject.map(str::to_string),
-            action_kind: action.to_string(),
-            target_entity_ids: targets,
-            prep,
-        };
-        let json_str = serde_json::to_string_pretty(&saved)
-            .map_err(|e| format!("Failed to serialize prepared action bundle: {e}"))?;
+    if let Some(path) = out_path {
+        let json_str = serde_json::to_string_pretty(&prep)
+            .map_err(|e| format!("Failed to serialize prepared action JSON: {e}"))?;
         std::fs::write(path, json_str)
-            .map_err(|e| format!("Could not write prep file '{}': {e}", path.display()))?;
-        println!("\nSaved prepared action bundle to {}", path.display());
+            .map_err(|e| format!("Could not write prepared action to '{}': {e}", path.display()))?;
+        println!("\nSaved prepared action JSON to {}", path.display());
     }
+
+    println!(
+        "\nNext step — record downstream outcome:\n  geometerdb commit-action --id {} --outcome committed --ref ledger_tx_1001",
+        prep.prepared_action_id
+    );
 
     Ok(ExitCode::SUCCESS)
 }
@@ -776,57 +889,56 @@ fn cmd_check_action(
 #[allow(clippy::too_many_arguments)]
 fn cmd_commit_action(
     db_path: &Path,
-    prep_path: &Path,
-    cas_ok: bool,
+    postgres_url: Option<&str>,
+    tenant: &str,
+    prepared_action_id: &str,
+    outcome: CliExternalOutcome,
     commit_ref: Option<String>,
-    abort_reason: Option<String>,
-    enforcement_override: Option<ConditionalWriteSupport>,
-    save_receipt: Option<&Path>,
-    save_context: Option<&Path>,
+    reason: Option<String>,
+    args_json_raw: Option<&str>,
+    committed_at: Option<i64>,
+    out_path: Option<&Path>,
 ) -> Result<ExitCode, String> {
-    let raw_prep = std::fs::read_to_string(prep_path).map_err(|e| {
-        format!(
-            "Could not read prepared action file '{}': {e}. Run `geometerdb check-action --save-prep {}` first.",
-            prep_path.display(),
-            prep_path.display()
-        )
-    })?;
-    let saved: SavedActionPrep = serde_json::from_str(&raw_prep).map_err(|e| {
-        format!(
-            "Prepared action file '{}' is not valid GeometerDB prep JSON: {e}",
-            prep_path.display()
-        )
-    })?;
+    let (db, _, _) = open_db(db_path, postgres_url)?;
 
-    let (db, _) = open_db(db_path)?;
-    let principal = build_principal_context_allowing_revoked(
-        &db,
-        &saved.tenant_id,
-        &saved.principal_id,
-        saved.delegated_subject_id.as_deref(),
-    )?;
+    let external_outcome = match outcome {
+        CliExternalOutcome::Committed => ExternalOutcome::ConfirmedCommitted { commit_ref },
+        CliExternalOutcome::Aborted => ExternalOutcome::ConfirmedAborted {
+            reason: reason.unwrap_or_else(|| "external_aborted".to_string()),
+        },
+        CliExternalOutcome::Reconciling => ExternalOutcome::AwaitingReconciliation {
+            reason: reason.unwrap_or_else(|| "external_timeout".to_string()),
+        },
+    };
 
-    let enforcement = enforcement_override.unwrap_or(saved.prep.source_enforcement_mode);
-    let committed_at_ms = now_unix_ms();
+    let args_digest = match args_json_raw {
+        Some(raw) => {
+            let parsed: Value = serde_json::from_str(raw)
+                .map_err(|e| format!("Invalid --args-json payload: {e}"))?;
+            Some(
+                compute_args_digest(&parsed)
+                    .map_err(|e| format!("Failed to compute args digest: {e}"))?,
+            )
+        }
+        None => None,
+    };
+
+    let committed_at_ms = committed_at.unwrap_or_else(now_unix_ms);
 
     let commit_req = ActionCommitRequest {
-        tenant_id: saved.tenant_id.clone(),
-        action_kind: saved.action_kind.clone(),
-        target_entity_ids: saved.target_entity_ids.clone(),
-        context_receipt: saved.prep.context_receipt.clone(),
-        acl_revision_prepared: saved.prep.acl_revision,
-        preconditions: saved.prep.preconditions.clone(),
-        valid_until_ms: saved.prep.valid_until_ms,
+        tenant_id: tenant.to_string(),
+        prepared_action_id: prepared_action_id.to_string(),
+        external_outcome,
         committed_at_ms,
-        source_enforcement_mode: enforcement,
-        external_cas_succeeded: cas_ok,
-        external_commit_ref: commit_ref,
-        external_abort_reason: abort_reason,
+        args_digest,
+        principal_id: None,
+        delegated_subject_id: None,
     };
 
     let resp = db
-        .commit_action_outcome(&principal, &commit_req)
+        .commit_action(&commit_req)
         .map_err(format_query_error)?;
+    let payload = &resp.action_receipt.payload;
 
     let outcome_label = match resp.outcome {
         ActionOutcome::Committed => "COMMITTED",
@@ -834,26 +946,37 @@ fn cmd_commit_action(
         ActionOutcome::AbortedStalePrecondition => "ABORTED_STALE_PRECONDITION",
         ActionOutcome::AbortedRevokedAcl => "ABORTED_REVOKED_ACL",
         ActionOutcome::AbortedExpired => "ABORTED_EXPIRED",
+        ActionOutcome::AwaitingReconciliation => "AWAITING_RECONCILIATION",
     };
 
     println!("ACTION COMMIT RESULT");
-    println!("  Outcome:          {} ({outcome_label})", resp.outcome.as_str());
-    println!("  Verdict:          {}", resp.plain_english_verdict);
     println!(
-        "  Action Receipt:   {}",
-        resp.action_receipt.payload.receipt_id
+        "  Outcome:             {} ({outcome_label})",
+        resp.outcome.as_str()
     );
-    println!("  Receipt Digest:   {}", resp.action_receipt_hash);
     println!(
-        "  ACL Revision:     {} -> {}",
-        resp.action_receipt.payload.acl_revision_prepared,
-        resp.action_receipt.payload.acl_revision_committed
+        "  Prepared Action ID:  {}",
+        payload
+            .prepared_action_id
+            .as_deref()
+            .unwrap_or(prepared_action_id)
     );
-    if let Some(ref ext_ref) = resp.action_receipt.payload.external_commit_ref {
-        println!("  External Ref:     {ext_ref}");
+    println!("  Action Receipt ID:   {}", payload.receipt_id);
+    println!("  Audit Seq:           {}", resp.audit_seq);
+    if let Some(ref note) = payload.reconciliation_note {
+        println!("  Reconciliation Note: {note}");
     }
-    if let Some(ref reason) = resp.action_receipt.payload.abort_reason {
-        println!("  Abort Reason:     {reason}");
+    println!("  Verdict:             {}", resp.plain_english_verdict);
+    println!("  Receipt Digest:      {}", resp.action_receipt_hash);
+    println!(
+        "  ACL Revision:        {} -> {}",
+        payload.acl_revision_prepared, payload.acl_revision_committed
+    );
+    if let Some(ref ext_ref) = payload.external_commit_ref {
+        println!("  External Ref:        {ext_ref}");
+    }
+    if let Some(ref abort_reason) = payload.abort_reason {
+        println!("  Abort Reason:        {abort_reason}");
     }
 
     if !resp.warnings.is_empty() {
@@ -863,40 +986,37 @@ fn cmd_commit_action(
         }
     }
 
-    if let Some(path) = save_receipt {
+    if let Some(path) = out_path {
         let json_str = serde_json::to_string_pretty(&resp.action_receipt)
             .map_err(|e| format!("Failed to format ActionReceipt JSON: {e}"))?;
         std::fs::write(path, json_str)
             .map_err(|e| format!("Could not write ActionReceipt to '{}': {e}", path.display()))?;
         println!("\nSaved signed ActionReceipt to {}", path.display());
     }
-    if let Some(path) = save_context {
-        let json_str = serde_json::to_string_pretty(&saved.prep.context_receipt)
-            .map_err(|e| format!("Failed to format ContextReceipt JSON: {e}"))?;
-        std::fs::write(path, json_str).map_err(|e| {
-            format!(
-                "Could not write paired ContextReceipt to '{}': {e}",
-                path.display()
-            )
-        })?;
-        println!("Saved paired ContextReceipt to {}", path.display());
-    }
 
-    println!(
-        "\nInspect timeline anytime:\n  geometerdb explain-action --db {} {}",
-        db_path.display(),
-        resp.action_receipt.payload.receipt_id
-    );
+    if postgres_url.is_some() {
+        println!(
+            "\nInspect timeline anytime:\n  geometerdb explain-action {}",
+            payload.receipt_id
+        );
+    } else {
+        println!(
+            "\nInspect timeline anytime:\n  geometerdb explain-action --db {} {}",
+            db_path.display(),
+            payload.receipt_id
+        );
+    }
 
     Ok(ExitCode::SUCCESS)
 }
 
 fn cmd_explain_action(
     db_path: &Path,
+    postgres_url: Option<&str>,
     tenant: &str,
     action_receipt_id: &str,
 ) -> Result<ExitCode, String> {
-    let (db, _) = open_db(db_path)?;
+    let (db, _, _) = open_db(db_path, postgres_url)?;
     let exp = db
         .explain_action(tenant, action_receipt_id)
         .map_err(format_query_error)?;
@@ -922,6 +1042,9 @@ fn cmd_explain_action(
         "  Action Receipt:   {}",
         exp.action_receipt.payload.receipt_id
     );
+    if let Some(ref prep_id) = exp.action_receipt.payload.prepared_action_id {
+        println!("  Prepared Action:  {prep_id}");
+    }
     println!(
         "  Context Receipt:  {}",
         exp.action_receipt.payload.context_receipt_id
@@ -931,6 +1054,9 @@ fn cmd_explain_action(
         exp.action_receipt.payload.action_kind
     );
     println!("  Outcome:          {}", exp.outcome.as_str());
+    if let Some(ref note) = exp.action_receipt.payload.reconciliation_note {
+        println!("  Reconciliation:   {note}");
+    }
     println!(
         "  ACL Changed?:     {}",
         if exp.acl_changed_between_read_and_commit {
@@ -980,11 +1106,12 @@ fn cmd_explain_action(
 
 fn cmd_task_open(
     db_path: &Path,
+    postgres_url: Option<&str>,
     tenant: &str,
     agent: &str,
     for_subject: Option<&str>,
 ) -> Result<ExitCode, String> {
-    let (db, _) = open_db(db_path)?;
+    let (db, _, _) = open_db(db_path, postgres_url)?;
     let principal = build_principal_context_from_store(&db, tenant, agent, for_subject)?;
     let now = now_unix_ms();
     let task = db
@@ -1008,8 +1135,11 @@ fn cmd_task_open(
     Ok(ExitCode::SUCCESS)
 }
 
-fn cmd_task_propose(args: TaskProposeArgs) -> Result<ExitCode, String> {
-    let (db, _) = open_db(&args.db)?;
+fn cmd_task_propose(
+    args: TaskProposeArgs,
+    postgres_url: Option<&str>,
+) -> Result<ExitCode, String> {
+    let (db, _, _) = open_db(&args.db, postgres_url)?;
     let principal = build_principal_context_from_store(
         &db,
         &args.tenant,
@@ -1083,12 +1213,13 @@ fn cmd_task_propose(args: TaskProposeArgs) -> Result<ExitCode, String> {
 
 fn cmd_task_merge(
     db_path: &Path,
+    postgres_url: Option<&str>,
     tenant: &str,
     agent: &str,
     for_subject: Option<&str>,
     task_id: &str,
 ) -> Result<ExitCode, String> {
-    let (db, _) = open_db(db_path)?;
+    let (db, _, _) = open_db(db_path, postgres_url)?;
     let principal = build_principal_context_allowing_revoked(&db, tenant, agent, for_subject)?;
     let now = now_unix_ms();
     let report = db
@@ -1195,17 +1326,35 @@ fn cmd_verify(
 }
 
 fn cmd_bench_scoped_read(
+    postgres_url: Option<&str>,
     scales: Vec<usize>,
     base_facts: usize,
     iterations: usize,
     as_json: bool,
 ) -> Result<ExitCode, String> {
-    let report = run_scoped_read_benchmark(&BenchConfig {
+    let config = BenchConfig {
         scales,
         base_facts,
         iterations,
-    })?;
+    };
 
+    if let Some(url) = postgres_url {
+        let report = run_postgres_scoped_read_benchmark(url, &config)?;
+        if as_json {
+            let out = serde_json::to_string_pretty(&report)
+                .map_err(|e| format!("Failed to serialize PostgreSQL benchmark JSON: {e}"))?;
+            println!("{out}");
+        } else {
+            print!("{}", format_postgres_markdown_report(&report));
+        }
+        return if report.all_parity_checks_passed {
+            Ok(ExitCode::SUCCESS)
+        } else {
+            Ok(ExitCode::FAILURE)
+        };
+    }
+
+    let report = run_scoped_read_benchmark(&config)?;
     if as_json {
         let out = serde_json::to_string_pretty(&report)
             .map_err(|e| format!("Failed to serialize benchmark JSON: {e}"))?;

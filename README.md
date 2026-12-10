@@ -2,7 +2,7 @@
 
 **GeometerDB is a verifiable, policy-aware database for AI agents — built to store and serve the facts an agent can safely rely on before taking a real-world action, and to prove afterward why it acted.**
 
-> **Status (`v0.1.0-alpha`, Apache-2.0):** `94/94` tests passing (including the 6-scenario billing credit pilot), `6/6` automated workspace gates passing (`purity`, `isolation`, `layers`, `licences`, `words`, `boundary`), SQLite WAL 1x/10x/100x scoped-read benchmark measured (`0.34 ms` p95 at 100,000 unrelated facts, `1.08x` growth, `PASS (5/5)` parity), and live PostgreSQL 17 `FORCE ROW LEVEL SECURITY` migration + tenant isolation verified in CI. Live PostgreSQL 17 1x/10x/100x benchmarks and forced cold-cache trials are tracked openly in [bench/scoped-read/RESULTS.md](bench/scoped-read/RESULTS.md).
+> **Status (`v0.1.0-alpha`, Apache-2.0):** Embedded SQLite WAL and live PostgreSQL 17 (`FORCE ROW LEVEL SECURITY`) backends behind one `GeometerDb` API, `6/6` automated workspace gates (`purity`, `isolation`, `layers`, `licences`, `words`, `boundary`), 10-scenario billing credit pilot + SQLite/PostgreSQL backend parity suite, and measured SQLite WAL 1x/10x/100x scoped-read benchmark (`0.34 ms` p95 at 100,000 unrelated facts, `1.08x` growth, `PASS (5/5)` parity). Live PostgreSQL 17 1x/10x/100x benchmarks and forced cold-cache trials are tracked openly in [bench/scoped-read/RESULTS.md](bench/scoped-read/RESULTS.md).
 
 *(GeometerDB is the open-source database engine under [Geometer Memory](https://memory.geometer.dev/db) — see the [GeometerDB documentation](https://docs.geometer.dev/memory/geometerdb/).)*
 
@@ -57,7 +57,7 @@ With GeometerDB:
 
 | Layer | What it includes | Home |
 | --- | --- | --- |
-| **GeometerDB** *(open-source engine, Apache-2.0)* | Embeddable Rust/SQLite/PostgreSQL engine: bitemporal EAVT facts, supplied taxonomy prefix cones, ACL + `act-as` delegation intersection, epistemic write/read guards, scoped reads, O(1) incremental 256-bucket snapshot digests, per-subject `AES-256-GCM` crypto-shredding, `prepare_action` / `commit_action_outcome` preconditions & `ActionReceipt`, task-scoped proposed writes & re-validated merge, standalone zero-I/O offline verifier (`geometerdb-verify`), and CLI (`geometerdb`). | `GeometerLabs/geometerdb` *(this repo)* |
+| **GeometerDB** *(open-source engine, Apache-2.0)* | Embeddable Rust/SQLite/PostgreSQL (`SyncPostgresStore` + `FORCE ROW LEVEL SECURITY`) engine: bitemporal EAVT facts, supplied taxonomy prefix cones, ACL + `act-as` delegation intersection, epistemic write/read guards, scoped reads with automatic restart BM25 hydration, O(1) incremental 256-bucket snapshot digests, 7-table subject erasure & per-subject `AES-256-GCM` crypto-shredding, durable `prepare_action` / idempotent `commit_action_outcome` (`RequiredEvidence`, `args_digest`, `AwaitingReconciliation`) & `ActionReceipt`, task-scoped proposed writes & re-validated merge, standalone zero-I/O offline verifier (`geometerdb-verify`), and CLI (`geometerdb`). | `GeometerLabs/geometerdb` *(this repo)* |
 | **Geometer Memory** *(complete enterprise product)* | Built on GeometerDB: HTTP/gRPC & Remote OAuth 2.1 MCP server, SSO/OIDC + SCIM, SaaS & folder connectors, guided browser setup wizard, 5-mode private Memory Visualiser & Quarantine Console, Simple/Technical UI modes, desktop packaging, curated enterprise screening rulepacks, and confidential-computing deployments. | [memory.geometer.dev/db](https://memory.geometer.dev/db) |
 
 ---
@@ -74,17 +74,17 @@ Measured on local SQLite WAL (warm cache, 3 warmup runs + 25 timed iterations pe
 
 - **p95 scaling (1x -> 100x):** **`1.08x`** for GeometerDB Scoped vs. **`158.29x`** for legacy full-scan (`PASS (5/5)` exact fact ID, digest, and snapshot root parity at every scale).
 - **Ed25519 receipt signing overhead:** `0.052–0.053 ms` p50; write-to-visible lag `0.49–2.40 ms` p50 (`0.54–5.58 ms` p95).
-- **Verification suite:** `94/94` workspace & integration tests passing (including the 6-scenario billing credit pilot) and `6/6` automated workspace gates passing (`purity`, `isolation`, `layers`, `licences`, `words`, `boundary`).
+- **Verification suite:** full workspace unit/integration tests, 10-scenario billing credit pilot, SQLite/PostgreSQL end-to-end backend parity tests, and `6/6` automated workspace gates (`purity`, `isolation`, `layers`, `licences`, `words`, `boundary`).
 - **Untested boundaries (tracked in [bench/scoped-read/RESULTS.md](bench/scoped-read/RESULTS.md)):**
-  - Measured on local-disk SQLite WAL only; live PostgreSQL 17 1x/10x/100x benchmark is a separate open gate (PostgreSQL 17 RLS migration and two-tenant isolation are tested in CI).
+  - Table numbers above were measured on local-disk SQLite WAL; run `geometerdb bench scoped-read --postgres-url <URL>` to measure live PostgreSQL 17 RLS scaling on your target host (PostgreSQL 17 RLS isolation and full public-API backend parity are verified in CI).
   - Warm page cache only; forced cold-disk eviction trials have not yet been run.
   - Single-process interleaved writes; multi-host network write contention has not yet been benchmarked.
 
 ---
 
-## 5-Minute Quickstart (local SQLite demo)
+## 5-Minute Quickstart (SQLite or PostgreSQL)
 
-Requires Rust `1.85+`.
+Requires Rust `1.85+`. Every CLI command accepts `--db <path>` (local SQLite WAL, default `./geometer.db`) or `--postgres-url <URL>` (or `GEOMETERDB_POSTGRES_URL`).
 
 ```bash
 # 1. Initialize a local SQLite database with the billing-credit example
@@ -92,7 +92,8 @@ cargo run --release -p geometerdb-cli -- init \
   --db ./geometer.db \
   --demo billing-credit
 
-# 2. Check whether the support agent can issue Customer #418 a 5000 INR credit
+# 2. Prepare an action with mandatory evidence checks and bound arguments
+#    (prints `Prepared Action ID: prep_...` — no intermediate temp file required)
 cargo run --release -p geometerdb-cli -- check-action \
   --db ./geometer.db \
   --agent agent_support_1 \
@@ -101,30 +102,99 @@ cargo run --release -p geometerdb-cli -- check-action \
   --action billing.issue_credit \
   --target customer_418 \
   --target policy_india_credit_v1 \
-  --ask "Can I issue a 5000 INR credit?" \
-  --save-prep ./prep.json
+  --require policy_india_credit_v1:policy.max_credit_inr \
+  --require customer_418:billing.remaining_credit_inr:exec \
+  --args-json '{"amount_inr":5000,"currency":"INR"}' \
+  --ask "Can I issue a 5000 INR credit?"
 
-# 3. Record the downstream conditional commit outcome and save signed receipts
+# 3. Record the downstream outcome by prepared action ID (`committed`, `aborted`, or `reconciling`)
 cargo run --release -p geometerdb-cli -- commit-action \
   --db ./geometer.db \
-  --prep ./prep.json \
-  --cas-ok true \
-  --commit-ref ledger_tx_1001 \
-  --save-receipt ./action_receipt.json \
-  --save-context ./context_receipt.json
+  --id <prepared_action_id> \
+  --outcome committed \
+  --ref ledger_tx_1001 \
+  --args-json '{"amount_inr":5000,"currency":"INR"}' \
+  --out ./action_receipt.json
 
-# 4. Reconstruct the action timeline (use the receipt ID printed by commit-action)
+# 4. Reconstruct the action timeline (use the Action Receipt ID printed by commit-action)
 cargo run --release -p geometerdb-cli -- explain-action \
   --db ./geometer.db \
   <action_receipt_id>
 
-# 5. Verify both signed receipts offline using geometerdb-verify
-cargo run --release -p geometerdb-cli -- verify \
-  ./action_receipt.json \
-  --context ./context_receipt.json
+# 5. Verify the signed ActionReceipt offline using geometerdb-verify
+cargo run --release -p geometerdb-cli -- verify ./action_receipt.json
 
-# 6. Reproduce the 1x / 10x / 100x scoped-read SQLite WAL benchmark
+# 6. Reproduce the 1x / 10x / 100x scoped-read benchmark (SQLite WAL or live PostgreSQL RLS)
 cargo run --release -p geometerdb-cli -- bench scoped-read --scales 1,10,100
+# cargo run --release -p geometerdb-cli -- bench scoped-read --scales 1,10 --postgres-url "$GEOMETERDB_POSTGRES_URL"
+```
+
+---
+
+## Embedded Rust API (SQLite & PostgreSQL)
+
+`GeometerDb` exposes the same API over SQLite WAL (`open_sqlite`), in-memory SQLite (`open_in_memory`), and PostgreSQL with `FORCE ROW LEVEL SECURITY` (`open_postgres`). On startup, `GeometerDb` automatically hydrates the in-memory BM25 index and erased-subject mask from persisted rows so lexical recall works across restarts without manual re-indexing.
+
+```rust
+use geometerdb_core::action::{
+    compute_args_digest, ConditionalWriteSupport, ExternalOutcome, RequiredEvidence, ValidityScope,
+};
+use geometerdb_query::{ActionCommitRequest, ActionPrepRequest, GeometerDb, RecallRequest};
+use serde_json::json;
+
+// Open durable SQLite WAL (or use `GeometerDb::open_postgres(&pg_url, signing_key)`).
+let db = GeometerDb::open_sqlite(std::path::Path::new("./geometer.db"), signing_key)?;
+
+let args = json!({ "amount_inr": 5000, "currency": "INR" });
+let mut recall = RecallRequest::action_grade("credit policy billing allowance", now_ms);
+recall.subject_id = Some("customer_418".into());
+recall.branch_id = Some("india_retail".into());
+
+// 1. Prepare action: fails closed if required evidence is missing or unauthorized.
+let prep = db.prepare_action(
+    &principal,
+    &ActionPrepRequest {
+        recall,
+        action_kind: "billing.issue_credit".into(),
+        target_entity_ids: vec!["customer_418".into(), "policy_india_credit_v1".into()],
+        ttl_ms: 60_000,
+        source_enforcement_mode: ConditionalWriteSupport::EnforcedCas,
+        required_evidence: vec![
+            RequiredEvidence {
+                entity_id: "policy_india_credit_v1".into(),
+                predicate: "policy.max_credit_inr".into(),
+                validity_scope: ValidityScope::ExecutionTime,
+                min_authority: None,
+            },
+        ],
+        args_json: Some(args.clone()),
+        idempotency_key: Some("credit-req-418-q4".into()),
+        case_as_of: None,
+    },
+)?;
+
+// 2. Execute downstream tool with prep.preconditions (e.g., ETag/version CAS), then commit by ID.
+//    Retries with the same prepared_action_id return the exact same receipt (idempotent).
+//    If a downstream write committed after a local precondition expired, GeometerDB records
+//    `ActionOutcome::AwaitingReconciliation` instead of falsely claiming it was blocked.
+let commit = db.commit_action(
+    &ActionCommitRequest {
+        tenant_id: "tenant_acme_retail".into(),
+        prepared_action_id: prep.prepared_action_id,
+        external_outcome: ExternalOutcome::ConfirmedCommitted {
+            commit_ref: Some("ledger_tx_1001".into()),
+        },
+        committed_at_ms: now_ms + 1_500,
+        args_digest: Some(compute_args_digest(&args)?),
+        principal_id: None,
+        delegated_subject_id: None,
+    },
+)?;
+
+// 3. Cryptographic subject erasure scrubs all 7 subject-bearing tables (facts_eavt,
+//    associative_edges, experience_log, episodes, task_proposals, quarantine, prepared_actions)
+//    and persists a signed zero-PII ErasureReceipt.
+let erasure_receipt = db.forget_subject(&admin_principal, "customer_418", "dsar-418", now_ms + 5_000)?;
 ```
 
 ---

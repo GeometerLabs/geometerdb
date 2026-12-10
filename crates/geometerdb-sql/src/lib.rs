@@ -8,18 +8,20 @@ pub mod schema;
 pub mod store;
 
 pub use models::{
-    prefix_hex_range, AuditChainEntry, FactQueryFilter, QuarantineItem, QuarantineKind,
-    QuarantineStatus, ScopedFactQuery, SnapshotState, StoreError, StoredAclGrant,
-    StoredActionCommit, StoredAgentTask, StoredEdge, StoredEntity, StoredEpisode, StoredExperience,
-    StoredFact, StoredTaskProposal, StoredTaxonomy, SubjectKeyRecord, SubjectKeyStatus,
+    prefix_hex_range, ActionCommitTxOutcome, AuditChainEntry, FactQueryFilter,
+    PreparedActionStatus, QuarantineItem, QuarantineKind, QuarantineStatus, ScopedFactQuery,
+    SnapshotState, StoreError, StoredAclGrant, StoredActionCommit, StoredAgentTask, StoredEdge,
+    StoredEntity, StoredEpisode, StoredExperience, StoredFact, StoredPreparedAction,
+    StoredTaskProposal, StoredTaxonomy, SubjectKeyRecord, SubjectKeyStatus, SubjectResidualCounts,
+    TaskMergeItemWrite,
 };
-pub use pg::{apply_postgres_migrations, bind_tenant_local, PostgresStore};
+pub use pg::{apply_postgres_migrations, bind_tenant_local, PostgresStore, SyncPostgresStore};
 pub use quarantine::{
     promote_quarantine_item, reject_quarantine_item, validate_taxonomy_promotion, PromotionOutcome,
     ProposedFactSpec, QuarantineError,
 };
 pub use schema::{ALL_TENANT_TABLES, POSTGRES_SCHEMA_SQL, SQLITE_SCHEMA_SQL};
-pub use store::{GeometerSqlStore, GeometerSqlStore as MemorySqlStore, SqliteStore};
+pub use store::{GeometerSqlStore, SqliteStore};
 
 #[cfg(test)]
 mod tests {
@@ -69,6 +71,7 @@ mod tests {
             superseded_at: INFINITY_TS,
             fact_digest: format!("{:0>64}", fact_id.len()),
             erased: false,
+            search_text: None,
         }
     }
 
@@ -403,6 +406,8 @@ mod tests {
             decided_at: None,
             decided_by: None,
             decision_note: None,
+            subject_id: None,
+            erased: false,
         };
         store.insert_quarantine(&contra_item).unwrap();
 
@@ -463,6 +468,8 @@ mod tests {
             decided_at: None,
             decided_by: None,
             decision_note: None,
+            subject_id: None,
+            erased: false,
         };
         assert!(matches!(
             validate_taxonomy_promotion(&skel, &base_tax),
@@ -824,7 +831,8 @@ mod tests {
         let store = SqliteStore::open_in_memory().expect("open in-memory");
         let tenant = "t_scoped";
 
-        // 1. All 16 tables must enforce FORCE ROW LEVEL SECURITY in PostgreSQL DDL.
+        // 1. All 17 tables must enforce FORCE ROW LEVEL SECURITY in PostgreSQL DDL.
+        assert_eq!(ALL_TENANT_TABLES.len(), 17);
         for table in ALL_TENANT_TABLES {
             let expected = format!("ALTER TABLE {table} FORCE ROW LEVEL SECURITY;");
             assert!(
@@ -1029,6 +1037,9 @@ mod tests {
                 disposition: MergeDisposition::Pending,
                 reason_code: None,
                 created_at: 265,
+                created_fact_id: None,
+                quarantine_id: None,
+                erased: false,
             })
             .unwrap();
         assert_eq!(store.list_task_proposals(tenant, "task_1").unwrap().len(), 1);
@@ -1045,5 +1056,315 @@ mod tests {
             .unwrap());
         let task = store.get_task(tenant, "task_1").unwrap().unwrap();
         assert_eq!(task.status, TaskStatus::PartiallyMerged);
+    }
+
+    #[test]
+    fn prepared_actions_atomic_commit_merge_full_erasure_and_list_tenants() {
+        use geometerdb_core::action::{ActionOutcome, ActionPrecondition, ConditionalWriteSupport};
+        use geometerdb_core::task::{MergeDisposition, TaskStatus};
+
+        let store = SqliteStore::open_in_memory().expect("open in-memory");
+        let tenant = "t_m1";
+        let subject = "subj_erasure_target";
+
+        // 1. Durable prepared_actions idempotency + conflict detection + atomic commit.
+        let prep = StoredPreparedAction {
+            tenant_id: tenant.into(),
+            prepared_action_id: "prep_1".into(),
+            idempotency_key: "idem_1".into(),
+            principal_id: "agent_1".into(),
+            delegated_subject_id: Some(subject.into()),
+            action_kind: "billing.issue_credit".into(),
+            target_entity_ids: vec!["ent_acct_1".into()],
+            args_digest: Some("ab".repeat(32)),
+            context_receipt_id: "ctx_1".into(),
+            context_receipt_hash: "11".repeat(32),
+            context_envelope_json: Some("{\"context\":\"secret\"}".into()),
+            acl_revision_prepared: 1,
+            taxonomy_snapshot_id: "22".repeat(32),
+            memory_snapshot_id: "33".repeat(32),
+            preconditions: vec![ActionPrecondition {
+                fact_id: "f_policy".into(),
+                fact_digest: "44".repeat(32),
+                entity_id: "ent_policy".into(),
+                predicate: "policy.cap".into(),
+                expected_valid_from: 100,
+                expected_valid_to: INFINITY_TS,
+                expected_recorded_at: 100,
+                validity_scope: geometerdb_core::action::ValidityScope::ExecutionTime,
+                external_version_token: Some("etag-1".into()),
+            }],
+            valid_until_ms: 9_000,
+            source_enforcement_mode: ConditionalWriteSupport::EnforcedCas,
+            status: PreparedActionStatus::Prepared,
+            action_receipt_id: None,
+            created_at_ms: 1_000,
+            finalized_at_ms: None,
+        };
+
+        let inserted = store.insert_prepared_action(&prep).unwrap();
+        assert_eq!(inserted.prepared_action_id, "prep_1");
+
+        // Idempotent retry with identical key + action_kind + principal_id + args_digest returns existing.
+        let mut retry_same = prep.clone();
+        retry_same.prepared_action_id = "prep_retry_ignored".into();
+        let retried = store.insert_prepared_action(&retry_same).unwrap();
+        assert_eq!(retried.prepared_action_id, "prep_1");
+
+        // Conflicting payload under same idempotency_key fails with StoreError::Conflict.
+        let mut conflict = prep.clone();
+        conflict.prepared_action_id = "prep_conflict".into();
+        conflict.args_digest = Some("ff".repeat(32));
+        assert!(matches!(
+            store.insert_prepared_action(&conflict),
+            Err(StoreError::Conflict(_))
+        ));
+
+        let audit_env = json!({
+            "payload": {
+                "receipt_id": "act_rcpt_1",
+                "kind": "action_receipt",
+                "prev_receipt_hash": null
+            },
+            "signature_hex": "aa".repeat(64)
+        });
+        let commit = StoredActionCommit {
+            tenant_id: tenant.into(),
+            receipt_id: "act_rcpt_1".into(),
+            context_receipt_id: "ctx_1".into(),
+            context_receipt_hash: "11".repeat(32),
+            principal_id: "agent_1".into(),
+            delegated_subject_id: Some(subject.into()),
+            action_kind: "billing.issue_credit".into(),
+            target_entity_ids: vec!["ent_acct_1".into()],
+            acl_revision_prepared: 1,
+            acl_revision_committed: 1,
+            source_enforcement_mode: ConditionalWriteSupport::EnforcedCas,
+            outcome: ActionOutcome::Committed,
+            external_commit_ref: Some("ext_tx_1".into()),
+            abort_reason: None,
+            envelope_json: audit_env.to_string(),
+            context_envelope_json: None,
+            committed_at_ms: 2_000,
+        };
+
+        let tx1 = store
+            .commit_action_atomic(
+                tenant,
+                "prep_1",
+                PreparedActionStatus::Committed,
+                &audit_env,
+                &commit,
+            )
+            .unwrap();
+        assert!(matches!(tx1, ActionCommitTxOutcome::CommittedNew(_)));
+        assert_eq!(store.list_audit_chain(tenant).unwrap().len(), 1);
+
+        // Second commit attempt returns AlreadyFinalized without duplicating audit_chain or action_commits.
+        let tx2 = store
+            .commit_action_atomic(
+                tenant,
+                "prep_1",
+                PreparedActionStatus::Committed,
+                &audit_env,
+                &commit,
+            )
+            .unwrap();
+        assert!(matches!(tx2, ActionCommitTxOutcome::AlreadyFinalized(_)));
+        assert_eq!(store.list_audit_chain(tenant).unwrap().len(), 1);
+        assert_eq!(store.list_action_commits(tenant, 10).unwrap().len(), 1);
+
+        // 2. Atomic task merge + idempotent retry.
+        store
+            .create_task(&StoredAgentTask {
+                tenant_id: tenant.into(),
+                task_id: "task_m1".into(),
+                principal_id: "agent_1".into(),
+                delegated_subject_id: Some(subject.into()),
+                base_snapshot_id: "00".repeat(32),
+                base_acl_revision: 1,
+                status: TaskStatus::Open,
+                created_at: 3_000,
+                closed_at: None,
+            })
+            .unwrap();
+
+        let prop_accept = StoredTaskProposal {
+            tenant_id: tenant.into(),
+            proposal_id: "p_accept".into(),
+            task_id: "task_m1".into(),
+            entity_id: "ent_acct_1".into(),
+            predicate: "support.note".into(),
+            value_json: json!("sensitive note for target"),
+            plane: EpistemicPlane::Observation,
+            authority_tier: AuthorityTier::ExtractedProposed,
+            sensitivity: Sensitivity::RestrictedPii,
+            subject_id: Some(subject.into()),
+            branch_prefix_hex: Some("00".into()),
+            episode_sha256: "cc".repeat(32),
+            span_start: Some(0),
+            span_end: Some(10),
+            extractor_id: Some("bot_1".into()),
+            confidence: 0.9,
+            touches_guarded_predicate: false,
+            referenced_fact_ids: vec![],
+            disposition: MergeDisposition::Pending,
+            reason_code: None,
+            created_at: 3_010,
+            created_fact_id: None,
+            quarantine_id: None,
+            erased: false,
+        };
+        let prop_quar = StoredTaskProposal {
+            proposal_id: "p_quar".into(),
+            predicate: "policy.override".into(),
+            plane: EpistemicPlane::World,
+            touches_guarded_predicate: true,
+            created_at: 3_020,
+            ..prop_accept.clone()
+        };
+        store.insert_task_proposal(&prop_accept).unwrap();
+        store.insert_task_proposal(&prop_quar).unwrap();
+
+        let mut merged_fact = sample_fact(
+            tenant,
+            "f_merged_1",
+            "ent_acct_1",
+            "support.note",
+            json!("sensitive note for target"),
+            AuthorityTier::ExtractedProposed,
+            3_100,
+            3_100,
+        );
+        merged_fact.plane = EpistemicPlane::Observation;
+        merged_fact.subject_id = Some(subject.into());
+        merged_fact.search_text = Some("searchable sensitive text".into());
+
+        let quar_item = QuarantineItem {
+            tenant_id: tenant.into(),
+            quarantine_id: "q_from_merge".into(),
+            kind: QuarantineKind::Proposal,
+            status: QuarantineStatus::Pending,
+            guard_code: "world_write_blocked".into(),
+            proposed_fact_json: json!({
+                "entity_id": "ent_acct_1",
+                "predicate": "policy.override",
+                "value": "sensitive",
+                "subject_id": subject
+            }),
+            existing_fact_id: None,
+            existing_value_json: Some(json!("old")),
+            proposed_parent_uuid: None,
+            proposed_child_uuid: None,
+            proposed_relation: None,
+            solely_semantic: false,
+            episode_sha256: Some("cc".repeat(32)),
+            span_start: Some(0),
+            span_end: Some(10),
+            extractor_id: Some("bot_1".into()),
+            branch_prefix_hex: Some("00".into()),
+            created_at: 3_100,
+            decided_at: None,
+            decided_by: None,
+            decision_note: None,
+            subject_id: None, // Intentionally None to verify JSON-based erasure detection too!
+            erased: false,
+        };
+
+        let merge_items = vec![
+            TaskMergeItemWrite {
+                proposal_id: "p_accept".into(),
+                disposition: MergeDisposition::Accepted,
+                reason_code: "accepted".into(),
+                fact_to_insert: Some(merged_fact),
+                quarantine_to_insert: None,
+            },
+            TaskMergeItemWrite {
+                proposal_id: "p_quar".into(),
+                disposition: MergeDisposition::Quarantined,
+                reason_code: "world_write_blocked".into(),
+                fact_to_insert: None,
+                quarantine_to_insert: Some(quar_item),
+            },
+        ];
+
+        let props_after = store
+            .merge_task_atomic(
+                tenant,
+                "task_m1",
+                TaskStatus::PartiallyMerged,
+                3_100,
+                &merge_items,
+            )
+            .unwrap();
+        assert_eq!(props_after.len(), 2);
+        assert_eq!(props_after[0].created_fact_id.as_deref(), Some("f_merged_1"));
+        assert_eq!(props_after[1].quarantine_id.as_deref(), Some("q_from_merge"));
+        assert_eq!(
+            store
+                .get_fact_by_id(tenant, "f_merged_1")
+                .unwrap()
+                .unwrap()
+                .search_text
+                .as_deref(),
+            Some("searchable sensitive text")
+        );
+
+        // Idempotent retry on already-closed task returns exact persisted proposals.
+        let props_retry = store
+            .merge_task_atomic(tenant, "task_m1", TaskStatus::Aborted, 3_200, &[])
+            .unwrap();
+        assert_eq!(props_retry, props_after);
+        assert_eq!(
+            store.get_task(tenant, "task_m1").unwrap().unwrap().status,
+            TaskStatus::PartiallyMerged
+        );
+
+        // 3. Residual payload audit before & after full 7-table subject erasure.
+        let before = store
+            .count_subject_residual_payloads(tenant, subject)
+            .unwrap();
+        assert_eq!(before.facts, 1);
+        assert_eq!(before.task_proposals, 2);
+        assert_eq!(before.quarantine, 1);
+        assert_eq!(before.prepared_actions, 1);
+        assert!(before.total() >= 5);
+
+        let purged = store.purge_subject_records(tenant, subject).unwrap();
+        assert!(purged >= 5);
+
+        let after = store
+            .count_subject_residual_payloads(tenant, subject)
+            .unwrap();
+        assert_eq!(after.total(), 0, "residual payloads must be zero after purge: {after:?}");
+        assert!(
+            store
+                .get_fact_by_id(tenant, "f_merged_1")
+                .unwrap()
+                .unwrap()
+                .search_text
+                .is_none()
+        );
+        let scrubbed_prep = store.get_prepared_action(tenant, "prep_1").unwrap().unwrap();
+        assert_eq!(scrubbed_prep.status, PreparedActionStatus::Erased);
+        assert!(scrubbed_prep.preconditions.is_empty());
+        assert!(scrubbed_prep.context_envelope_json.is_none());
+
+        // 4. list_tenants discovers distinct tenants across facts_eavt, taxonomies, subject_keys.
+        store
+            .upsert_subject_key(&SubjectKeyRecord {
+                tenant_id: "t_z_key_only".into(),
+                subject_id: "s1".into(),
+                key_epoch: 1,
+                wrapped_key: Some(vec![1]),
+                status: SubjectKeyStatus::Active,
+                created_at: 1,
+                destroyed_at: None,
+            })
+            .unwrap();
+        assert_eq!(
+            store.list_tenants().unwrap(),
+            vec!["t_m1".to_string(), "t_z_key_only".to_string()]
+        );
     }
 }

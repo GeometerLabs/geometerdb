@@ -98,6 +98,7 @@ CREATE TABLE IF NOT EXISTS facts_eavt (
   superseded_at BIGINT NOT NULL,
   fact_digest TEXT NOT NULL,
   erased BOOLEAN NOT NULL DEFAULT FALSE,
+  search_text TEXT,
   PRIMARY KEY (tenant_id, fact_id)
 );
 
@@ -207,11 +208,16 @@ CREATE TABLE IF NOT EXISTS quarantine (
   decided_at BIGINT,
   decided_by TEXT,
   decision_note TEXT,
+  subject_id TEXT,
+  erased BOOLEAN NOT NULL DEFAULT FALSE,
   PRIMARY KEY (tenant_id, quarantine_id)
 );
 
 CREATE INDEX IF NOT EXISTS idx_quarantine_tenant_status
   ON quarantine (tenant_id, status, created_at DESC);
+
+CREATE INDEX IF NOT EXISTS idx_quarantine_tenant_subject
+  ON quarantine (tenant_id, subject_id);
 
 -- 9. Per-subject cryptographic erasure key epochs (opaque wrapped_key bytes)
 CREATE TABLE IF NOT EXISTS subject_keys (
@@ -415,7 +421,41 @@ DROP POLICY IF EXISTS tenant_isolation ON action_commits;
 CREATE POLICY tenant_isolation ON action_commits USING (tenant_id = current_setting('memory.tenant_id')) WITH CHECK (tenant_id = current_setting('memory.tenant_id'));
 GRANT SELECT, INSERT ON action_commits TO memory_app;
 
--- 17. agent_tasks
+-- 17. prepared_actions (durable action preparation & idempotent commit state)
+CREATE TABLE IF NOT EXISTS prepared_actions (
+  tenant_id TEXT NOT NULL,
+  prepared_action_id TEXT NOT NULL,
+  idempotency_key TEXT NOT NULL,
+  principal_id TEXT NOT NULL,
+  delegated_subject_id TEXT,
+  action_kind TEXT NOT NULL,
+  target_entity_ids_json TEXT NOT NULL,
+  args_digest TEXT,
+  context_receipt_id TEXT NOT NULL,
+  context_receipt_hash TEXT NOT NULL,
+  context_envelope_json TEXT,
+  acl_revision_prepared BIGINT NOT NULL,
+  taxonomy_snapshot_id TEXT NOT NULL,
+  memory_snapshot_id TEXT NOT NULL,
+  preconditions_json TEXT NOT NULL,
+  valid_until_ms BIGINT NOT NULL,
+  source_enforcement_mode TEXT NOT NULL,
+  status TEXT NOT NULL,
+  action_receipt_id TEXT,
+  created_at_ms BIGINT NOT NULL,
+  finalized_at_ms BIGINT,
+  PRIMARY KEY (tenant_id, prepared_action_id),
+  UNIQUE (tenant_id, idempotency_key)
+);
+CREATE INDEX IF NOT EXISTS idx_prepared_actions_tenant_subject
+  ON prepared_actions (tenant_id, delegated_subject_id);
+ALTER TABLE prepared_actions ENABLE ROW LEVEL SECURITY;
+ALTER TABLE prepared_actions FORCE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS tenant_isolation ON prepared_actions;
+CREATE POLICY tenant_isolation ON prepared_actions USING (tenant_id = current_setting('memory.tenant_id')) WITH CHECK (tenant_id = current_setting('memory.tenant_id'));
+GRANT SELECT, INSERT, UPDATE ON prepared_actions TO memory_app;
+
+-- 18. agent_tasks
 CREATE TABLE IF NOT EXISTS agent_tasks (
   tenant_id TEXT NOT NULL,
   task_id TEXT NOT NULL,
@@ -457,10 +497,15 @@ CREATE TABLE IF NOT EXISTS task_proposals (
   disposition TEXT NOT NULL,
   reason_code TEXT,
   created_at BIGINT NOT NULL,
+  created_fact_id TEXT,
+  quarantine_id TEXT,
+  erased BOOLEAN NOT NULL DEFAULT FALSE,
   PRIMARY KEY (tenant_id, proposal_id)
 );
 CREATE INDEX IF NOT EXISTS idx_task_proposals_tenant_task
   ON task_proposals (tenant_id, task_id, created_at ASC);
+CREATE INDEX IF NOT EXISTS idx_task_proposals_tenant_subject
+  ON task_proposals (tenant_id, subject_id);
 ALTER TABLE task_proposals ENABLE ROW LEVEL SECURITY;
 ALTER TABLE task_proposals FORCE ROW LEVEL SECURITY;
 DROP POLICY IF EXISTS tenant_isolation ON task_proposals;

@@ -1,8 +1,8 @@
-// Purpose: Embedded SQLite and PostgreSQL (+ FORCE ROW LEVEL SECURITY) DDL definitions for all 16 tables.
+// Purpose: Embedded SQLite and PostgreSQL (+ FORCE ROW LEVEL SECURITY) DDL definitions for all 17 tables.
 // Architectural layer: crates/geometerdb-sql (SQL schema & migrations).
 
-/// Canonical list of all 16 tenant-scoped tables in GeometerDB.
-pub const ALL_TENANT_TABLES: [&str; 16] = [
+/// Canonical list of all 17 tenant-scoped tables in GeometerDB.
+pub const ALL_TENANT_TABLES: [&str; 17] = [
     "taxonomies",
     "acl_grants",
     "entities",
@@ -17,6 +17,7 @@ pub const ALL_TENANT_TABLES: [&str; 16] = [
     "snapshot_buckets",
     "snapshot_log",
     "action_commits",
+    "prepared_actions",
     "agent_tasks",
     "task_proposals",
 ];
@@ -26,7 +27,7 @@ pub const ALL_TENANT_TABLES: [&str; 16] = [
 /// and Docker/Helm deploy SQL can never diverge).
 pub const POSTGRES_SCHEMA_SQL: &str = include_str!("../migrations/0001_init_postgres_rls.sql");
 
-/// Complete SQLite DDL for all 16 tenant-scoped tables and secondary indexes.
+/// Complete SQLite DDL for all 17 tenant-scoped tables and secondary indexes.
 pub const SQLITE_SCHEMA_SQL: &str = r#"
 PRAGMA foreign_keys = ON;
 
@@ -105,6 +106,7 @@ CREATE TABLE IF NOT EXISTS facts_eavt (
   superseded_at INTEGER NOT NULL,
   fact_digest TEXT NOT NULL,
   erased INTEGER NOT NULL DEFAULT 0,
+  search_text TEXT,
   PRIMARY KEY (tenant_id, fact_id)
 );
 
@@ -210,11 +212,16 @@ CREATE TABLE IF NOT EXISTS quarantine (
   decided_at INTEGER,
   decided_by TEXT,
   decision_note TEXT,
+  subject_id TEXT,
+  erased INTEGER NOT NULL DEFAULT 0,
   PRIMARY KEY (tenant_id, quarantine_id)
 );
 
 CREATE INDEX IF NOT EXISTS idx_quarantine_tenant_status
   ON quarantine (tenant_id, status, created_at DESC);
+
+CREATE INDEX IF NOT EXISTS idx_quarantine_tenant_subject
+  ON quarantine (tenant_id, subject_id);
 
 CREATE TABLE IF NOT EXISTS subject_keys (
   tenant_id TEXT NOT NULL,
@@ -320,7 +327,37 @@ CREATE TABLE IF NOT EXISTS action_commits (
 CREATE INDEX IF NOT EXISTS idx_action_commits_tenant_time
   ON action_commits (tenant_id, committed_at_ms DESC);
 
--- 17. Task-scoped agent write sessions (ADR 0003)
+-- 17. Durable prepared-action ledger for atomic idempotent commits
+CREATE TABLE IF NOT EXISTS prepared_actions (
+  tenant_id TEXT NOT NULL,
+  prepared_action_id TEXT NOT NULL,
+  idempotency_key TEXT NOT NULL,
+  principal_id TEXT NOT NULL,
+  delegated_subject_id TEXT,
+  action_kind TEXT NOT NULL,
+  target_entity_ids_json TEXT NOT NULL,
+  args_digest TEXT,
+  context_receipt_id TEXT NOT NULL,
+  context_receipt_hash TEXT NOT NULL,
+  context_envelope_json TEXT,
+  acl_revision_prepared INTEGER NOT NULL,
+  taxonomy_snapshot_id TEXT NOT NULL,
+  memory_snapshot_id TEXT NOT NULL,
+  preconditions_json TEXT NOT NULL,
+  valid_until_ms INTEGER NOT NULL,
+  source_enforcement_mode TEXT NOT NULL,
+  status TEXT NOT NULL,
+  action_receipt_id TEXT,
+  created_at_ms INTEGER NOT NULL,
+  finalized_at_ms INTEGER,
+  PRIMARY KEY (tenant_id, prepared_action_id),
+  UNIQUE (tenant_id, idempotency_key)
+);
+
+CREATE INDEX IF NOT EXISTS idx_prepared_actions_tenant_subject
+  ON prepared_actions (tenant_id, delegated_subject_id);
+
+-- 18. Task-scoped agent write sessions (ADR 0003)
 CREATE TABLE IF NOT EXISTS agent_tasks (
   tenant_id TEXT NOT NULL,
   task_id TEXT NOT NULL,
@@ -357,9 +394,15 @@ CREATE TABLE IF NOT EXISTS task_proposals (
   disposition TEXT NOT NULL,
   reason_code TEXT,
   created_at INTEGER NOT NULL,
+  created_fact_id TEXT,
+  quarantine_id TEXT,
+  erased INTEGER NOT NULL DEFAULT 0,
   PRIMARY KEY (tenant_id, proposal_id)
 );
 
 CREATE INDEX IF NOT EXISTS idx_task_proposals_tenant_task
   ON task_proposals (tenant_id, task_id, created_at ASC);
+
+CREATE INDEX IF NOT EXISTS idx_task_proposals_tenant_subject
+  ON task_proposals (tenant_id, subject_id);
 "#;

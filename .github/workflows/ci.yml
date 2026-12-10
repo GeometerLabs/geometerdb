@@ -52,7 +52,7 @@ jobs:
       - name: Check empirical wording policy
         run: python3 tools/wordcheck/wordcheck.py
 
-      - name: Run 6-scenario billing credit pilot
+      - name: Run 10-scenario billing credit pilot
         run: cargo test -p geometerdb-cli --test billing_credit_pilot
 
   postgres-rls:
@@ -82,14 +82,21 @@ jobs:
       - name: Cache Cargo artifacts
         uses: Swatinem/rust-cache@v2
 
-      - name: Apply PostgreSQL RLS migration
+      - name: Apply PostgreSQL RLS migration and configure memory_app role
         env:
           PGPASSWORD: postgres
         run: |
-          psql -h localhost -U postgres -d geometerdb_test -v ON_ERROR_STOP=1 \
+          psql -h 127.0.0.1 -U postgres -d geometerdb_test -v ON_ERROR_STOP=1 \
             -f crates/geometerdb-sql/migrations/0001_init_postgres_rls.sql
+          psql -h 127.0.0.1 -U postgres -d geometerdb_test -v ON_ERROR_STOP=1 \
+            -c "ALTER ROLE memory_app WITH PASSWORD 'memory_app_pw';"
 
       - name: Run PostgreSQL RLS integration test
         env:
-          GEOMETERDB_TEST_POSTGRES_URL: postgres://postgres:postgres@localhost:5432/geometerdb_test
+          GEOMETERDB_TEST_POSTGRES_URL: postgres://postgres:postgres@127.0.0.1:5432/geometerdb_test
         run: cargo test -p geometerdb-sql postgres_rls_integration -- --nocapture
+
+      - name: Run PostgreSQL end-to-end backend parity suite
+        env:
+          GEOMETERDB_TEST_POSTGRES_URL: postgres://memory_app:memory_app_pw@127.0.0.1:5432/geometerdb_test
+        run: cargo test -p geometerdb-query --test backend_parity postgres_full_backend_parity -- --nocapture

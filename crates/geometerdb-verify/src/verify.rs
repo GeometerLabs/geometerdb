@@ -618,6 +618,9 @@ fn verify_action_receipt_core(
             &mut failures,
         );
     }
+    if let Some(ref digest) = p.args_digest {
+        check_sha256_field("args_digest", digest, &mut checked_claims, &mut failures);
+    }
 
     // 4. Consistency between outcome, source_enforcement_mode, ACL revisions, and TTL
     let consistency_failures_before = failures.len();
@@ -659,6 +662,11 @@ fn verify_action_receipt_core(
     {
         untested_boundaries
             .push("downstream_system_lacks_enforced_cas_unconditional_write_boundary".to_string());
+    }
+
+    // Explicit boundary notice whenever external outcome awaits reconciliation.
+    if p.outcome == ActionOutcome::AwaitingReconciliation {
+        untested_boundaries.push("action_outcome_awaiting_external_reconciliation".to_string());
     }
 
     // 5. Action preconditions validation
@@ -760,8 +768,14 @@ fn verify_action_receipt_core(
     if let Some(ref ext_ref) = p.external_commit_ref {
         check_no_raw_pii("external_commit_ref", ext_ref, &mut failures);
     }
+    if let Some(ref prep_id) = p.prepared_action_id {
+        check_no_raw_pii("prepared_action_id", prep_id, &mut failures);
+    }
     if let Some(ref reason) = p.abort_reason {
         check_no_raw_pii("abort_reason", reason, &mut failures);
+    }
+    if let Some(ref rec_note) = p.reconciliation_note {
+        check_no_raw_pii("reconciliation_note", rec_note, &mut failures);
     }
     if failures.len() == pii_failures_before {
         checked_claims.push("zero_raw_pii_sanity_passed".to_string());
@@ -805,6 +819,13 @@ fn validate_action_precondition(
         failures.push(format!("{prefix}.predicate must not be empty"));
     } else {
         check_no_raw_pii(&format!("{prefix}.predicate"), &pre.predicate, failures);
+    }
+
+    if pre.expected_valid_from >= pre.expected_valid_to {
+        failures.push(format!(
+            "{prefix} invalid bitemporal window: expected_valid_from ({}) >= expected_valid_to ({})",
+            pre.expected_valid_from, pre.expected_valid_to
+        ));
     }
 
     if let Some(ref token) = pre.external_version_token {

@@ -19,8 +19,8 @@ pub use action_engine::{
     commit_action_outcome, explain_action, prepare_action, ActionCommitRequest,
     ActionCommitResponse, ActionExplanation, ActionPrepRequest, ActionPrepResponse,
 };
-pub use engine::GeometerDb;
-pub use erasure::forget_subject;
+pub use engine::{GeometerDb, IndexReadiness};
+pub use erasure::{forget_subject, ERASURE_PROBE_RESIDUAL_PAYLOAD_COUNT_ZERO};
 pub use planner::{
     build_active_entity_alias_fst, link_query_entities_via_alias_fst, recall,
     recall_full_scan_reference, QueryContext, QueryError, RecallHit, RecallRequest, RecallResponse,
@@ -42,7 +42,9 @@ mod tests {
     use geometerdb_core::acl::{
         BranchGrant, GrantEffect, Operation, PrincipalContext, PrincipalGrant, Role, Sensitivity,
     };
-    use geometerdb_core::action::{verify_action_receipt, ActionOutcome, ConditionalWriteSupport};
+    use geometerdb_core::action::{
+        verify_action_receipt, ActionOutcome, ConditionalWriteSupport, ExternalOutcome,
+    };
     use geometerdb_core::authority::AuthorityTier;
     use geometerdb_core::bitemporal::INFINITY_TS;
     use geometerdb_core::epistemic::EpistemicPlane;
@@ -54,8 +56,8 @@ mod tests {
     use geometerdb_core::taxonomy::{PrefixCode, TaxonomyNodeInput, TaxonomySkeleton};
     use geometerdb_core::verify_types::VerifyStatus;
     use geometerdb_sql::{
-        GeometerSqlStore, QuarantineStatus, StoredAclGrant, StoredEdge, StoredEntity, StoredFact,
-        StoredTaxonomy, SubjectKeyRecord, SubjectKeyStatus,
+        QuarantineStatus, StoredAclGrant, StoredEdge, StoredEntity, StoredFact, StoredTaxonomy,
+        SubjectKeyRecord, SubjectKeyStatus,
     };
     use serde_json::{json, Value};
 
@@ -152,6 +154,7 @@ mod tests {
             superseded_at: INFINITY_TS,
             fact_digest,
             erased: false,
+            search_text: None,
         }
     }
 
@@ -605,50 +608,52 @@ mod tests {
 
         let principal = delegated_customer_context("t_bill", india_prefix.clone(), None, "cust_418");
 
-        let prep_req = ActionPrepRequest {
-            tenant_id: "t_bill".into(),
-            action_kind: "billing.issue_credit".into(),
-            query_text: "credit policy cust_418".into(),
-            target_entity_ids: vec!["cust_418".into(), "policy_india".into()],
-            subject_id: Some("cust_418".into()),
-            branch_id: Some("india_retail".into()),
-            as_of: 2000,
-            recorded_as_of: None,
-            ttl_ms: 60_000,
-            source_enforcement_mode: ConditionalWriteSupport::EnforcedCas,
-            top_k: 10,
+        let make_prep_req = |enforcement: ConditionalWriteSupport| {
+            let mut recall_req = RecallRequest::action_grade("credit policy cust_418", 2000);
+            recall_req.subject_id = Some("cust_418".into());
+            recall_req.branch_id = Some("india_retail".into());
+            recall_req.top_k = 10;
+            ActionPrepRequest {
+                recall: recall_req,
+                action_kind: "billing.issue_credit".into(),
+                target_entity_ids: vec!["cust_418".into(), "policy_india".into()],
+                ttl_ms: 60_000,
+                source_enforcement_mode: enforcement,
+                required_evidence: vec![],
+                args_json: Some(json!({"amount_inr": 500, "customer": "cust_418"})),
+                idempotency_key: None,
+                case_as_of: None,
+            }
         };
-        let prep = db.prepare_action(&principal, &prep_req).unwrap();
-        assert_eq!(prep.authorized_facts.len(), 2);
-        assert_eq!(prep.preconditions.len(), 2);
-        assert_eq!(prep.acl_revision, 1);
-        assert_eq!(prep.valid_until_ms, 62_000);
-        assert!(prep
+
+        let prep_clean = db
+            .prepare_action(&principal, &make_prep_req(ConditionalWriteSupport::EnforcedCas))
+            .unwrap();
+        assert_eq!(prep_clean.authorized_facts.len(), 2);
+        assert_eq!(prep_clean.preconditions.len(), 2);
+        assert_eq!(prep_clean.acl_revision_prepared, 1);
+        assert_eq!(prep_clean.valid_until_ms, 62_000);
+        assert!(prep_clean
             .preconditions
             .iter()
             .any(|p| p.external_version_token.as_deref() == Some("acct-v7")));
 
         // Scenario 1: Clean commit with EnforcedCas -> Committed + valid offline ActionReceipt + explain_action.
         let clean = db
-            .commit_action_outcome(
-                &principal,
-                &ActionCommitRequest {
-                    tenant_id: "t_bill".into(),
-                    action_kind: "billing.issue_credit".into(),
-                    target_entity_ids: prep_req.target_entity_ids.clone(),
-                    context_receipt: prep.context_receipt.clone(),
-                    acl_revision_prepared: prep.acl_revision,
-                    preconditions: prep.preconditions.clone(),
-                    valid_until_ms: prep.valid_until_ms,
-                    committed_at_ms: 5000,
-                    source_enforcement_mode: ConditionalWriteSupport::EnforcedCas,
-                    external_cas_succeeded: true,
-                    external_commit_ref: Some("ledger_tx_1001".into()),
-                    external_abort_reason: None,
+            .commit_action(&ActionCommitRequest {
+                tenant_id: "t_bill".into(),
+                prepared_action_id: prep_clean.prepared_action_id.clone(),
+                external_outcome: ExternalOutcome::ConfirmedCommitted {
+                    commit_ref: Some("ledger_tx_1001".into()),
                 },
-            )
+                committed_at_ms: 5000,
+                args_digest: prep_clean.args_digest.clone(),
+                principal_id: Some("agent_support_1".into()),
+                delegated_subject_id: Some(Some("cust_418".into())),
+            })
             .unwrap();
         assert_eq!(clean.outcome, ActionOutcome::Committed);
+        assert!(clean.committed);
         assert!(clean.warnings.is_empty());
         assert_eq!(
             verify_action_receipt(&clean.action_receipt, Some(&pk_hex)),
@@ -665,54 +670,61 @@ mod tests {
         assert!(explanation.plain_english_timeline.len() >= 3);
 
         // Scenario 2: Legacy unconditional target (AdvisoryOnly) -> CommittedUnconditionalWarning.
-        let legacy = db
-            .commit_action_outcome(
+        let prep_legacy = db
+            .prepare_action(
                 &principal,
-                &ActionCommitRequest {
-                    tenant_id: "t_bill".into(),
-                    action_kind: "billing.issue_credit".into(),
-                    target_entity_ids: prep_req.target_entity_ids.clone(),
-                    context_receipt: prep.context_receipt.clone(),
-                    acl_revision_prepared: prep.acl_revision,
-                    preconditions: prep.preconditions.clone(),
-                    valid_until_ms: prep.valid_until_ms,
-                    committed_at_ms: 6000,
-                    source_enforcement_mode: ConditionalWriteSupport::AdvisoryOnly,
-                    external_cas_succeeded: true,
-                    external_commit_ref: Some("legacy_crm_99".into()),
-                    external_abort_reason: None,
-                },
+                &make_prep_req(ConditionalWriteSupport::AdvisoryOnly),
             )
             .unwrap();
+        let legacy = db
+            .commit_action(&ActionCommitRequest {
+                tenant_id: "t_bill".into(),
+                prepared_action_id: prep_legacy.prepared_action_id.clone(),
+                external_outcome: ExternalOutcome::ConfirmedCommitted {
+                    commit_ref: Some("legacy_crm_99".into()),
+                },
+                committed_at_ms: 6000,
+                args_digest: prep_legacy.args_digest.clone(),
+                principal_id: None,
+                delegated_subject_id: None,
+            })
+            .unwrap();
         assert_eq!(legacy.outcome, ActionOutcome::CommittedUnconditionalWarning);
+        assert!(legacy.committed);
         assert!(!legacy.warnings.is_empty());
         assert_eq!(
             verify_action_receipt(&legacy.action_receipt, Some(&pk_hex)),
             VerifyStatus::ProvedForModel
         );
 
-        // Scenario 3: Expired TTL -> AbortedExpired.
+        // Scenario 3: Expired TTL when external aborted -> AbortedExpired.
+        let prep_expired = db
+            .prepare_action(&principal, &make_prep_req(ConditionalWriteSupport::EnforcedCas))
+            .unwrap();
         let expired = db
-            .commit_action_outcome(
-                &principal,
-                &ActionCommitRequest {
-                    tenant_id: "t_bill".into(),
-                    action_kind: "billing.issue_credit".into(),
-                    target_entity_ids: prep_req.target_entity_ids.clone(),
-                    context_receipt: prep.context_receipt.clone(),
-                    acl_revision_prepared: prep.acl_revision,
-                    preconditions: prep.preconditions.clone(),
-                    valid_until_ms: prep.valid_until_ms,
-                    committed_at_ms: 99_999,
-                    source_enforcement_mode: ConditionalWriteSupport::EnforcedCas,
-                    external_cas_succeeded: true,
-                    external_commit_ref: Some("should_be_cleared".into()),
-                    external_abort_reason: None,
+            .commit_action(&ActionCommitRequest {
+                tenant_id: "t_bill".into(),
+                prepared_action_id: prep_expired.prepared_action_id.clone(),
+                external_outcome: ExternalOutcome::ConfirmedAborted {
+                    reason: "authorization window expired".into(),
                 },
-            )
+                committed_at_ms: 99_999,
+                args_digest: None,
+                principal_id: None,
+                delegated_subject_id: None,
+            })
             .unwrap();
         assert_eq!(expired.outcome, ActionOutcome::AbortedExpired);
+        assert!(!expired.committed);
         assert!(expired.action_receipt.payload.external_commit_ref.is_none());
+
+        // Prepare actions before mid-flight mutations for Scenarios 4 and 5.
+        let prep_stale = db
+            .prepare_action(&principal, &make_prep_req(ConditionalWriteSupport::EnforcedCas))
+            .unwrap();
+        let prep_revoked = db
+            .prepare_action(&principal, &make_prep_req(ConditionalWriteSupport::EnforcedCas))
+            .unwrap();
 
         // Scenario 4: Mid-flight policy change (Finance supersedes f_cap_5000 to 2500) -> AbortedStalePrecondition!
         assert!(db.store().supersede_fact("t_bill", "f_cap_5000", 7000).unwrap());
@@ -733,23 +745,17 @@ mod tests {
         db.insert_fact_and_index(&pol_v2, None).unwrap();
 
         let stale = db
-            .commit_action_outcome(
-                &principal,
-                &ActionCommitRequest {
-                    tenant_id: "t_bill".into(),
-                    action_kind: "billing.issue_credit".into(),
-                    target_entity_ids: prep_req.target_entity_ids.clone(),
-                    context_receipt: prep.context_receipt.clone(),
-                    acl_revision_prepared: prep.acl_revision,
-                    preconditions: prep.preconditions.clone(),
-                    valid_until_ms: prep.valid_until_ms,
-                    committed_at_ms: 7500,
-                    source_enforcement_mode: ConditionalWriteSupport::EnforcedCas,
-                    external_cas_succeeded: true, // Even if external CAS passed, GeometerDB catches stale policy!
-                    external_commit_ref: None,
-                    external_abort_reason: None,
+            .commit_action(&ActionCommitRequest {
+                tenant_id: "t_bill".into(),
+                prepared_action_id: prep_stale.prepared_action_id.clone(),
+                external_outcome: ExternalOutcome::ConfirmedAborted {
+                    reason: "downstream CAS aborted on policy version".into(),
                 },
-            )
+                committed_at_ms: 7500,
+                args_digest: None,
+                principal_id: None,
+                delegated_subject_id: None,
+            })
             .unwrap();
         assert_eq!(stale.outcome, ActionOutcome::AbortedStalePrecondition);
         assert!(stale
@@ -766,23 +772,17 @@ mod tests {
             .revoke_acl_grant("t_bill", "r_support_india", 8000)
             .unwrap());
         let revoked = db
-            .commit_action_outcome(
-                &principal,
-                &ActionCommitRequest {
-                    tenant_id: "t_bill".into(),
-                    action_kind: "billing.issue_credit".into(),
-                    target_entity_ids: prep_req.target_entity_ids,
-                    context_receipt: prep.context_receipt,
-                    acl_revision_prepared: prep.acl_revision,
-                    preconditions: prep.preconditions,
-                    valid_until_ms: prep.valid_until_ms,
-                    committed_at_ms: 8500,
-                    source_enforcement_mode: ConditionalWriteSupport::EnforcedCas,
-                    external_cas_succeeded: true,
-                    external_commit_ref: None,
-                    external_abort_reason: None,
+            .commit_action(&ActionCommitRequest {
+                tenant_id: "t_bill".into(),
+                prepared_action_id: prep_revoked.prepared_action_id.clone(),
+                external_outcome: ExternalOutcome::ConfirmedAborted {
+                    reason: "downstream aborted after ACL revocation".into(),
                 },
-            )
+                committed_at_ms: 8500,
+                args_digest: None,
+                principal_id: None,
+                delegated_subject_id: None,
+            })
             .unwrap();
         assert_eq!(revoked.outcome, ActionOutcome::AbortedRevokedAcl);
         assert_eq!(revoked.action_receipt.payload.acl_revision_prepared, 1);
