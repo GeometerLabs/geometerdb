@@ -1,0 +1,144 @@
+{
+  "_comment": "Purpose: Declarative crate DAG & Python import boundary rules for GeometerDB. Architectural layer: Workspace gate (`make layers`).",
+  "internal_prefix": "geometerdb-",
+  "rust_crates": {
+    "geometerdb-verify": {
+      "description": "Standalone offline/WASM verifier: zero internal geometerdb-* deps and zero storage/SQL/network/async crates",
+      "allow_internal": [],
+      "deny_crates": [
+        "tokio",
+        "tokio-postgres",
+        "rusqlite",
+        "sqlx",
+        "axum",
+        "tonic",
+        "tower",
+        "tower-http",
+        "reqwest",
+        "hyper",
+        "memmap2",
+        "getrandom",
+        "async-std",
+        "smol",
+        "sled",
+        "rocksdb",
+        "redb",
+        "lance",
+        "lancedb",
+        "mio"
+      ]
+    },
+    "geometerdb-core": {
+      "description": "Pure deterministic domain kernel: zero internal deps (or pure geometerdb-verify only) and zero IO/net/DB/async/clock/rand crates",
+      "allow_internal": ["geometerdb-verify"],
+      "deny_crates": [
+        "tokio",
+        "tokio-postgres",
+        "hyper",
+        "reqwest",
+        "rusqlite",
+        "sqlx",
+        "axum",
+        "tonic",
+        "tower",
+        "tower-http",
+        "memmap2",
+        "getrandom",
+        "rand",
+        "async-std",
+        "smol",
+        "actix-web",
+        "warp",
+        "sled",
+        "rocksdb",
+        "redb",
+        "lance",
+        "lancedb",
+        "clap",
+        "fs2",
+        "mio"
+      ]
+    },
+    "geometerdb-storage": {
+      "description": "Per-subject HKDF-SHA256 + AES-256-GCM envelope crypto-shredding: may depend on core/verify only (no SQL/index/query/CLI)",
+      "allow_internal": ["geometerdb-core", "geometerdb-verify"],
+      "deny_crates": [
+        "rusqlite",
+        "sqlx",
+        "tokio-postgres",
+        "axum",
+        "tonic",
+        "tower",
+        "tower-http",
+        "clap",
+        "hyper",
+        "reqwest"
+      ]
+    },
+    "geometerdb-sql": {
+      "description": "Bitemporal SQLite/PostgreSQL EAVT & snapshot store: may depend on core/verify/storage (no index/query/CLI)",
+      "allow_internal": ["geometerdb-core", "geometerdb-verify", "geometerdb-storage"],
+      "deny_crates": [
+        "axum",
+        "tonic",
+        "tower",
+        "tower-http",
+        "clap"
+      ]
+    },
+    "geometerdb-index": {
+      "description": "Scoped BM25, compressed AliasFst & atomic ErasedSubjects tombstone index: may depend on core/verify/storage (no SQL/query/CLI)",
+      "allow_internal": ["geometerdb-core", "geometerdb-verify", "geometerdb-storage"],
+      "deny_crates": [
+        "rusqlite",
+        "sqlx",
+        "tokio-postgres",
+        "axum",
+        "tonic",
+        "tower",
+        "tower-http",
+        "clap",
+        "hyper",
+        "reqwest"
+      ]
+    },
+    "geometerdb-query": {
+      "description": "Scoped query planner, action preconditions & task-merge engine: may depend on core/verify/storage/sql/index (no CLI/server)",
+      "allow_internal": [
+        "geometerdb-core",
+        "geometerdb-verify",
+        "geometerdb-storage",
+        "geometerdb-sql",
+        "geometerdb-index"
+      ],
+      "deny_crates": [
+        "axum",
+        "tonic",
+        "tower",
+        "tower-http",
+        "clap"
+      ]
+    },
+    "geometerdb-cli": {
+      "description": "Top-level geometerdb binary: may depend on any internal crate",
+      "allow_internal": ["*"],
+      "deny_crates": []
+    }
+  },
+  "python_import_rules": [
+    {
+      "name": "python helpers forbid banned graph/PDF libraries",
+      "under": "sdk/python",
+      "deny_imports": [
+        "graphiti_core",
+        "falkordblite",
+        "pymupdf",
+        "fitz",
+        "kuzu",
+        "neo4j",
+        "cozo",
+        "surrealdb"
+      ]
+    }
+  ]
+}

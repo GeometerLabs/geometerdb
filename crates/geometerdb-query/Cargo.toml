@@ -1,0 +1,30 @@
+# Purpose: Crate manifest for `geometerdb-query` (Phase 1 scoped recall planner, Phase 2 action preconditions, Phase 3 task merge, erasure, visualiser, and embedded GeometerDb facade).
+# Architectural layer: crates/geometerdb-query (depends ONLY on `geometerdb-core`, `geometerdb-storage`, `geometerdb-sql`, `geometerdb-index`; zero CLI/server crates; enforces tools/layercheck/rules.json).
+
+[package]
+name = "geometerdb-query"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+description = "Scoped retrieval planner, action-time precondition engine, task-scoped re-validated merge, cryptographic erasure, and embedded GeometerDb facade."
+
+[dependencies]
+geometerdb-core = { workspace = true }
+geometerdb-storage = { workspace = true }
+geometerdb-sql = { workspace = true }
+geometerdb-index = { workspace = true }
+
+ed25519-dalek = { workspace = true }
+hex = { workspace = true }
+hkdf = { workspace = true }
+parking_lot = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+thiserror = { workspace = true }
+uuid = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }

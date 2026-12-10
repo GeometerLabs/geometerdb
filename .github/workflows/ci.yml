@@ -1,0 +1,95 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  test-and-gates:
+    name: Test & Workspace Gates
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Check permissive-only dependencies with cargo-deny
+        uses: EmbarkStudios/cargo-deny-action@v2
+        with:
+          command: check licenses
+
+      - name: Run workspace unit and integration tests
+        run: cargo test --workspace
+
+      - name: Check open-source boundary
+        run: ./scripts/check-open-source-boundary.sh
+
+      - name: Check geometerdb-core purity
+        run: ./scripts/check-core-purity.sh
+
+      - name: Check geometerdb-verify isolation
+        run: ./scripts/check-verify-isolation.sh
+
+      - name: Check crate layering rules
+        run: python3 tools/layercheck/layercheck.py
+
+      - name: Check licence policy across manifests
+        run: python3 tools/licensecheck/licensecheck.py
+
+      - name: Check empirical wording policy
+        run: python3 tools/wordcheck/wordcheck.py
+
+      - name: Run 6-scenario billing credit pilot
+        run: cargo test -p geometerdb-cli --test billing_credit_pilot
+
+  postgres-rls:
+    name: PostgreSQL 17 RLS Integration
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: geometerdb_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Apply PostgreSQL RLS migration
+        env:
+          PGPASSWORD: postgres
+        run: |
+          psql -h localhost -U postgres -d geometerdb_test -v ON_ERROR_STOP=1 \
+            -f crates/geometerdb-sql/migrations/0001_init_postgres_rls.sql
+
+      - name: Run PostgreSQL RLS integration test
+        env:
+          GEOMETERDB_TEST_POSTGRES_URL: postgres://postgres:postgres@localhost:5432/geometerdb_test
+        run: cargo test -p geometerdb-sql postgres_rls_integration -- --nocapture

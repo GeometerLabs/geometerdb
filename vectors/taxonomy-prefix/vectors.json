@@ -1,0 +1,107 @@
+{
+  "spec": "taxonomy-prefix/v1",
+  "description": "Shared byte-for-byte cross-language test vectors for deterministic taxonomy prefix encoding in GeometerDB and Geometer Memory.",
+  "segment_vectors": [
+    { "path": [], "hex": "", "depth": 0, "range_lo": "", "range_hi": null },
+    { "path": [0], "hex": "00", "depth": 1, "range_lo": "00", "range_hi": "01" },
+    { "path": [1], "hex": "01", "depth": 1, "range_lo": "01", "range_hi": "02" },
+    { "path": [127], "hex": "7f", "depth": 1, "range_lo": "7f", "range_hi": "80" },
+    { "path": [128], "hex": "8000", "depth": 1, "range_lo": "8000", "range_hi": "8001" },
+    { "path": [129], "hex": "8001", "depth": 1, "range_lo": "8001", "range_hi": "8002" },
+    { "path": [255], "hex": "807f", "depth": 1, "range_lo": "807f", "range_hi": "8080" },
+    { "path": [256], "hex": "8080", "depth": 1, "range_lo": "8080", "range_hi": "8081" },
+    { "path": [16511], "hex": "bfff", "depth": 1, "range_lo": "bfff", "range_hi": "c0" },
+    { "path": [16512], "hex": "c00000", "depth": 1, "range_lo": "c00000", "range_hi": "c00001" },
+    { "path": [100000], "hex": "c14620", "depth": 1, "range_lo": "c14620", "range_hi": "c14621" },
+    { "path": [2113663], "hex": "dfffff", "depth": 1, "range_lo": "dfffff", "range_hi": "e0" },
+    { "path": [2113664], "hex": "e0000000", "depth": 1, "range_lo": "e0000000", "range_hi": "e0000001" },
+    { "path": [270549119], "hex": "efffffff", "depth": 1, "range_lo": "efffffff", "range_hi": "f0" },
+    { "path": [270549120], "hex": "f010204080", "depth": 1, "range_lo": "f010204080", "range_hi": "f010204081" },
+    { "path": [4294967295], "hex": "f0ffffffff", "depth": 1, "range_lo": "f0ffffffff", "range_hi": "f1" },
+    { "path": [1, 128, 0], "hex": "01800000", "depth": 3, "range_lo": "01800000", "range_hi": "01800001" },
+    { "path": [1, 129, 0], "hex": "01800100", "depth": 3, "range_lo": "01800100", "range_hi": "01800101" }
+  ],
+  "lca_vectors": [
+    { "a": [1, 128, 0], "b": [1, 129, 0], "lca": [1] },
+    { "a": [128], "b": [129], "lca": [] },
+    { "a": [0, 1, 2], "b": [0, 1, 2, 3], "lca": [0, 1, 2] },
+    { "a": [16511, 0], "b": [16512, 0], "lca": [] }
+  ],
+  "commerce_tree": {
+    "nodes": [
+      {
+        "node_uuid": "dept-apparel",
+        "label": "Apparel",
+        "parent_uuid": null,
+        "secondary_parents": [],
+        "rules": {
+          "enable_checkout": true,
+          "margin_floor_minor": 10000,
+          "promo_exclusions": ["STAFF90"],
+          "return_window_days": 14
+        }
+      },
+      {
+        "node_uuid": "cat-outerwear",
+        "label": "Outerwear",
+        "parent_uuid": "dept-apparel",
+        "secondary_parents": [],
+        "rules": {
+          "margin_floor_minor": 45000,
+          "return_window_days": 7
+        }
+      },
+      {
+        "node_uuid": "brand-selvedge",
+        "label": "Selvedge Studio",
+        "parent_uuid": "cat-outerwear",
+        "secondary_parents": [],
+        "rules": {
+          "margin_floor_minor": 60000,
+          "promo_exclusions": ["WELCOME20"]
+        }
+      },
+      {
+        "node_uuid": "hsn-6201-jacket",
+        "label": "HSN 6201 Denim Jacket",
+        "parent_uuid": "brand-selvedge",
+        "secondary_parents": [],
+        "rules": {
+          "hsn": "6201"
+        }
+      },
+      {
+        "node_uuid": "cat-innerwear",
+        "label": "Innerwear",
+        "parent_uuid": "dept-apparel",
+        "secondary_parents": [],
+        "rules": {
+          "return_window_days": 0
+        }
+      },
+      {
+        "node_uuid": "cat-vouchers",
+        "label": "Gift Vouchers",
+        "parent_uuid": "dept-apparel",
+        "secondary_parents": [],
+        "rules": {
+          "enable_checkout": false
+        }
+      }
+    ],
+    "expected_snapshot_id": "386176f1b355c471d68cd2ff297e656938e68dcc133d0f1d1cfe0882aa806cb3",
+    "expected_prefixes": {
+      "dept-apparel": "",
+      "cat-innerwear": "00",
+      "cat-outerwear": "01",
+      "brand-selvedge": "0100",
+      "hsn-6201-jacket": "010000",
+      "cat-vouchers": "02"
+    },
+    "expected_lca": [
+      { "a": "hsn-6201-jacket", "b": "cat-innerwear", "lca": "dept-apparel" },
+      { "a": "hsn-6201-jacket", "b": "brand-selvedge", "lca": "brand-selvedge" }
+    ],
+    "expected_subtree_outerwear": ["cat-outerwear", "brand-selvedge", "hsn-6201-jacket"]
+  }
+}

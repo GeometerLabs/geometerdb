@@ -1,0 +1,18 @@
+{
+  "payload": {
+    "schema_version": "geometer-memory-attest/1",
+    "kind": "snapshot_manifest",
+    "tenant_id": "tenant_acme",
+    "taxonomy_snapshot_id": "09a603ab4b6173bc14be73a42bdc5ac0f3f299c5de377f9b812a9cf869563ce2",
+    "active_fact_digests": [
+      "97256b09a1007202c38261f28d42d822c30fbf24277ec8fec3c936239592d723",
+      "bd36ec6723dd761db440e31b0b7f896866a8d47d14f4ec410be4ecc5e2de380f",
+      "f55a0de464081d46de452e6d5b0d53bd5935b57b92ccd1390d4a04b708e95734"
+    ],
+    "memory_snapshot_id": "fe6d359bd983b8c8b8e4529843e2f7122adab56d8321bfeb7770bf4d6aab31a2",
+    "fact_count": 3,
+    "segment_manifest_digest": "3e72a3db390f3b0644dac113c96276b2116462b79bcec837a3fee1445b48b7a6"
+  },
+  "signer_public_key_hex": "2152f8d19b791d24453242e15f2eab6cb7cffa7b6a5ed30097960e069881db12",
+  "signature_hex": "5a8009714dbd84af06f0e4a327894d0b9f01e498aeb59816ad486bb3d7751b88f5e9836d6e4507261d64b3a80a2ef58f3be6a7f413fbc2ed7002c489d281a909"
+}

@@ -1,0 +1,32 @@
+# Build artifacts
+/target
+**/*.rs.bk
+*.pdb
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+.pytest_cache/
+dist/
+build/
+*.egg-info/
+
+# Node / TypeScript
+node_modules/
+*.tsbuildinfo
+
+# Local databases & benchmark runs
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+*.db
+bench/results/
+.env
+.env.local
+
+# OS / IDE
+.DS_Store
+.idea/
+.vscode/
+*.swp

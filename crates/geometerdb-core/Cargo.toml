@@ -1,0 +1,21 @@
+# Purpose: Crate manifest for `geometerdb-core` (pure deterministic kernel).
+# Architectural layer: crates/geometerdb-core (pure deterministic kernel; zero I/O, network, clocks, or unseeded RNG).
+
+[package]
+name = "geometerdb-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+ed25519-dalek = { workspace = true }
+sha2 = { workspace = true }
+hmac = { workspace = true }
+hex = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+globset = { workspace = true }
+subtle = { workspace = true }

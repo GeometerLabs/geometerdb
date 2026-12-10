@@ -1,0 +1,17 @@
+# Purpose: Crate manifest for `geometerdb-index` (pure-Rust Okapi BM25 inverted index, compressed AliasFst, and atomic `ErasedSubjects` tombstone mask).
+# Architectural layer: crates/geometerdb-index (zero SQL, storage, server, tokio, or CLI dependencies).
+
+[package]
+name = "geometerdb-index"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+description = "Pure-Rust Okapi BM25 inverted index, compressed AliasFst, and atomic subject erasure mask for GeometerDB."
+
+[dependencies]
+hex = { workspace = true }
+parking_lot = { workspace = true }
+serde = { workspace = true }
+thiserror = { workspace = true }

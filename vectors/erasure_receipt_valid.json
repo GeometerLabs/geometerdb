@@ -1,0 +1,21 @@
+{
+  "payload": {
+    "schema_version": "geometer-memory-attest/1",
+    "kind": "erasure_receipt",
+    "receipt_id": "rcpt_erase_0001",
+    "tenant_id": "tenant_acme",
+    "subject_digest_hmac": "a7074ae8fe9947d0b629a510b0e248bf3c9d742127cf59e9182b61ed0f0b0d59",
+    "request_ref": "dsar-2026-0042",
+    "key_epoch_destroyed": 1,
+    "erased_at": 1765103600,
+    "probe_sql_hits": 0,
+    "probe_bm25_hits": 0,
+    "probe_vector_hits": 0,
+    "probe_ppr_hits": 0,
+    "compaction_completed": true,
+    "prev_receipt_hash": "babb645911c2679ac8b20ba9668cb982c84493852a0c232eaf3c624b0ab7ae21",
+    "privacy_mode": "standard-vpc"
+  },
+  "signer_public_key_hex": "2152f8d19b791d24453242e15f2eab6cb7cffa7b6a5ed30097960e069881db12",
+  "signature_hex": "3fa34a53719d121046707de42ea4240b6a825413c0dd0212f6918aff7dca9454e4815cd1dee75a2afeb3a4559cd934d3abc171d0f8bcebe981abe1ab4d6ad10b"
+}

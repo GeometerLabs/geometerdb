@@ -1,0 +1,26 @@
+# Purpose: Crate manifest for `geometerdb-sql` (Bitemporal EAVT SQLite + Postgres RLS Store with scoped indexes, incremental snapshots, action commits, and task proposals).
+# Architectural layer: crates/geometerdb-sql (SQL persistence layer; depends only on geometerdb-core).
+
+[package]
+name = "geometerdb-sql"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+geometerdb-core = { workspace = true }
+rusqlite = { workspace = true }
+tokio-postgres = { workspace = true }
+tokio = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+hex = { workspace = true }
+sha2 = { workspace = true }
+uuid = { workspace = true }
+parking_lot = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }

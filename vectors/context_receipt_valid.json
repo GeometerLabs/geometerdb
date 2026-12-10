@@ -1,0 +1,72 @@
+{
+  "payload": {
+    "schema_version": "geometer-memory-attest/1",
+    "kind": "context_receipt",
+    "receipt_id": "rcpt_ctx_0001",
+    "tenant_id": "tenant_acme",
+    "principal_id": "svc_support_agent",
+    "delegated_subject_id": "sub_418",
+    "as_of": 1765100000,
+    "recorded_as_of": 1765100000,
+    "taxonomy_snapshot_id": "09a603ab4b6173bc14be73a42bdc5ac0f3f299c5de377f9b812a9cf869563ce2",
+    "memory_snapshot_id": "fe6d359bd983b8c8b8e4529843e2f7122adab56d8321bfeb7770bf4d6aab31a2",
+    "prev_receipt_hash": null,
+    "min_authority": 3,
+    "planes": [
+      "world"
+    ],
+    "facts": [
+      {
+        "fact_id": "fact_0001",
+        "fact_digest": "97256b09a1007202c38261f28d42d822c30fbf24277ec8fec3c936239592d723",
+        "plane": "world",
+        "authority_tier": 4,
+        "valid_from": 1765000000,
+        "valid_to": 1796600000,
+        "episode_sha256s": [
+          "74f372464425c5319c93833d1c40d33879132e5a1aa014ac0f30b29374f83cc6"
+        ],
+        "ppr_hop_path": [
+          "ent_org_india",
+          "ent_policy_refund"
+        ]
+      },
+      {
+        "fact_id": "fact_0002",
+        "fact_digest": "bd36ec6723dd761db440e31b0b7f896866a8d47d14f4ec410be4ecc5e2de380f",
+        "plane": "world",
+        "authority_tier": 3,
+        "valid_from": 1765000000,
+        "valid_to": 1796600000,
+        "episode_sha256s": [
+          "74f372464425c5319c93833d1c40d33879132e5a1aa014ac0f30b29374f83cc6",
+          "735444b830bf5ecbf5d67a819e8ae8e41f555cc9a36e521bec1b7f18b835fb2e"
+        ],
+        "ppr_hop_path": [
+          "ent_org_india",
+          "ent_sla_gold"
+        ]
+      }
+    ],
+    "unverified_proposals": [
+      {
+        "fact_id": "fact_0003",
+        "fact_digest": "f55a0de464081d46de452e6d5b0d53bd5935b57b92ccd1390d4a04b708e95734",
+        "plane": "opinion",
+        "authority_tier": 1,
+        "valid_from": 1765000000,
+        "valid_to": 1796600000,
+        "episode_sha256s": [
+          "735444b830bf5ecbf5d67a819e8ae8e41f555cc9a36e521bec1b7f18b835fb2e"
+        ],
+        "ppr_hop_path": [
+          "ent_pref_contact"
+        ]
+      }
+    ],
+    "query_digest": "79f2d212ee66a3b169458da8db0532029e7f185a7765fe488214686f9318d69a",
+    "privacy_mode": "standard-vpc"
+  },
+  "signer_public_key_hex": "2152f8d19b791d24453242e15f2eab6cb7cffa7b6a5ed30097960e069881db12",
+  "signature_hex": "2c4ff3a2c527c73760d0aee4bdb9b1111249cdcdbe47fa70eb252bf5509e070b9e35fe699c32cf9b0c518cb4b3d33ec065475ca4ff10e689a31d89e3ef770904"
+}

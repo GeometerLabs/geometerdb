@@ -1,0 +1,136 @@
+[
+  {
+    "payload": {
+      "as_of": 1765100000,
+      "delegated_subject_id": "sub_418",
+      "facts": [
+        {
+          "authority_tier": 4,
+          "episode_sha256s": [
+            "74f372464425c5319c93833d1c40d33879132e5a1aa014ac0f30b29374f83cc6"
+          ],
+          "fact_digest": "97256b09a1007202c38261f28d42d822c30fbf24277ec8fec3c936239592d723",
+          "fact_id": "fact_0001",
+          "plane": "world",
+          "ppr_hop_path": [
+            "ent_org_india",
+            "ent_policy_refund"
+          ],
+          "valid_from": 1765000000,
+          "valid_to": 1796600000
+        },
+        {
+          "authority_tier": 3,
+          "episode_sha256s": [
+            "74f372464425c5319c93833d1c40d33879132e5a1aa014ac0f30b29374f83cc6",
+            "735444b830bf5ecbf5d67a819e8ae8e41f555cc9a36e521bec1b7f18b835fb2e"
+          ],
+          "fact_digest": "bd36ec6723dd761db440e31b0b7f896866a8d47d14f4ec410be4ecc5e2de380f",
+          "fact_id": "fact_0002",
+          "plane": "world",
+          "ppr_hop_path": [
+            "ent_org_india",
+            "ent_sla_gold"
+          ],
+          "valid_from": 1765000000,
+          "valid_to": 1796600000
+        }
+      ],
+      "kind": "context_receipt",
+      "memory_snapshot_id": "fe6d359bd983b8c8b8e4529843e2f7122adab56d8321bfeb7770bf4d6aab31a2",
+      "min_authority": 3,
+      "planes": [
+        "world"
+      ],
+      "prev_receipt_hash": null,
+      "principal_id": "svc_support_agent",
+      "privacy_mode": "standard-vpc",
+      "query_digest": "79f2d212ee66a3b169458da8db0532029e7f185a7765fe488214686f9318d69a",
+      "receipt_id": "rcpt_ctx_0001",
+      "recorded_as_of": 1765100000,
+      "schema_version": "geometer-memory-attest/1",
+      "taxonomy_snapshot_id": "09a603ab4b6173bc14be73a42bdc5ac0f3f299c5de377f9b812a9cf869563ce2",
+      "tenant_id": "tenant_acme",
+      "unverified_proposals": [
+        {
+          "authority_tier": 1,
+          "episode_sha256s": [
+            "735444b830bf5ecbf5d67a819e8ae8e41f555cc9a36e521bec1b7f18b835fb2e"
+          ],
+          "fact_digest": "f55a0de464081d46de452e6d5b0d53bd5935b57b92ccd1390d4a04b708e95734",
+          "fact_id": "fact_0003",
+          "plane": "opinion",
+          "ppr_hop_path": [
+            "ent_pref_contact"
+          ],
+          "valid_from": 1765000000,
+          "valid_to": 1796600000
+        }
+      ]
+    },
+    "signature_hex": "2c4ff3a2c527c73760d0aee4bdb9b1111249cdcdbe47fa70eb252bf5509e070b9e35fe699c32cf9b0c518cb4b3d33ec065475ca4ff10e689a31d89e3ef770904",
+    "signer_public_key_hex": "2152f8d19b791d24453242e15f2eab6cb7cffa7b6a5ed30097960e069881db12"
+  },
+  {
+    "payload": {
+      "compaction_completed": true,
+      "erased_at": 1765103600,
+      "key_epoch_destroyed": 1,
+      "kind": "erasure_receipt",
+      "prev_receipt_hash": "babb645911c2679ac8b20ba9668cb982c84493852a0c232eaf3c624b0ab7ae21",
+      "privacy_mode": "standard-vpc",
+      "probe_bm25_hits": 0,
+      "probe_ppr_hits": 0,
+      "probe_sql_hits": 0,
+      "probe_vector_hits": 0,
+      "receipt_id": "rcpt_erase_0001",
+      "request_ref": "dsar-2026-0042",
+      "schema_version": "geometer-memory-attest/1",
+      "subject_digest_hmac": "a7074ae8fe9947d0b629a510b0e248bf3c9d742127cf59e9182b61ed0f0b0d59",
+      "tenant_id": "tenant_acme"
+    },
+    "signature_hex": "3fa34a53719d121046707de42ea4240b6a825413c0dd0212f6918aff7dca9454e4815cd1dee75a2afeb3a4559cd934d3abc171d0f8bcebe981abe1ab4d6ad10b",
+    "signer_public_key_hex": "2152f8d19b791d24453242e15f2eab6cb7cffa7b6a5ed30097960e069881db12"
+  },
+  {
+    "payload": {
+      "as_of": 1765107200,
+      "delegated_subject_id": null,
+      "facts": [
+        {
+          "authority_tier": 4,
+          "episode_sha256s": [
+            "74f372464425c5319c93833d1c40d33879132e5a1aa014ac0f30b29374f83cc6"
+          ],
+          "fact_digest": "97256b09a1007202c38261f28d42d822c30fbf24277ec8fec3c936239592d723",
+          "fact_id": "fact_0001",
+          "plane": "world",
+          "ppr_hop_path": [
+            "ent_org_india",
+            "ent_policy_refund"
+          ],
+          "valid_from": 1765000000,
+          "valid_to": 1796600000
+        }
+      ],
+      "kind": "context_receipt",
+      "memory_snapshot_id": "fe6d359bd983b8c8b8e4529843e2f7122adab56d8321bfeb7770bf4d6aab31a2",
+      "min_authority": 3,
+      "planes": [
+        "world"
+      ],
+      "prev_receipt_hash": "0000000000000000000000000000000000000000000000000000000000000000",
+      "principal_id": "svc_support_agent",
+      "privacy_mode": "standard-vpc",
+      "query_digest": "a116c1aa8c01331abf18635f9e13bb098086b0857843c66a877c012b9676f4ef",
+      "receipt_id": "rcpt_ctx_0002",
+      "recorded_as_of": 1765107200,
+      "schema_version": "geometer-memory-attest/1",
+      "taxonomy_snapshot_id": "09a603ab4b6173bc14be73a42bdc5ac0f3f299c5de377f9b812a9cf869563ce2",
+      "tenant_id": "tenant_acme",
+      "unverified_proposals": []
+    },
+    "signature_hex": "4c270903c083a41c813602495a3986244e7000cbaef7db6c13ec00b4be52d17fb25e0d75ddfeb470661ab01ea7846f3a4152aa1387b4e0fc9e191140f5e6f203",
+    "signer_public_key_hex": "2152f8d19b791d24453242e15f2eab6cb7cffa7b6a5ed30097960e069881db12"
+  }
+]

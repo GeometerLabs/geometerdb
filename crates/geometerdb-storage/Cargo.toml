@@ -1,0 +1,25 @@
+# Purpose: Crate manifest for `geometerdb-storage` (pure-Rust per-subject HKDF-SHA256 + AES-256-GCM envelope encryption and key-shredding).
+# Architectural layer: crates/geometerdb-storage (pure-Rust crypto primitives; zero OpenSSL/C crypto, zero SQL/HTTP/Tokio).
+
+[package]
+name = "geometerdb-storage"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+description = "Pure-Rust per-subject HKDF-SHA256 + AES-256-GCM envelope encryption and key-shredding primitives for GeometerDB."
+
+[dependencies]
+# Pure-Rust crypto
+aes-gcm = { workspace = true }
+hkdf = { workspace = true }
+sha2 = { workspace = true }
+zeroize = { workspace = true }
+subtle = { workspace = true }
+getrandom = { workspace = true }
+
+# Serialization & errors
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }

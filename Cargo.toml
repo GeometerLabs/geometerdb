@@ -1,0 +1,68 @@
+# Purpose: Rust workspace root for GeometerDB — verifiable, policy-aware database engine under the Geometer Memory banner.
+# Architectural layer: Workspace configuration (ADR 0001).
+# Strict permissive-only dependencies enforced by deny.toml and `make licences`.
+
+[workspace]
+resolver = "2"
+members = [
+  "crates/geometerdb-core",
+  "crates/geometerdb-verify",
+  "crates/geometerdb-storage",
+  "crates/geometerdb-sql",
+  "crates/geometerdb-index",
+  "crates/geometerdb-query",
+  "crates/geometerdb-cli",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+rust-version = "1.85"
+publish = false
+
+[workspace.dependencies]
+# Internal crates
+geometerdb-core = { path = "crates/geometerdb-core" }
+geometerdb-verify = { path = "crates/geometerdb-verify" }
+geometerdb-storage = { path = "crates/geometerdb-storage" }
+geometerdb-sql = { path = "crates/geometerdb-sql" }
+geometerdb-index = { path = "crates/geometerdb-index" }
+geometerdb-query = { path = "crates/geometerdb-query" }
+
+# Pure-Rust crypto & encoding (zero OpenSSL / C crypto)
+ed25519-dalek = { version = "=2.2.0", default-features = false, features = ["std"] }
+sha2 = { version = "=0.11.1", default-features = false }
+hmac = { version = "=0.13.0", default-features = false }
+hkdf = { version = "=0.13.0", default-features = false }
+aes-gcm = { version = "=0.11.1", default-features = false, features = ["aes", "alloc"] }
+subtle = "=2.6.1"
+zeroize = { version = "=1.9.2", features = ["derive"] }
+hex = "=0.4.3"
+base64 = { version = "=0.22.1", default-features = false, features = ["std"] }
+crc32fast = "=1.5.6"
+
+# Serialization & core utilities
+serde = { version = "=1.0.229", features = ["derive"] }
+serde_json = "=1.0.154"
+thiserror = "=2.0.21"
+regex = "=1.13.1"
+globset = "=0.4.20"
+bitvec = "=1.1.1"
+parking_lot = "=0.12.5"
+bytes = "=1.12.2"
+uuid = { version = "=1.26.1", features = ["v4", "serde"] }
+chrono = { version = "=0.4.45", default-features = false, features = ["std", "serde"] }
+
+# Storage, SQL, CLI (used ONLY outside geometerdb-core and geometerdb-verify)
+memmap2 = "=0.9.11"
+rusqlite = { version = "=0.40.2", features = ["bundled"] }
+tokio-postgres = "=0.7.18"
+tokio = { version = "=1.54.1", features = ["full"] }
+clap = { version = "=4.6.7", features = ["derive", "env"] }
+tracing = "=0.1.44"
+tracing-subscriber = { version = "=0.3.23", features = ["env-filter", "json"] }
+getrandom = "=0.4.3"
+rand = "=0.9.5"
+tempfile = "=3.27.0"
+wasm-bindgen = "=0.2.129"
