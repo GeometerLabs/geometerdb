@@ -15,8 +15,8 @@ use geometerdb_core::bitemporal::INFINITY_TS;
 use geometerdb_core::receipt::ErasureReceipt;
 use geometerdb_index::{Bm25Doc, MultiTenantIndex};
 use geometerdb_sql::{
-    FactQueryFilter, GeometerSqlStore, SqliteStore, StoredAgentTask, StoredFact,
-    StoredTaskProposal, SyncPostgresStore,
+    FactQueryFilter, GeometerSqlStore, SqliteStore, StoreError, StoredAgentTask, StoredFact,
+    StoredTaskProposal, SyncPostgresStore, LATEST_SCHEMA_VERSION,
 };
 use hkdf::Hkdf;
 use parking_lot::{Mutex, RwLock};
@@ -25,8 +25,9 @@ use serde_json::Value;
 use sha2::Sha256;
 
 use crate::action_engine::{
-    commit_action_outcome, explain_action, prepare_action, ActionCommitRequest,
+    commit_action_outcome, explain_action, prepare_action, reconcile_action, ActionCommitRequest,
     ActionCommitResponse, ActionExplanation, ActionPrepRequest, ActionPrepResponse,
+    ActionReconcileRequest,
 };
 use crate::erasure;
 use crate::planner::{
@@ -85,14 +86,30 @@ impl GeometerDb {
         Self::from_store(Arc::new(store), signing_key)
     }
 
-    /// Connect to a PostgreSQL RLS-backed [`GeometerDb`]. Applies idempotent schema migrations
-    /// automatically if the database has not been initialized yet; skips DDL when connecting as
-    /// least-privilege `memory_app` against an already-migrated schema. Tenants behind RLS are
-    /// hydrated lazily on first tenant access.
+    /// Connect to a PostgreSQL RLS-backed [`GeometerDb`]. Checks `schema_migrations` against
+    /// [`LATEST_SCHEMA_VERSION`]: skips DDL cleanly when already at the latest version (so
+    /// least-privilege `memory_app` works without DDL rights), applies pending migrations when
+    /// running as a migration/owner role, and returns `StoreError::MigrationRequired` if a
+    /// least-privilege role connects to an un-migrated schema. Tenants behind RLS are hydrated
+    /// lazily on first tenant access.
     pub fn open_postgres(url: &str, signing_key: SigningKey) -> Result<Self, QueryError> {
         let store = SyncPostgresStore::connect(url)?;
-        if !store.schema_is_initialized()? {
-            store.apply_migrations()?;
+        let ver = store.current_schema_version()?;
+        if ver < LATEST_SCHEMA_VERSION {
+            if let Err(err) = store.apply_migrations() {
+                let msg = err.to_string().to_ascii_lowercase();
+                let is_permission_or_ddl_error = msg.contains("permission denied")
+                    || msg.contains("must be owner")
+                    || msg.contains("insufficient privilege")
+                    || msg.contains("42501");
+                if is_permission_or_ddl_error || ver > 0 {
+                    return Err(QueryError::Sql(StoreError::MigrationRequired {
+                        current: ver,
+                        expected: LATEST_SCHEMA_VERSION,
+                    }));
+                }
+                return Err(QueryError::Sql(err));
+            }
         }
         Self::from_store(Arc::new(store), signing_key)
     }
@@ -144,6 +161,11 @@ impl GeometerDb {
     /// Lowercase hex encoding of this engine's Ed25519 attestation verifying key.
     pub fn verifying_key_hex(&self) -> String {
         hex::encode(self.signing_key.verifying_key().to_bytes())
+    }
+
+    /// Return the highest applied SQL schema migration version (`schema_migrations`).
+    pub fn schema_version(&self) -> Result<i32, QueryError> {
+        Ok(self.store.current_schema_version()?)
     }
 
     /// Return current BM25 hydration readiness for `tenant_id`.
@@ -361,6 +383,26 @@ impl GeometerDb {
         req: &ActionCommitRequest,
     ) -> Result<ActionCommitResponse, QueryError> {
         self.commit_action(req)
+    }
+
+    /// Execute Phase 2 [`reconcile_action`]: finalize a `reconciling` action once the downstream
+    /// system settles whether the external mutation posted or aborted, signing and atomically
+    /// persisting a linked resolution [`ActionReceipt`].
+    pub fn reconcile_action(
+        &self,
+        req: &ActionReconcileRequest,
+    ) -> Result<ActionCommitResponse, QueryError> {
+        self.ensure_tenant_hydrated(&req.tenant_id)?;
+        let master_key = self.tenant_master_key(&req.tenant_id);
+        let index_guard = self.index.read();
+        let ctx = QueryContext::new(
+            self.store.as_ref(),
+            &index_guard,
+            &self.signing_key,
+            &self.audit_lock,
+            master_key,
+        );
+        reconcile_action(&ctx, req)
     }
 
     /// Execute Phase 2 [`explain_action`]: reconstruct a disputed-action timeline from persisted receipts.

@@ -16,11 +16,13 @@ pub mod task_engine;
 pub mod visualiser;
 
 pub use action_engine::{
-    commit_action_outcome, explain_action, prepare_action, ActionCommitRequest,
+    commit_action_outcome, explain_action, prepare_action, reconcile_action, ActionCommitRequest,
     ActionCommitResponse, ActionExplanation, ActionPrepRequest, ActionPrepResponse,
+    ActionReconcileRequest,
 };
 pub use engine::{GeometerDb, IndexReadiness};
 pub use erasure::{forget_subject, ERASURE_PROBE_RESIDUAL_PAYLOAD_COUNT_ZERO};
+pub use geometerdb_core::action::{ClockSource, ReconciliationResolution};
 pub use planner::{
     build_active_entity_alias_fst, link_query_entities_via_alias_fst, recall,
     recall_full_scan_reference, QueryContext, QueryError, RecallHit, RecallRequest, RecallResponse,
@@ -647,6 +649,9 @@ mod tests {
                     commit_ref: Some("ledger_tx_1001".into()),
                 },
                 committed_at_ms: 5000,
+                received_at_ms: None,
+                executed_at_ms: None,
+                clock_source: None,
                 args_digest: prep_clean.args_digest.clone(),
                 principal_id: Some("agent_support_1".into()),
                 delegated_subject_id: Some(Some("cust_418".into())),
@@ -684,6 +689,9 @@ mod tests {
                     commit_ref: Some("legacy_crm_99".into()),
                 },
                 committed_at_ms: 6000,
+                received_at_ms: None,
+                executed_at_ms: None,
+                clock_source: None,
                 args_digest: prep_legacy.args_digest.clone(),
                 principal_id: None,
                 delegated_subject_id: None,
@@ -709,6 +717,9 @@ mod tests {
                     reason: "authorization window expired".into(),
                 },
                 committed_at_ms: 99_999,
+                received_at_ms: None,
+                executed_at_ms: None,
+                clock_source: None,
                 args_digest: None,
                 principal_id: None,
                 delegated_subject_id: None,
@@ -752,6 +763,9 @@ mod tests {
                     reason: "downstream CAS aborted on policy version".into(),
                 },
                 committed_at_ms: 7500,
+                received_at_ms: None,
+                executed_at_ms: None,
+                clock_source: None,
                 args_digest: None,
                 principal_id: None,
                 delegated_subject_id: None,
@@ -779,6 +793,9 @@ mod tests {
                     reason: "downstream aborted after ACL revocation".into(),
                 },
                 committed_at_ms: 8500,
+                received_at_ms: None,
+                executed_at_ms: None,
+                clock_source: None,
                 args_digest: None,
                 principal_id: None,
                 delegated_subject_id: None,

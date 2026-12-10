@@ -12,7 +12,7 @@ use geometerdb_verify::{
     verify_action_receipt, verify_action_receipt_json, verify_action_receipt_with_context_json,
     verify_action_receipt_with_pubkey, verify_any_json, verify_chain_json,
     verify_context_receipt_json, verify_erasure_receipt_json, verify_snapshot_manifest_json,
-    ActionOutcome, ActionPrecondition, ActionReceipt, ActionReceiptPayload,
+    ActionOutcome, ActionPrecondition, ActionReceipt, ActionReceiptPayload, ClockSource,
     ConditionalWriteSupport, ContextReceipt, ContextReceiptPayload, ErasureReceipt,
     ErasureReceiptPayload, ReceiptFactEntry, SnapshotManifest, SnapshotManifestPayload,
     ValidityScope, VerifyStatus, INFINITY_TS, KIND_ACTION_RECEIPT, KIND_CONTEXT_RECEIPT,
@@ -439,6 +439,10 @@ fn verifies_action_receipt_and_enforces_cas_honesty_and_context_binding() {
         external_commit_ref: Some("ledger_tx_9001".to_string()),
         abort_reason: None,
         reconciliation_note: None,
+        received_at_ms: None,
+        executed_at_ms: None,
+        clock_source: None,
+        supersedes_receipt_id: None,
         prev_receipt_hash: Some(ctx_hash.clone()),
         privacy_mode: PRIVACY_MODE_STANDARD_VPC.to_string(),
     };
@@ -694,4 +698,224 @@ fn verifies_action_receipt_and_enforces_cas_honesty_and_context_binding() {
         "failures: {:?}",
         legacy_report.failures
     );
+}
+
+#[test]
+fn verifies_reconciliation_resolution_clock_metadata_and_legacy_action_receipts() {
+    let sk = SigningKey::from_bytes(&TEST_ED25519_SEED);
+    let pubkey = hex::encode(sk.verifying_key().to_bytes());
+
+    let ctx_json = read_vector("context_receipt_valid.json");
+    let ctx: ContextReceipt = serde_json::from_str(&ctx_json).unwrap();
+    let ctx_hash = receipt_chain_hash(&ctx).unwrap();
+
+    let base_payload = ActionReceiptPayload {
+        schema_version: SCHEMA_VERSION.to_string(),
+        kind: KIND_ACTION_RECEIPT.to_string(),
+        receipt_id: "rcpt_act_reconcile_0002".to_string(),
+        prepared_action_id: Some("prep_act_0001".to_string()),
+        tenant_id: ctx.payload.tenant_id.clone(),
+        principal_id: ctx.payload.principal_id.clone(),
+        delegated_subject_id: ctx.payload.delegated_subject_id.clone(),
+        action_kind: "issue_billing_credit".to_string(),
+        args_digest: Some(sha256_hex(b"{\"amount_minor\":5000,\"currency\":\"INR\"}")),
+        target_entity_ids: vec!["ent_org_india".to_string()],
+        context_receipt_id: ctx.payload.receipt_id.clone(),
+        context_receipt_hash: ctx_hash.clone(),
+        acl_revision_prepared: 7,
+        acl_revision_committed: 9,
+        taxonomy_snapshot_id: ctx.payload.taxonomy_snapshot_id.clone(),
+        memory_snapshot_id: ctx.payload.memory_snapshot_id.clone(),
+        preconditions: vec![ActionPrecondition {
+            fact_id: ctx.payload.facts[0].fact_id.clone(),
+            fact_digest: ctx.payload.facts[0].fact_digest.clone(),
+            entity_id: "ent_policy_refund".to_string(),
+            predicate: "credit_cap_minor".to_string(),
+            expected_valid_from: ctx.payload.facts[0].valid_from,
+            expected_valid_to: INFINITY_TS,
+            expected_recorded_at: ctx.payload.recorded_as_of,
+            validity_scope: ValidityScope::ExecutionTime,
+            external_version_token: Some("etag-v42".to_string()),
+        }],
+        valid_until_ms: 1_765_100_060_000,
+        committed_at_ms: 1_765_100_999_000, // settled well after original valid_until_ms
+        source_enforcement_mode: ConditionalWriteSupport::EnforcedCas,
+        outcome: ActionOutcome::Committed,
+        external_commit_ref: Some("ledger_tx_settled_9002".to_string()),
+        abort_reason: None,
+        reconciliation_note: Some("reconciled_confirmed_committed".to_string()),
+        received_at_ms: None,
+        executed_at_ms: None,
+        clock_source: None,
+        supersedes_receipt_id: Some("rcpt_act_initial_0001".to_string()),
+        prev_receipt_hash: Some(ctx_hash.clone()),
+        privacy_mode: PRIVACY_MODE_STANDARD_VPC.to_string(),
+    };
+
+    // 1. Reconciliation resolution receipt (`supersedes_receipt_id = Some(...)`, `Committed` after
+    //    `valid_until_ms` with `EnforcedCas` and updated ACL revision) passes verification.
+    let (pk, sig) = sign_payload(&sk, &base_payload);
+    let rec_receipt = ActionReceipt {
+        payload: base_payload.clone(),
+        signer_public_key_hex: pk,
+        signature_hex: sig,
+    };
+    let rec_report = verify_action_receipt_with_pubkey(&rec_receipt, Some(&ctx), Some(&pubkey));
+    assert_eq!(
+        rec_report.status,
+        VerifyStatus::ProvedForModel,
+        "failures: {:?}",
+        rec_report.failures
+    );
+    assert!(rec_report
+        .checked_claims
+        .iter()
+        .any(|c| c == "reconciliation_resolution_supersedes_initial_receipt"));
+
+    // Reconciliation receipt MUST still enforce EnforcedCas when claiming Committed.
+    let mut dishonest_rec = base_payload.clone();
+    dishonest_rec.source_enforcement_mode = ConditionalWriteSupport::AdvisoryOnly;
+    let (pk, sig) = sign_payload(&sk, &dishonest_rec);
+    let dishonest_report = verify_action_receipt(
+        &ActionReceipt {
+            payload: dishonest_rec,
+            signer_public_key_hex: pk,
+            signature_hex: sig,
+        },
+        Some(&ctx),
+    );
+    assert_eq!(dishonest_report.status, VerifyStatus::Counterexample);
+
+    // Self-superseding receipt MUST fail.
+    let mut self_sup = base_payload.clone();
+    self_sup.supersedes_receipt_id = Some(self_sup.receipt_id.clone());
+    let (pk, sig) = sign_payload(&sk, &self_sup);
+    let self_sup_report = verify_action_receipt(
+        &ActionReceipt {
+            payload: self_sup,
+            signer_public_key_hex: pk,
+            signature_hex: sig,
+        },
+        Some(&ctx),
+    );
+    assert_eq!(self_sup_report.status, VerifyStatus::Counterexample);
+
+    // 2. Trusted connector clock metadata passes verification and records honest offline boundary.
+    let mut clock_payload = base_payload;
+    clock_payload.receipt_id = "rcpt_act_clock_0003".to_string();
+    clock_payload.supersedes_receipt_id = None;
+    clock_payload.acl_revision_committed = 7;
+    clock_payload.committed_at_ms = 1_765_100_005_000;
+    clock_payload.received_at_ms = Some(1_765_100_006_000);
+    clock_payload.executed_at_ms = Some(1_765_100_005_500);
+    clock_payload.clock_source = Some(ClockSource::TrustedConnector {
+        connector_id: "billing_connector_in_prod".to_string(),
+    });
+    let (pk, sig) = sign_payload(&sk, &clock_payload);
+    let clock_report = verify_action_receipt_with_pubkey(
+        &ActionReceipt {
+            payload: clock_payload.clone(),
+            signer_public_key_hex: pk,
+            signature_hex: sig,
+        },
+        Some(&ctx),
+        Some(&pubkey),
+    );
+    assert_eq!(
+        clock_report.status,
+        VerifyStatus::ProvedForModel,
+        "failures: {:?}",
+        clock_report.failures
+    );
+    assert!(clock_report
+        .checked_claims
+        .iter()
+        .any(|c| c == "action_clock_metadata_valid"));
+    assert!(clock_report
+        .untested_boundaries
+        .iter()
+        .any(|b| b == "trusted_connector_clock_attestation_not_verified_offline"));
+
+    // Absurd future executed_at_ms (> 5 minutes ahead of received_at_ms) MUST fail.
+    let mut future_clock = clock_payload.clone();
+    future_clock.executed_at_ms = Some(1_765_100_006_000 + 300_001);
+    let (pk, sig) = sign_payload(&sk, &future_clock);
+    let future_report = verify_action_receipt(
+        &ActionReceipt {
+            payload: future_clock,
+            signer_public_key_hex: pk,
+            signature_hex: sig,
+        },
+        Some(&ctx),
+    );
+    assert_eq!(future_report.status, VerifyStatus::Counterexample);
+    assert!(future_report
+        .failures
+        .iter()
+        .any(|f| f.contains("executed_at_ms")));
+
+    // Empty connector_id MUST fail.
+    let mut blank_connector = clock_payload;
+    blank_connector.clock_source = Some(ClockSource::TrustedConnector {
+        connector_id: "   ".to_string(),
+    });
+    let (pk, sig) = sign_payload(&sk, &blank_connector);
+    let blank_conn_report = verify_action_receipt(
+        &ActionReceipt {
+            payload: blank_connector,
+            signer_public_key_hex: pk,
+            signature_hex: sig,
+        },
+        Some(&ctx),
+    );
+    assert_eq!(blank_conn_report.status, VerifyStatus::Counterexample);
+
+    // 3. Legacy ActionReceipt JSON without the 4 new optional fields still verifies cleanly.
+    let legacy_payload_json = serde_json::json!({
+        "schema_version": SCHEMA_VERSION,
+        "kind": KIND_ACTION_RECEIPT,
+        "receipt_id": "rcpt_act_legacy_no_clock_0001",
+        "tenant_id": ctx.payload.tenant_id,
+        "principal_id": ctx.payload.principal_id,
+        "delegated_subject_id": ctx.payload.delegated_subject_id,
+        "action_kind": "issue_billing_credit",
+        "target_entity_ids": ["ent_org_india"],
+        "context_receipt_id": ctx.payload.receipt_id,
+        "context_receipt_hash": ctx_hash,
+        "acl_revision_prepared": 7,
+        "acl_revision_committed": 7,
+        "taxonomy_snapshot_id": ctx.payload.taxonomy_snapshot_id,
+        "memory_snapshot_id": ctx.payload.memory_snapshot_id,
+        "preconditions": [],
+        "valid_until_ms": 1_765_100_060_000i64,
+        "committed_at_ms": 1_765_100_005_000i64,
+        "source_enforcement_mode": "enforced_cas",
+        "outcome": "committed",
+        "privacy_mode": PRIVACY_MODE_STANDARD_VPC
+    });
+    let (pk, sig) = sign_payload(&sk, &legacy_payload_json);
+    let legacy_envelope = serde_json::json!({
+        "payload": legacy_payload_json,
+        "signer_public_key_hex": pk,
+        "signature_hex": sig
+    });
+    let legacy_report = verify_action_receipt_with_context_json(
+        &serde_json::to_string(&legacy_envelope).unwrap(),
+        Some(&ctx_json),
+        Some(&pubkey),
+    );
+    assert_eq!(
+        legacy_report.status,
+        VerifyStatus::ProvedForModel,
+        "failures: {:?}",
+        legacy_report.failures
+    );
+    assert!(!legacy_report
+        .checked_claims
+        .iter()
+        .any(|c| c == "action_clock_metadata_valid"));
+    assert!(!legacy_report
+        .untested_boundaries
+        .iter()
+        .any(|b| b == "trusted_connector_clock_attestation_not_verified_offline"));
 }

@@ -12,7 +12,7 @@ pub mod wasm;
 pub use jcs::{serialize_to_jcs_bytes, to_jcs_bytes, to_jcs_string, JcsError};
 pub use merkle::{compute_memory_snapshot_id, sha256_bytes, sha256_hex, LEAF_DOMAIN, NODE_DOMAIN};
 pub use types::{
-    ActionOutcome, ActionPrecondition, ActionReceipt, ActionReceiptPayload,
+    ActionOutcome, ActionPrecondition, ActionReceipt, ActionReceiptPayload, ClockSource,
     ConditionalWriteSupport, ContextReceipt, ContextReceiptPayload, ErasureReceipt,
     ErasureReceiptPayload, ReceiptFactEntry, SnapshotManifest, SnapshotManifestPayload,
     TermsAcceptancePayload, TermsAcceptanceReceipt, ValidityScope, VerificationReport,

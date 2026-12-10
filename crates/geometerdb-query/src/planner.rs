@@ -68,6 +68,8 @@ pub enum QueryError {
     MissingRequiredEvidence(String),
     #[error("forbidden: {0}")]
     Forbidden(String),
+    #[error("conflict: {0}")]
+    Conflict(String),
     #[error("erasure incomplete: {0}")]
     ErasureIncomplete(String),
     #[error("invalid argument: {0}")]

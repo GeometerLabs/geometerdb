@@ -17,24 +17,72 @@ use tokio_postgres::types::ToSql;
 use tokio_postgres::{Client, Row, Transaction};
 
 use crate::models::{
-    action_outcome_as_str, action_outcome_from_str, authority_from_i64, conditional_write_as_str,
-    conditional_write_from_str, effect_as_str, effect_from_str, i64_to_u64,
-    json_contains_subject_id, merge_disposition_as_str, merge_disposition_from_str, opt_i64_to_u64,
-    opt_u64_to_i64, plane_from_str, sensitivity_from_i64, task_status_as_str, task_status_from_str,
-    u64_to_i64, validate_audit_prev_hash, ActionCommitTxOutcome, AuditChainEntry, FactQueryFilter,
-    PreparedActionStatus, QuarantineItem, QuarantineKind, QuarantineStatus, ScopedFactQuery,
-    SnapshotState, StoreError, StoredAclGrant, StoredActionCommit, StoredAgentTask, StoredEdge,
-    StoredEntity, StoredEpisode, StoredExperience, StoredFact, StoredPreparedAction,
-    StoredTaskProposal, StoredTaxonomy, SubjectKeyRecord, SubjectKeyStatus, SubjectResidualCounts,
-    TaskMergeItemWrite,
+    action_outcome_as_str, action_outcome_from_str, authority_from_i64, clock_source_from_opt_json,
+    clock_source_to_opt_json, conditional_write_as_str, conditional_write_from_str, effect_as_str,
+    effect_from_str, i64_to_u64, json_contains_subject_id, merge_disposition_as_str,
+    merge_disposition_from_str, opt_i64_to_u64, opt_u64_to_i64, plane_from_str,
+    prepared_action_matches_intent, sensitivity_from_i64, task_status_as_str, task_status_from_str,
+    u64_to_i64, validate_audit_prev_hash, ActionCommitTxOutcome, ActionReconcileTxOutcome,
+    AuditChainEntry, FactQueryFilter, PreparedActionStatus, QuarantineItem, QuarantineKind,
+    QuarantineStatus, ScopedFactQuery, SnapshotState, StoreError, StoredAclGrant,
+    StoredActionCommit, StoredAgentTask, StoredEdge, StoredEntity, StoredEpisode, StoredExperience,
+    StoredFact, StoredPreparedAction, StoredTaskProposal, StoredTaxonomy, SubjectKeyRecord,
+    SubjectKeyStatus, SubjectResidualCounts, TaskMergeItemWrite,
 };
-use crate::schema::POSTGRES_SCHEMA_SQL;
+use crate::schema::POSTGRES_MIGRATIONS;
 use crate::store::GeometerSqlStore;
 
-/// Apply the idempotent PostgreSQL schema and mandatory `FORCE ROW LEVEL SECURITY` migration
-/// (`migrations/0001_init_postgres_rls.sql`). Must be executed by the migration/owner role.
+fn pg_current_unix_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
+        .unwrap_or(0)
+}
+
+/// Apply all pending ordered, versioned PostgreSQL schema and mandatory `FORCE ROW LEVEL SECURITY`
+/// migrations (`POSTGRES_MIGRATIONS`). Must be executed by the migration/owner role.
 pub async fn apply_postgres_migrations(client: &Client) -> Result<(), StoreError> {
-    client.batch_execute(POSTGRES_SCHEMA_SQL).await?;
+    client
+        .batch_execute(
+            "CREATE TABLE IF NOT EXISTS schema_migrations (
+               version INTEGER PRIMARY KEY,
+               name TEXT NOT NULL,
+               applied_at_ms BIGINT NOT NULL
+             );",
+        )
+        .await?;
+
+    let rows = client
+        .query(
+            "SELECT version FROM schema_migrations ORDER BY version ASC",
+            &[],
+        )
+        .await?;
+    let mut applied: BTreeSet<i32> = BTreeSet::new();
+    for row in rows {
+        let ver: i32 = row.get(0);
+        applied.insert(ver);
+    }
+
+    for &(version, name, sql) in POSTGRES_MIGRATIONS {
+        if applied.contains(&version) {
+            continue;
+        }
+        client.batch_execute(sql).await?;
+        let now_ms = pg_current_unix_ms();
+        client
+            .execute(
+                "INSERT INTO schema_migrations (version, name, applied_at_ms)
+                 VALUES ($1, $2, $3)
+                 ON CONFLICT (version) DO NOTHING",
+                &[&version, &name, &now_ms],
+            )
+            .await?;
+    }
+
+    client
+        .batch_execute("GRANT SELECT ON schema_migrations TO memory_app;")
+        .await?;
     Ok(())
 }
 
@@ -92,6 +140,29 @@ impl PostgresStore {
             )
             .await?;
         Ok(row.get(0))
+    }
+
+    /// Return the highest applied schema version recorded in `schema_migrations`, or `0`
+    /// if `schema_migrations` does not exist yet.
+    pub async fn current_schema_version(&self) -> Result<i32, StoreError> {
+        let client = self.client.lock().await;
+        let exists_row = client
+            .query_one(
+                "SELECT to_regclass('public.schema_migrations') IS NOT NULL",
+                &[],
+            )
+            .await?;
+        let exists: bool = exists_row.get(0);
+        if !exists {
+            return Ok(0);
+        }
+        let ver_row = client
+            .query_one(
+                "SELECT COALESCE(MAX(version), 0) FROM schema_migrations",
+                &[],
+            )
+            .await?;
+        Ok(ver_row.get(0))
     }
 
     // -----------------------------------------------------------------------
@@ -1208,9 +1279,15 @@ impl PostgresStore {
         total += tx
             .execute(
                 "UPDATE prepared_actions
-                 SET preconditions_json = '[]', context_envelope_json = NULL, status = 'erased'
+                 SET preconditions_json = '[]',
+                     context_envelope_json = NULL,
+                     authorized_facts_json = NULL,
+                     status = 'erased'
                  WHERE tenant_id = $1 AND delegated_subject_id = $2
-                   AND (status != 'erased' OR preconditions_json != '[]' OR context_envelope_json IS NOT NULL)",
+                   AND (status != 'erased'
+                        OR preconditions_json != '[]'
+                        OR context_envelope_json IS NOT NULL
+                        OR authorized_facts_json IS NOT NULL)",
                 &[&tenant_id, &subject_id],
             )
             .await?;
@@ -1326,7 +1403,10 @@ impl PostgresStore {
             .query_one(
                 "SELECT COUNT(*) FROM prepared_actions
                  WHERE tenant_id = $1 AND delegated_subject_id = $2
-                   AND (status != 'erased' OR preconditions_json != '[]' OR context_envelope_json IS NOT NULL)",
+                   AND (status != 'erased'
+                        OR preconditions_json != '[]'
+                        OR context_envelope_json IS NOT NULL
+                        OR authorized_facts_json IS NOT NULL)",
                 &[&tenant_id, &subject_id],
             )
             .await?
@@ -1810,7 +1890,8 @@ impl PostgresStore {
                         principal_id, delegated_subject_id, action_kind, target_entity_ids_json,
                         acl_revision_prepared, acl_revision_committed, source_enforcement_mode,
                         outcome, external_commit_ref, abort_reason, envelope_json,
-                        context_envelope_json, committed_at_ms
+                        context_envelope_json, committed_at_ms, prepared_action_id,
+                        received_at_ms, executed_at_ms, clock_source, supersedes_receipt_id
                  FROM action_commits
                  WHERE tenant_id = $1
                  ORDER BY committed_at_ms DESC, receipt_id DESC
@@ -1837,10 +1918,7 @@ impl PostgresStore {
         )
         .await?
         {
-            if existing.action_kind == prepared.action_kind
-                && existing.principal_id == prepared.principal_id
-                && existing.args_digest == prepared.args_digest
-            {
+            if prepared_action_matches_intent(&existing, prepared) {
                 tx.commit().await?;
                 return Ok(existing);
             }
@@ -1864,14 +1942,16 @@ impl PostgresStore {
                     context_receipt_id, context_receipt_hash, context_envelope_json,
                     acl_revision_prepared, taxonomy_snapshot_id, memory_snapshot_id,
                     preconditions_json, valid_until_ms, source_enforcement_mode,
-                    status, action_receipt_id, created_at_ms, finalized_at_ms
+                    status, action_receipt_id, created_at_ms, finalized_at_ms,
+                    intent_digest, authorized_facts_json, reconciled_receipt_id
                  ) VALUES (
                     $1, $2, $3, $4,
                     $5, $6, $7, $8,
                     $9, $10, $11,
                     $12, $13, $14,
                     $15, $16, $17,
-                    $18, $19, $20, $21
+                    $18, $19, $20, $21,
+                    $22, $23, $24
                  )
                  ON CONFLICT (tenant_id, idempotency_key) DO NOTHING",
                 &[
@@ -1896,6 +1976,9 @@ impl PostgresStore {
                     &prepared.action_receipt_id,
                     &prepared.created_at_ms,
                     &prepared.finalized_at_ms,
+                    &prepared.intent_digest,
+                    &prepared.authorized_facts_json,
+                    &prepared.reconciled_receipt_id,
                 ],
             )
             .await?;
@@ -1913,10 +1996,7 @@ impl PostgresStore {
                     prepared.idempotency_key
                 ))
             })?;
-            if existing.action_kind == prepared.action_kind
-                && existing.principal_id == prepared.principal_id
-                && existing.args_digest == prepared.args_digest
-            {
+            if prepared_action_matches_intent(&existing, prepared) {
                 tx.commit().await?;
                 return Ok(existing);
             }
@@ -2090,6 +2170,173 @@ impl PostgresStore {
         insert_pg_action_commit_tx(&tx, commit).await?;
         tx.commit().await?;
         Ok(ActionCommitTxOutcome::CommittedNew(commit.clone()))
+    }
+
+    pub async fn reconcile_action_atomic(
+        &self,
+        tenant_id: &str,
+        prepared_action_id: &str,
+        final_status: PreparedActionStatus,
+        audit_envelope_json: &Value,
+        commit: &StoredActionCommit,
+    ) -> Result<ActionReconcileTxOutcome, StoreError> {
+        if commit.tenant_id != tenant_id {
+            return Err(StoreError::TenantMismatch {
+                expected: tenant_id.to_string(),
+                actual: commit.tenant_id.clone(),
+            });
+        }
+        let mut client = self.client.lock().await;
+        let tx = client.transaction().await?;
+        bind_tenant_local(&tx, tenant_id).await?;
+
+        let prepared = get_pg_prepared_action_tx(&tx, tenant_id, prepared_action_id, true)
+            .await?
+            .ok_or_else(|| {
+                StoreError::NotFound(format!(
+                    "prepared_action '{prepared_action_id}' not found in tenant '{tenant_id}'"
+                ))
+            })?;
+
+        if prepared.status == PreparedActionStatus::Reconciling {
+            if prepared.action_receipt_id.is_none()
+                || commit.supersedes_receipt_id != prepared.action_receipt_id
+            {
+                return Err(StoreError::Conflict(format!(
+                    "reconciliation commit supersedes_receipt_id ({:?}) must match prepared action '{prepared_action_id}' action_receipt_id ({:?})",
+                    commit.supersedes_receipt_id, prepared.action_receipt_id
+                )));
+            }
+
+            let status_str = final_status.as_str();
+            let changed = tx
+                .execute(
+                    "UPDATE prepared_actions
+                     SET status = $1, reconciled_receipt_id = $2, finalized_at_ms = $3
+                     WHERE tenant_id = $4 AND prepared_action_id = $5 AND status = 'reconciling'",
+                    &[
+                        &status_str,
+                        &commit.receipt_id,
+                        &commit.committed_at_ms,
+                        &tenant_id,
+                        &prepared_action_id,
+                    ],
+                )
+                .await?;
+            if changed == 0 {
+                return Err(StoreError::Conflict(format!(
+                    "prepared action '{prepared_action_id}' raced out of reconciling state"
+                )));
+            }
+
+            // Validate and append audit_chain entry atomically inside the same RLS transaction.
+            let latest = tx
+                .query_opt(
+                    "SELECT seq, receipt_hash FROM audit_chain
+                     WHERE tenant_id = $1
+                     ORDER BY seq DESC
+                     LIMIT 1",
+                    &[&tenant_id],
+                )
+                .await?;
+            let (next_seq_i64, expected_prev) = match latest {
+                Some(row) => {
+                    let seq: i64 = row.get(0);
+                    let hash: String = row.get(1);
+                    (seq + 1, Some(hash))
+                }
+                None => (1, None),
+            };
+            validate_audit_prev_hash(audit_envelope_json, expected_prev.as_deref())?;
+            let receipt_hash = receipt_envelope_hash(audit_envelope_json)?;
+            let envelope_str = serde_json::to_string(audit_envelope_json)?;
+            let audit_kind = audit_envelope_json
+                .get("payload")
+                .and_then(|p| p.get("kind"))
+                .and_then(Value::as_str)
+                .unwrap_or("action_receipt");
+            tx.execute(
+                "INSERT INTO audit_chain (
+                    tenant_id, seq, receipt_id, kind, receipt_hash,
+                    prev_receipt_hash, envelope_json, recorded_at
+                 ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
+                &[
+                    &tenant_id,
+                    &next_seq_i64,
+                    &commit.receipt_id,
+                    &audit_kind,
+                    &receipt_hash,
+                    &expected_prev,
+                    &envelope_str,
+                    &commit.committed_at_ms,
+                ],
+            )
+            .await?;
+
+            insert_pg_action_commit_tx(&tx, commit).await?;
+            tx.commit().await?;
+            return Ok(ActionReconcileTxOutcome::ReconciledNew(commit.clone()));
+        }
+
+        if let Some(ref existing_rid) = prepared.reconciled_receipt_id {
+            let existing = get_pg_action_commit_tx(&tx, tenant_id, existing_rid)
+                .await?
+                .ok_or_else(|| {
+                    StoreError::InvalidData(format!(
+                        "prepared_action '{prepared_action_id}' references missing reconciled action_commit '{existing_rid}'"
+                    ))
+                })?;
+            if existing.outcome == commit.outcome
+                && existing.external_commit_ref == commit.external_commit_ref
+            {
+                tx.commit().await?;
+                return Ok(ActionReconcileTxOutcome::AlreadyReconciled(existing));
+            }
+            return Err(StoreError::Conflict(
+                "prepared action was already reconciled with a different resolution".to_string(),
+            ));
+        }
+
+        Err(StoreError::Conflict(format!(
+            "prepared action '{prepared_action_id}' in status '{}' cannot be reconciled",
+            prepared.status.as_str()
+        )))
+    }
+
+    pub async fn list_action_commits_for_prepared_action(
+        &self,
+        tenant_id: &str,
+        prepared_action_id: &str,
+    ) -> Result<Vec<StoredActionCommit>, StoreError> {
+        let mut client = self.client.lock().await;
+        let tx = client.transaction().await?;
+        bind_tenant_local(&tx, tenant_id).await?;
+        let rows = tx
+            .query(
+                "SELECT ac.tenant_id, ac.receipt_id, ac.context_receipt_id, ac.context_receipt_hash,
+                        ac.principal_id, ac.delegated_subject_id, ac.action_kind, ac.target_entity_ids_json,
+                        ac.acl_revision_prepared, ac.acl_revision_committed, ac.source_enforcement_mode,
+                        ac.outcome, ac.external_commit_ref, ac.abort_reason, ac.envelope_json,
+                        ac.context_envelope_json, ac.committed_at_ms, ac.prepared_action_id,
+                        ac.received_at_ms, ac.executed_at_ms, ac.clock_source, ac.supersedes_receipt_id
+                 FROM action_commits ac
+                 WHERE ac.tenant_id = $1
+                   AND (
+                     ac.prepared_action_id = $2
+                     OR ac.receipt_id IN (
+                       SELECT pa.action_receipt_id FROM prepared_actions pa
+                       WHERE pa.tenant_id = $1 AND pa.prepared_action_id = $2 AND pa.action_receipt_id IS NOT NULL
+                       UNION
+                       SELECT pa.reconciled_receipt_id FROM prepared_actions pa
+                       WHERE pa.tenant_id = $1 AND pa.prepared_action_id = $2 AND pa.reconciled_receipt_id IS NOT NULL
+                     )
+                   )
+                 ORDER BY ac.committed_at_ms ASC, ac.receipt_id ASC",
+                &[&tenant_id, &prepared_action_id],
+            )
+            .await?;
+        tx.commit().await?;
+        rows.iter().map(decode_pg_action_commit).collect()
     }
 
     // -----------------------------------------------------------------------
@@ -2491,6 +2738,11 @@ impl SyncPostgresStore {
     /// Return `true` if the core GeometerDB tables (including `prepared_actions`) are already present.
     pub fn schema_is_initialized(&self) -> Result<bool, StoreError> {
         self.run_blocking(self.inner.schema_is_initialized())
+    }
+
+    /// Return the highest applied schema version recorded in `schema_migrations`, or `0`.
+    pub fn current_schema_version(&self) -> Result<i32, StoreError> {
+        self.run_blocking(self.inner.current_schema_version())
     }
 
     /// Access the underlying async `PostgresStore`.
@@ -2902,6 +3154,34 @@ impl GeometerSqlStore for SyncPostgresStore {
         ))
     }
 
+    fn reconcile_action_atomic(
+        &self,
+        tenant_id: &str,
+        prepared_action_id: &str,
+        final_status: PreparedActionStatus,
+        audit_envelope_json: &Value,
+        commit: &StoredActionCommit,
+    ) -> Result<ActionReconcileTxOutcome, StoreError> {
+        self.run_blocking(self.inner.reconcile_action_atomic(
+            tenant_id,
+            prepared_action_id,
+            final_status,
+            audit_envelope_json,
+            commit,
+        ))
+    }
+
+    fn list_action_commits_for_prepared_action(
+        &self,
+        tenant_id: &str,
+        prepared_action_id: &str,
+    ) -> Result<Vec<StoredActionCommit>, StoreError> {
+        self.run_blocking(
+            self.inner
+                .list_action_commits_for_prepared_action(tenant_id, prepared_action_id),
+        )
+    }
+
     fn create_task(&self, task: &StoredAgentTask) -> Result<(), StoreError> {
         self.run_blocking(self.inner.create_task(task))
     }
@@ -2970,6 +3250,10 @@ impl GeometerSqlStore for SyncPostgresStore {
 
     fn list_tenants(&self) -> Result<Vec<String>, StoreError> {
         self.run_blocking(self.inner.list_tenants())
+    }
+
+    fn current_schema_version(&self) -> Result<i32, StoreError> {
+        self.run_blocking(self.inner.current_schema_version())
     }
 }
 
@@ -3301,6 +3585,7 @@ async fn insert_pg_action_commit_tx(
     let acl_rev_comm = u64_to_i64(commit.acl_revision_committed, "acl_revision_committed")?;
     let enforcement = conditional_write_as_str(commit.source_enforcement_mode);
     let outcome = action_outcome_as_str(commit.outcome);
+    let clock_source_json = clock_source_to_opt_json(commit.clock_source.as_ref())?;
 
     tx.execute(
         "INSERT INTO action_commits (
@@ -3308,13 +3593,15 @@ async fn insert_pg_action_commit_tx(
             principal_id, delegated_subject_id, action_kind, target_entity_ids_json,
             acl_revision_prepared, acl_revision_committed, source_enforcement_mode,
             outcome, external_commit_ref, abort_reason, envelope_json,
-            context_envelope_json, committed_at_ms
+            context_envelope_json, committed_at_ms, prepared_action_id,
+            received_at_ms, executed_at_ms, clock_source, supersedes_receipt_id
          ) VALUES (
             $1, $2, $3, $4,
             $5, $6, $7, $8,
             $9, $10, $11,
             $12, $13, $14, $15,
-            $16, $17
+            $16, $17, $18,
+            $19, $20, $21, $22
          )",
         &[
             &commit.tenant_id,
@@ -3334,6 +3621,11 @@ async fn insert_pg_action_commit_tx(
             &commit.envelope_json,
             &commit.context_envelope_json,
             &commit.committed_at_ms,
+            &commit.prepared_action_id,
+            &commit.received_at_ms,
+            &commit.executed_at_ms,
+            &clock_source_json,
+            &commit.supersedes_receipt_id,
         ],
     )
     .await?;
@@ -3351,7 +3643,8 @@ async fn get_pg_action_commit_tx(
                     principal_id, delegated_subject_id, action_kind, target_entity_ids_json,
                     acl_revision_prepared, acl_revision_committed, source_enforcement_mode,
                     outcome, external_commit_ref, abort_reason, envelope_json,
-                    context_envelope_json, committed_at_ms
+                    context_envelope_json, committed_at_ms, prepared_action_id,
+                    received_at_ms, executed_at_ms, clock_source, supersedes_receipt_id
              FROM action_commits
              WHERE tenant_id = $1 AND receipt_id = $2",
             &[&tenant_id, &receipt_id],
@@ -3372,7 +3665,8 @@ async fn get_pg_prepared_action_tx(
                 context_receipt_id, context_receipt_hash, context_envelope_json,
                 acl_revision_prepared, taxonomy_snapshot_id, memory_snapshot_id,
                 preconditions_json, valid_until_ms, source_enforcement_mode,
-                status, action_receipt_id, created_at_ms, finalized_at_ms
+                status, action_receipt_id, created_at_ms, finalized_at_ms,
+                intent_digest, authorized_facts_json, reconciled_receipt_id
          FROM prepared_actions
          WHERE tenant_id = $1 AND prepared_action_id = $2
          FOR UPDATE"
@@ -3382,7 +3676,8 @@ async fn get_pg_prepared_action_tx(
                 context_receipt_id, context_receipt_hash, context_envelope_json,
                 acl_revision_prepared, taxonomy_snapshot_id, memory_snapshot_id,
                 preconditions_json, valid_until_ms, source_enforcement_mode,
-                status, action_receipt_id, created_at_ms, finalized_at_ms
+                status, action_receipt_id, created_at_ms, finalized_at_ms,
+                intent_digest, authorized_facts_json, reconciled_receipt_id
          FROM prepared_actions
          WHERE tenant_id = $1 AND prepared_action_id = $2"
     };
@@ -3402,7 +3697,8 @@ async fn get_pg_prepared_action_by_idempotency_tx(
                     context_receipt_id, context_receipt_hash, context_envelope_json,
                     acl_revision_prepared, taxonomy_snapshot_id, memory_snapshot_id,
                     preconditions_json, valid_until_ms, source_enforcement_mode,
-                    status, action_receipt_id, created_at_ms, finalized_at_ms
+                    status, action_receipt_id, created_at_ms, finalized_at_ms,
+                    intent_digest, authorized_facts_json, reconciled_receipt_id
              FROM prepared_actions
              WHERE tenant_id = $1 AND idempotency_key = $2",
             &[&tenant_id, &idempotency_key],
@@ -3752,6 +4048,7 @@ fn decode_pg_action_commit(row: &Row) -> Result<StoredActionCommit, StoreError> 
     let acl_rev_comm: i64 = row.get(9);
     let enforcement_str: String = row.get(10);
     let outcome_str: String = row.get(11);
+    let clock_source_str: Option<String> = row.get(20);
 
     Ok(StoredActionCommit {
         tenant_id: row.get(0),
@@ -3771,6 +4068,11 @@ fn decode_pg_action_commit(row: &Row) -> Result<StoredActionCommit, StoreError> 
         envelope_json: row.get(14),
         context_envelope_json: row.get(15),
         committed_at_ms: row.get(16),
+        prepared_action_id: row.get(17),
+        received_at_ms: row.get(18),
+        executed_at_ms: row.get(19),
+        clock_source: clock_source_from_opt_json(clock_source_str.as_deref())?,
+        supersedes_receipt_id: row.get(21),
     })
 }
 
@@ -3803,6 +4105,9 @@ fn decode_pg_prepared_action(row: &Row) -> Result<StoredPreparedAction, StoreErr
         action_receipt_id: row.get(18),
         created_at_ms: row.get(19),
         finalized_at_ms: row.get(20),
+        intent_digest: row.get(21),
+        authorized_facts_json: row.get(22),
+        reconciled_receipt_id: row.get(23),
     })
 }
 
@@ -3879,7 +4184,9 @@ fn decode_pg_task_proposal(row: &Row) -> Result<StoredTaskProposal, StoreError> 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::schema::ALL_TENANT_TABLES;
+    use crate::schema::{
+        ALL_TENANT_TABLES, LATEST_SCHEMA_VERSION, POSTGRES_MIGRATIONS, POSTGRES_SCHEMA_SQL,
+    };
     use geometerdb_core::acl::Sensitivity;
     use geometerdb_core::authority::AuthorityTier;
     use geometerdb_core::epistemic::EpistemicPlane;
@@ -3888,6 +4195,22 @@ mod tests {
     #[test]
     fn postgres_rls_ddl_enforces_rls_on_all_seventeen_tables() {
         let ddl = POSTGRES_SCHEMA_SQL;
+
+        // 0. Ordered versioned PostgreSQL migrations must match LATEST_SCHEMA_VERSION and never grant DELETE.
+        assert_eq!(POSTGRES_MIGRATIONS.len(), LATEST_SCHEMA_VERSION as usize);
+        let versions: Vec<i32> = POSTGRES_MIGRATIONS.iter().map(|(v, _, _)| *v).collect();
+        assert_eq!(versions, vec![1, 2, 3]);
+        assert!(
+            ddl.contains("CREATE TABLE IF NOT EXISTS schema_migrations")
+                && ddl.contains("GRANT SELECT ON schema_migrations TO memory_app;"),
+            "v1 migration must provision global schema_migrations ledger readable by memory_app"
+        );
+        for (_, name, sql) in POSTGRES_MIGRATIONS {
+            assert!(
+                !sql.contains("GRANT DELETE") && !sql.contains(", DELETE"),
+                "migration {name} must never grant DELETE to memory_app"
+            );
+        }
 
         // 1. Non-owner, non-superuser role `memory_app` with NOBYPASSRLS.
         assert!(

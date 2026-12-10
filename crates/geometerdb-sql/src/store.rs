@@ -13,22 +13,26 @@ use geometerdb_core::incremental_snapshot::{
 use geometerdb_core::receipt::receipt_envelope_hash;
 use geometerdb_core::task::{MergeDisposition, TaskStatus};
 use parking_lot::Mutex;
-use rusqlite::{params, Connection, OptionalExtension, Row, ToSql};
+use rusqlite::{params, Connection, OptionalExtension, Row, ToSql, Transaction};
 use serde_json::Value;
 
 use crate::models::{
-    action_outcome_as_str, action_outcome_from_str, authority_from_i64, conditional_write_as_str,
-    conditional_write_from_str, effect_as_str, effect_from_str, i64_to_u64,
-    json_contains_subject_id, merge_disposition_as_str, merge_disposition_from_str, opt_i64_to_u64,
-    opt_u64_to_i64, plane_from_str, sensitivity_from_i64, task_status_as_str, task_status_from_str,
-    u64_to_i64, validate_audit_prev_hash, ActionCommitTxOutcome, AuditChainEntry, FactQueryFilter,
-    PreparedActionStatus, QuarantineItem, QuarantineKind, QuarantineStatus, ScopedFactQuery,
-    SnapshotState, StoreError, StoredAclGrant, StoredActionCommit, StoredAgentTask, StoredEdge,
-    StoredEntity, StoredEpisode, StoredExperience, StoredFact, StoredPreparedAction,
-    StoredTaskProposal, StoredTaxonomy, SubjectKeyRecord, SubjectKeyStatus, SubjectResidualCounts,
-    TaskMergeItemWrite,
+    action_outcome_as_str, action_outcome_from_str, authority_from_i64, clock_source_from_opt_json,
+    clock_source_to_opt_json, conditional_write_as_str, conditional_write_from_str, effect_as_str,
+    effect_from_str, i64_to_u64, json_contains_subject_id, merge_disposition_as_str,
+    merge_disposition_from_str, opt_i64_to_u64, opt_u64_to_i64, plane_from_str,
+    prepared_action_matches_intent, sensitivity_from_i64, task_status_as_str, task_status_from_str,
+    u64_to_i64, validate_audit_prev_hash, ActionCommitTxOutcome, ActionReconcileTxOutcome,
+    AuditChainEntry, FactQueryFilter, PreparedActionStatus, QuarantineItem, QuarantineKind,
+    QuarantineStatus, ScopedFactQuery, SnapshotState, StoreError, StoredAclGrant,
+    StoredActionCommit, StoredAgentTask, StoredEdge, StoredEntity, StoredEpisode, StoredExperience,
+    StoredFact, StoredPreparedAction, StoredTaskProposal, StoredTaxonomy, SubjectKeyRecord,
+    SubjectKeyStatus, SubjectResidualCounts, TaskMergeItemWrite,
 };
-use crate::schema::SQLITE_SCHEMA_SQL;
+use crate::schema::{
+    SQLITE_MIGRATION_V1_SQL, SQLITE_MIGRATION_V2_TABLES_AND_INDEXES_SQL,
+    SQLITE_MIGRATION_V3_INDEXES_SQL,
+};
 
 /// Synchronous persistence interface for GeometerDB's 17 tenant-scoped SQL tables.
 pub trait GeometerSqlStore: Send + Sync {
@@ -240,6 +244,19 @@ pub trait GeometerSqlStore: Send + Sync {
         audit_envelope_json: &Value,
         commit: &StoredActionCommit,
     ) -> Result<ActionCommitTxOutcome, StoreError>;
+    fn reconcile_action_atomic(
+        &self,
+        tenant_id: &str,
+        prepared_action_id: &str,
+        final_status: PreparedActionStatus,
+        audit_envelope_json: &Value,
+        commit: &StoredActionCommit,
+    ) -> Result<ActionReconcileTxOutcome, StoreError>;
+    fn list_action_commits_for_prepared_action(
+        &self,
+        tenant_id: &str,
+        prepared_action_id: &str,
+    ) -> Result<Vec<StoredActionCommit>, StoreError>;
 
     // 15. Phase 3: Task-Scoped Agent Writes & Re-Validated Merge (ADR 0003)
     fn create_task(&self, task: &StoredAgentTask) -> Result<(), StoreError>;
@@ -277,8 +294,117 @@ pub trait GeometerSqlStore: Send + Sync {
         items: &[TaskMergeItemWrite],
     ) -> Result<Vec<StoredTaskProposal>, StoreError>;
 
-    // 16. Multi-Tenant Discovery (Index Hydration)
+    // 16. Multi-Tenant Discovery (Index Hydration) & Schema Versioning
     fn list_tenants(&self) -> Result<Vec<String>, StoreError>;
+    fn current_schema_version(&self) -> Result<i32, StoreError>;
+}
+
+fn current_unix_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
+        .unwrap_or(0)
+}
+
+fn ensure_sqlite_column(
+    tx: &Transaction<'_>,
+    table: &str,
+    col: &str,
+    col_def: &str,
+) -> Result<(), StoreError> {
+    let pragma = format!("PRAGMA table_info({table})");
+    let mut stmt = tx.prepare(&pragma)?;
+    let existing = stmt.query_map([], |r| r.get::<_, String>(1))?;
+    let mut found = false;
+    for item in existing {
+        if item? == col {
+            found = true;
+            break;
+        }
+    }
+    drop(stmt);
+    if !found {
+        let alter = format!("ALTER TABLE {table} ADD COLUMN {col} {col_def}");
+        tx.execute_batch(&alter)?;
+    }
+    Ok(())
+}
+
+/// Apply all pending ordered, versioned SQLite schema migrations (`1 -> 2 -> 3`) atomically,
+/// upgrading databases from previous releases (including v0.1.0-alpha 16-table SQLite files)
+/// without disturbing existing rows.
+pub fn migrate_sqlite(conn: &mut Connection) -> Result<(), StoreError> {
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS schema_migrations (
+           version INTEGER PRIMARY KEY,
+           name TEXT NOT NULL,
+           applied_at_ms INTEGER NOT NULL
+         );",
+    )?;
+
+    let applied_versions: BTreeSet<i32> = {
+        let mut stmt = conn.prepare("SELECT version FROM schema_migrations")?;
+        let rows = stmt.query_map([], |r| r.get::<_, i32>(0))?;
+        let mut set = BTreeSet::new();
+        for row in rows {
+            set.insert(row?);
+        }
+        set
+    };
+
+    if !applied_versions.contains(&1) {
+        let tx = conn.transaction()?;
+        tx.execute_batch(SQLITE_MIGRATION_V1_SQL)?;
+        tx.execute(
+            "INSERT INTO schema_migrations (version, name, applied_at_ms) VALUES (?1, ?2, ?3)",
+            params![1i32, "0001_initial_v0_1_0_alpha", current_unix_ms()],
+        )?;
+        tx.commit()?;
+    }
+
+    if !applied_versions.contains(&2) {
+        let tx = conn.transaction()?;
+        ensure_sqlite_column(&tx, "facts_eavt", "search_text", "TEXT")?;
+        ensure_sqlite_column(&tx, "quarantine", "subject_id", "TEXT")?;
+        ensure_sqlite_column(&tx, "quarantine", "erased", "INTEGER NOT NULL DEFAULT 0")?;
+        ensure_sqlite_column(&tx, "task_proposals", "created_fact_id", "TEXT")?;
+        ensure_sqlite_column(&tx, "task_proposals", "quarantine_id", "TEXT")?;
+        ensure_sqlite_column(&tx, "task_proposals", "erased", "INTEGER NOT NULL DEFAULT 0")?;
+        tx.execute_batch(SQLITE_MIGRATION_V2_TABLES_AND_INDEXES_SQL)?;
+        tx.execute(
+            "INSERT INTO schema_migrations (version, name, applied_at_ms) VALUES (?1, ?2, ?3)",
+            params![
+                2i32,
+                "0002_milestone1_2_actions_erasure_search",
+                current_unix_ms()
+            ],
+        )?;
+        tx.commit()?;
+    }
+
+    if !applied_versions.contains(&3) {
+        let tx = conn.transaction()?;
+        ensure_sqlite_column(&tx, "prepared_actions", "intent_digest", "TEXT")?;
+        ensure_sqlite_column(&tx, "prepared_actions", "authorized_facts_json", "TEXT")?;
+        ensure_sqlite_column(&tx, "prepared_actions", "reconciled_receipt_id", "TEXT")?;
+        ensure_sqlite_column(&tx, "action_commits", "prepared_action_id", "TEXT")?;
+        ensure_sqlite_column(&tx, "action_commits", "received_at_ms", "INTEGER")?;
+        ensure_sqlite_column(&tx, "action_commits", "executed_at_ms", "INTEGER")?;
+        ensure_sqlite_column(&tx, "action_commits", "clock_source", "TEXT")?;
+        ensure_sqlite_column(&tx, "action_commits", "supersedes_receipt_id", "TEXT")?;
+        tx.execute_batch(SQLITE_MIGRATION_V3_INDEXES_SQL)?;
+        tx.execute(
+            "INSERT INTO schema_migrations (version, name, applied_at_ms) VALUES (?1, ?2, ?3)",
+            params![
+                3i32,
+                "0003_action_intent_reconciliation_and_clocks",
+                current_unix_ms()
+            ],
+        )?;
+        tx.commit()?;
+    }
+
+    Ok(())
 }
 
 /// Thread-safe embedded SQLite implementation of `GeometerSqlStore` (WAL mode + `foreign_keys = ON`).
@@ -294,29 +420,35 @@ impl std::fmt::Debug for SqliteStore {
 }
 
 impl SqliteStore {
-    /// Open (or create) a file-backed SQLite database in WAL mode and initialize all 10 tables.
+    /// Open (or create) a file-backed SQLite database in WAL mode and apply ordered versioned migrations.
     pub fn open_file(path: impl AsRef<Path>) -> Result<Self, StoreError> {
-        let conn = Connection::open(path)?;
+        let mut conn = Connection::open(path)?;
         conn.execute_batch(
             "PRAGMA journal_mode = WAL;
              PRAGMA synchronous = NORMAL;
              PRAGMA foreign_keys = ON;
              PRAGMA busy_timeout = 5000;",
         )?;
-        conn.execute_batch(SQLITE_SCHEMA_SQL)?;
+        migrate_sqlite(&mut conn)?;
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
         })
     }
 
-    /// Open an isolated in-memory SQLite database initialized with all 10 tables.
+    /// Open an isolated in-memory SQLite database initialized via ordered versioned migrations.
     pub fn open_in_memory() -> Result<Self, StoreError> {
-        let conn = Connection::open_in_memory()?;
+        let mut conn = Connection::open_in_memory()?;
         conn.execute_batch("PRAGMA foreign_keys = ON;")?;
-        conn.execute_batch(SQLITE_SCHEMA_SQL)?;
+        migrate_sqlite(&mut conn)?;
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
         })
+    }
+
+    /// Return the highest applied migration version recorded in `schema_migrations`, or `0`.
+    pub fn current_schema_version(&self) -> Result<i32, StoreError> {
+        let conn = self.conn.lock();
+        sqlite_current_schema_version(&conn)
     }
 
     /// Acquire the underlying mutex-guarded SQLite connection for atomic multi-statement workflows.
@@ -1265,9 +1397,15 @@ impl GeometerSqlStore for SqliteStore {
         // Scrub prepared_actions delegated to this subject.
         let n_prep = tx.execute(
             "UPDATE prepared_actions
-             SET preconditions_json = '[]', context_envelope_json = NULL, status = 'erased'
+             SET preconditions_json = '[]',
+                 context_envelope_json = NULL,
+                 authorized_facts_json = NULL,
+                 status = 'erased'
              WHERE tenant_id = ?1 AND delegated_subject_id = ?2
-               AND (status != 'erased' OR preconditions_json != '[]' OR context_envelope_json IS NOT NULL)",
+               AND (status != 'erased'
+                    OR preconditions_json != '[]'
+                    OR context_envelope_json IS NOT NULL
+                    OR authorized_facts_json IS NOT NULL)",
             params![tenant_id, subject_id],
         )?;
         total += n_prep as u64;
@@ -1377,7 +1515,10 @@ impl GeometerSqlStore for SqliteStore {
         let prepared_actions: i64 = conn.query_row(
             "SELECT COUNT(*) FROM prepared_actions
              WHERE tenant_id = ?1 AND delegated_subject_id = ?2
-               AND (status != 'erased' OR preconditions_json != '[]' OR context_envelope_json IS NOT NULL)",
+               AND (status != 'erased'
+                    OR preconditions_json != '[]'
+                    OR context_envelope_json IS NOT NULL
+                    OR authorized_facts_json IS NOT NULL)",
             params![tenant_id, subject_id],
             |r| r.get(0),
         )?;
@@ -1887,42 +2028,7 @@ impl GeometerSqlStore for SqliteStore {
 
     fn insert_action_commit(&self, commit: &StoredActionCommit) -> Result<(), StoreError> {
         let conn = self.conn.lock();
-        let targets_json = serde_json::to_string(&commit.target_entity_ids)?;
-        conn.execute(
-            "INSERT INTO action_commits (
-                tenant_id, receipt_id, context_receipt_id, context_receipt_hash,
-                principal_id, delegated_subject_id, action_kind, target_entity_ids_json,
-                acl_revision_prepared, acl_revision_committed, source_enforcement_mode,
-                outcome, external_commit_ref, abort_reason, envelope_json,
-                context_envelope_json, committed_at_ms
-             ) VALUES (
-                ?1, ?2, ?3, ?4,
-                ?5, ?6, ?7, ?8,
-                ?9, ?10, ?11,
-                ?12, ?13, ?14, ?15,
-                ?16, ?17
-             )",
-            params![
-                commit.tenant_id,
-                commit.receipt_id,
-                commit.context_receipt_id,
-                commit.context_receipt_hash,
-                commit.principal_id,
-                commit.delegated_subject_id,
-                commit.action_kind,
-                targets_json,
-                u64_to_i64(commit.acl_revision_prepared, "acl_revision_prepared")?,
-                u64_to_i64(commit.acl_revision_committed, "acl_revision_committed")?,
-                conditional_write_as_str(commit.source_enforcement_mode),
-                action_outcome_as_str(commit.outcome),
-                commit.external_commit_ref,
-                commit.abort_reason,
-                commit.envelope_json,
-                commit.context_envelope_json,
-                commit.committed_at_ms,
-            ],
-        )?;
-        Ok(())
+        insert_action_commit_with_conn(&conn, commit)
     }
 
     fn get_action_commit(
@@ -1947,7 +2053,8 @@ impl GeometerSqlStore for SqliteStore {
                     principal_id, delegated_subject_id, action_kind, target_entity_ids_json,
                     acl_revision_prepared, acl_revision_committed, source_enforcement_mode,
                     outcome, external_commit_ref, abort_reason, envelope_json,
-                    context_envelope_json, committed_at_ms
+                    context_envelope_json, committed_at_ms, prepared_action_id,
+                    received_at_ms, executed_at_ms, clock_source, supersedes_receipt_id
              FROM action_commits
              WHERE tenant_id = ?1
              ORDER BY committed_at_ms DESC, receipt_id DESC
@@ -1973,10 +2080,7 @@ impl GeometerSqlStore for SqliteStore {
             &prepared.tenant_id,
             &prepared.idempotency_key,
         )? {
-            if existing.action_kind == prepared.action_kind
-                && existing.principal_id == prepared.principal_id
-                && existing.args_digest == prepared.args_digest
-            {
+            if prepared_action_matches_intent(&existing, prepared) {
                 tx.commit()?;
                 return Ok(existing);
             }
@@ -1995,14 +2099,16 @@ impl GeometerSqlStore for SqliteStore {
                 context_receipt_id, context_receipt_hash, context_envelope_json,
                 acl_revision_prepared, taxonomy_snapshot_id, memory_snapshot_id,
                 preconditions_json, valid_until_ms, source_enforcement_mode,
-                status, action_receipt_id, created_at_ms, finalized_at_ms
+                status, action_receipt_id, created_at_ms, finalized_at_ms,
+                intent_digest, authorized_facts_json, reconciled_receipt_id
              ) VALUES (
                 ?1, ?2, ?3, ?4,
                 ?5, ?6, ?7, ?8,
                 ?9, ?10, ?11,
                 ?12, ?13, ?14,
                 ?15, ?16, ?17,
-                ?18, ?19, ?20, ?21
+                ?18, ?19, ?20, ?21,
+                ?22, ?23, ?24
              )",
             params![
                 prepared.tenant_id,
@@ -2026,6 +2132,9 @@ impl GeometerSqlStore for SqliteStore {
                 prepared.action_receipt_id,
                 prepared.created_at_ms,
                 prepared.finalized_at_ms,
+                prepared.intent_digest,
+                prepared.authorized_facts_json,
+                prepared.reconciled_receipt_id,
             ],
         )?;
         tx.commit()?;
@@ -2171,44 +2280,170 @@ impl GeometerSqlStore for SqliteStore {
         )?;
 
         // Insert action_commits entry in the same transaction.
-        let targets_json = serde_json::to_string(&commit.target_entity_ids)?;
-        tx.execute(
-            "INSERT INTO action_commits (
-                tenant_id, receipt_id, context_receipt_id, context_receipt_hash,
-                principal_id, delegated_subject_id, action_kind, target_entity_ids_json,
-                acl_revision_prepared, acl_revision_committed, source_enforcement_mode,
-                outcome, external_commit_ref, abort_reason, envelope_json,
-                context_envelope_json, committed_at_ms
-             ) VALUES (
-                ?1, ?2, ?3, ?4,
-                ?5, ?6, ?7, ?8,
-                ?9, ?10, ?11,
-                ?12, ?13, ?14, ?15,
-                ?16, ?17
-             )",
-            params![
-                commit.tenant_id,
-                commit.receipt_id,
-                commit.context_receipt_id,
-                commit.context_receipt_hash,
-                commit.principal_id,
-                commit.delegated_subject_id,
-                commit.action_kind,
-                targets_json,
-                u64_to_i64(commit.acl_revision_prepared, "acl_revision_prepared")?,
-                u64_to_i64(commit.acl_revision_committed, "acl_revision_committed")?,
-                conditional_write_as_str(commit.source_enforcement_mode),
-                action_outcome_as_str(commit.outcome),
-                commit.external_commit_ref,
-                commit.abort_reason,
-                commit.envelope_json,
-                commit.context_envelope_json,
-                commit.committed_at_ms,
-            ],
-        )?;
+        insert_action_commit_with_conn(&tx, commit)?;
 
         tx.commit()?;
         Ok(ActionCommitTxOutcome::CommittedNew(commit.clone()))
+    }
+
+    fn reconcile_action_atomic(
+        &self,
+        tenant_id: &str,
+        prepared_action_id: &str,
+        final_status: PreparedActionStatus,
+        audit_envelope_json: &Value,
+        commit: &StoredActionCommit,
+    ) -> Result<ActionReconcileTxOutcome, StoreError> {
+        if commit.tenant_id != tenant_id {
+            return Err(StoreError::TenantMismatch {
+                expected: tenant_id.to_string(),
+                actual: commit.tenant_id.clone(),
+            });
+        }
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction()?;
+
+        let prepared = get_prepared_action_with_conn(&tx, tenant_id, prepared_action_id)?
+            .ok_or_else(|| {
+                StoreError::NotFound(format!(
+                    "prepared_action '{prepared_action_id}' not found in tenant '{tenant_id}'"
+                ))
+            })?;
+
+        if prepared.status == PreparedActionStatus::Reconciling {
+            if prepared.action_receipt_id.is_none()
+                || commit.supersedes_receipt_id != prepared.action_receipt_id
+            {
+                return Err(StoreError::Conflict(format!(
+                    "reconciliation commit supersedes_receipt_id ({:?}) must match prepared action '{prepared_action_id}' action_receipt_id ({:?})",
+                    commit.supersedes_receipt_id, prepared.action_receipt_id
+                )));
+            }
+
+            let changed = tx.execute(
+                "UPDATE prepared_actions
+                 SET status = ?1, reconciled_receipt_id = ?2, finalized_at_ms = ?3
+                 WHERE tenant_id = ?4 AND prepared_action_id = ?5 AND status = 'reconciling'",
+                params![
+                    final_status.as_str(),
+                    commit.receipt_id,
+                    commit.committed_at_ms,
+                    tenant_id,
+                    prepared_action_id,
+                ],
+            )?;
+            if changed == 0 {
+                return Err(StoreError::Conflict(format!(
+                    "prepared action '{prepared_action_id}' raced out of reconciling state"
+                )));
+            }
+
+            // Validate and append audit_chain entry atomically inside the same transaction.
+            let latest: Option<(i64, String)> = tx
+                .query_row(
+                    "SELECT seq, receipt_hash FROM audit_chain
+                     WHERE tenant_id = ?1
+                     ORDER BY seq DESC
+                     LIMIT 1",
+                    params![tenant_id],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()?;
+            let (next_seq_i64, expected_prev) = match latest {
+                Some((seq, hash)) => (seq + 1, Some(hash)),
+                None => (1, None),
+            };
+            validate_audit_prev_hash(audit_envelope_json, expected_prev.as_deref())?;
+            let receipt_hash = receipt_envelope_hash(audit_envelope_json)?;
+            let envelope_str = serde_json::to_string(audit_envelope_json)?;
+            let audit_kind = audit_envelope_json
+                .get("payload")
+                .and_then(|p| p.get("kind"))
+                .and_then(Value::as_str)
+                .unwrap_or("action_receipt");
+            tx.execute(
+                "INSERT INTO audit_chain (
+                    tenant_id, seq, receipt_id, kind, receipt_hash,
+                    prev_receipt_hash, envelope_json, recorded_at
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                params![
+                    tenant_id,
+                    next_seq_i64,
+                    commit.receipt_id,
+                    audit_kind,
+                    receipt_hash,
+                    expected_prev,
+                    envelope_str,
+                    commit.committed_at_ms,
+                ],
+            )?;
+
+            insert_action_commit_with_conn(&tx, commit)?;
+            tx.commit()?;
+            return Ok(ActionReconcileTxOutcome::ReconciledNew(commit.clone()));
+        }
+
+        if let Some(ref existing_rid) = prepared.reconciled_receipt_id {
+            let existing = get_action_commit_with_conn(&tx, tenant_id, existing_rid)?.ok_or_else(
+                || {
+                    StoreError::InvalidData(format!(
+                        "prepared_action '{prepared_action_id}' references missing reconciled action_commit '{existing_rid}'"
+                    ))
+                },
+            )?;
+            if existing.outcome == commit.outcome
+                && existing.external_commit_ref == commit.external_commit_ref
+            {
+                tx.commit()?;
+                return Ok(ActionReconcileTxOutcome::AlreadyReconciled(existing));
+            }
+            return Err(StoreError::Conflict(
+                "prepared action was already reconciled with a different resolution".to_string(),
+            ));
+        }
+
+        Err(StoreError::Conflict(format!(
+            "prepared action '{prepared_action_id}' in status '{}' cannot be reconciled",
+            prepared.status.as_str()
+        )))
+    }
+
+    fn list_action_commits_for_prepared_action(
+        &self,
+        tenant_id: &str,
+        prepared_action_id: &str,
+    ) -> Result<Vec<StoredActionCommit>, StoreError> {
+        let conn = self.conn.lock();
+        let mut stmt = conn.prepare(
+            "SELECT ac.tenant_id, ac.receipt_id, ac.context_receipt_id, ac.context_receipt_hash,
+                    ac.principal_id, ac.delegated_subject_id, ac.action_kind, ac.target_entity_ids_json,
+                    ac.acl_revision_prepared, ac.acl_revision_committed, ac.source_enforcement_mode,
+                    ac.outcome, ac.external_commit_ref, ac.abort_reason, ac.envelope_json,
+                    ac.context_envelope_json, ac.committed_at_ms, ac.prepared_action_id,
+                    ac.received_at_ms, ac.executed_at_ms, ac.clock_source, ac.supersedes_receipt_id
+             FROM action_commits ac
+             WHERE ac.tenant_id = ?1
+               AND (
+                 ac.prepared_action_id = ?2
+                 OR ac.receipt_id IN (
+                   SELECT pa.action_receipt_id FROM prepared_actions pa
+                   WHERE pa.tenant_id = ?1 AND pa.prepared_action_id = ?2 AND pa.action_receipt_id IS NOT NULL
+                   UNION
+                   SELECT pa.reconciled_receipt_id FROM prepared_actions pa
+                   WHERE pa.tenant_id = ?1 AND pa.prepared_action_id = ?2 AND pa.reconciled_receipt_id IS NOT NULL
+                 )
+               )
+             ORDER BY ac.committed_at_ms ASC, ac.receipt_id ASC",
+        )?;
+        let rows = stmt.query_map(
+            params![tenant_id, prepared_action_id],
+            decode_action_commit_row,
+        )?;
+        let mut out = Vec::new();
+        for item in rows {
+            out.push(item??);
+        }
+        Ok(out)
     }
 
     // 15. Phase 3: Task-Scoped Agent Writes & Re-Validated Merge
@@ -2468,6 +2703,28 @@ impl GeometerSqlStore for SqliteStore {
         }
         Ok(out)
     }
+
+    fn current_schema_version(&self) -> Result<i32, StoreError> {
+        let conn = self.conn.lock();
+        sqlite_current_schema_version(&conn)
+    }
+}
+
+fn sqlite_current_schema_version(conn: &Connection) -> Result<i32, StoreError> {
+    let has_table: bool = conn.query_row(
+        "SELECT COUNT(*) > 0 FROM sqlite_master WHERE type = 'table' AND name = 'schema_migrations'",
+        [],
+        |r| r.get(0),
+    )?;
+    if !has_table {
+        return Ok(0);
+    }
+    let version: i32 = conn.query_row(
+        "SELECT COALESCE(MAX(version), 0) FROM schema_migrations",
+        [],
+        |r| r.get(0),
+    )?;
+    Ok(version)
 }
 
 // ---------------------------------------------------------------------------
@@ -2904,6 +3161,56 @@ pub(crate) fn get_quarantine_with_conn(
     }
 }
 
+fn insert_action_commit_with_conn(
+    conn: &Connection,
+    commit: &StoredActionCommit,
+) -> Result<(), StoreError> {
+    let targets_json = serde_json::to_string(&commit.target_entity_ids)?;
+    let clock_source_json = clock_source_to_opt_json(commit.clock_source.as_ref())?;
+    conn.execute(
+        "INSERT INTO action_commits (
+            tenant_id, receipt_id, context_receipt_id, context_receipt_hash,
+            principal_id, delegated_subject_id, action_kind, target_entity_ids_json,
+            acl_revision_prepared, acl_revision_committed, source_enforcement_mode,
+            outcome, external_commit_ref, abort_reason, envelope_json,
+            context_envelope_json, committed_at_ms, prepared_action_id,
+            received_at_ms, executed_at_ms, clock_source, supersedes_receipt_id
+         ) VALUES (
+            ?1, ?2, ?3, ?4,
+            ?5, ?6, ?7, ?8,
+            ?9, ?10, ?11,
+            ?12, ?13, ?14, ?15,
+            ?16, ?17, ?18,
+            ?19, ?20, ?21, ?22
+         )",
+        params![
+            commit.tenant_id,
+            commit.receipt_id,
+            commit.context_receipt_id,
+            commit.context_receipt_hash,
+            commit.principal_id,
+            commit.delegated_subject_id,
+            commit.action_kind,
+            targets_json,
+            u64_to_i64(commit.acl_revision_prepared, "acl_revision_prepared")?,
+            u64_to_i64(commit.acl_revision_committed, "acl_revision_committed")?,
+            conditional_write_as_str(commit.source_enforcement_mode),
+            action_outcome_as_str(commit.outcome),
+            commit.external_commit_ref,
+            commit.abort_reason,
+            commit.envelope_json,
+            commit.context_envelope_json,
+            commit.committed_at_ms,
+            commit.prepared_action_id,
+            commit.received_at_ms,
+            commit.executed_at_ms,
+            clock_source_json,
+            commit.supersedes_receipt_id,
+        ],
+    )?;
+    Ok(())
+}
+
 fn get_action_commit_with_conn(
     conn: &Connection,
     tenant_id: &str,
@@ -2914,7 +3221,8 @@ fn get_action_commit_with_conn(
                 principal_id, delegated_subject_id, action_kind, target_entity_ids_json,
                 acl_revision_prepared, acl_revision_committed, source_enforcement_mode,
                 outcome, external_commit_ref, abort_reason, envelope_json,
-                context_envelope_json, committed_at_ms
+                context_envelope_json, committed_at_ms, prepared_action_id,
+                received_at_ms, executed_at_ms, clock_source, supersedes_receipt_id
          FROM action_commits
          WHERE tenant_id = ?1 AND receipt_id = ?2",
     )?;
@@ -2938,7 +3246,8 @@ fn get_prepared_action_with_conn(
                 context_receipt_id, context_receipt_hash, context_envelope_json,
                 acl_revision_prepared, taxonomy_snapshot_id, memory_snapshot_id,
                 preconditions_json, valid_until_ms, source_enforcement_mode,
-                status, action_receipt_id, created_at_ms, finalized_at_ms
+                status, action_receipt_id, created_at_ms, finalized_at_ms,
+                intent_digest, authorized_facts_json, reconciled_receipt_id
          FROM prepared_actions
          WHERE tenant_id = ?1 AND prepared_action_id = ?2",
     )?;
@@ -2965,7 +3274,8 @@ fn get_prepared_action_by_idempotency_with_conn(
                 context_receipt_id, context_receipt_hash, context_envelope_json,
                 acl_revision_prepared, taxonomy_snapshot_id, memory_snapshot_id,
                 preconditions_json, valid_until_ms, source_enforcement_mode,
-                status, action_receipt_id, created_at_ms, finalized_at_ms
+                status, action_receipt_id, created_at_ms, finalized_at_ms,
+                intent_digest, authorized_facts_json, reconciled_receipt_id
          FROM prepared_actions
          WHERE tenant_id = ?1 AND idempotency_key = ?2",
     )?;
@@ -3376,6 +3686,11 @@ fn decode_action_commit_row(
     let envelope_json: String = row.get(14)?;
     let context_envelope_json: Option<String> = row.get(15)?;
     let committed_at_ms: i64 = row.get(16)?;
+    let prepared_action_id: Option<String> = row.get(17)?;
+    let received_at_ms: Option<i64> = row.get(18)?;
+    let executed_at_ms: Option<i64> = row.get(19)?;
+    let clock_source_str: Option<String> = row.get(20)?;
+    let supersedes_receipt_id: Option<String> = row.get(21)?;
 
     let parsed = (|| -> Result<StoredActionCommit, StoreError> {
         Ok(StoredActionCommit {
@@ -3396,6 +3711,11 @@ fn decode_action_commit_row(
             envelope_json,
             context_envelope_json,
             committed_at_ms,
+            prepared_action_id,
+            received_at_ms,
+            executed_at_ms,
+            clock_source: clock_source_from_opt_json(clock_source_str.as_deref())?,
+            supersedes_receipt_id,
         })
     })();
     Ok(parsed)
@@ -3525,6 +3845,9 @@ fn decode_prepared_action_row(
     let action_receipt_id: Option<String> = row.get(18)?;
     let created_at_ms: i64 = row.get(19)?;
     let finalized_at_ms: Option<i64> = row.get(20)?;
+    let intent_digest: Option<String> = row.get(21)?;
+    let authorized_facts_json: Option<String> = row.get(22)?;
+    let reconciled_receipt_id: Option<String> = row.get(23)?;
 
     let parsed = (|| -> Result<StoredPreparedAction, StoreError> {
         Ok(StoredPreparedAction {
@@ -3549,6 +3872,9 @@ fn decode_prepared_action_row(
             action_receipt_id,
             created_at_ms,
             finalized_at_ms,
+            intent_digest,
+            authorized_facts_json,
+            reconciled_receipt_id,
         })
     })();
     Ok(parsed)

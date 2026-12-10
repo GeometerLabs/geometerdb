@@ -19,6 +19,14 @@ END $$;
 
 GRANT USAGE ON SCHEMA public TO memory_app;
 
+-- Global schema migration ledger (metadata only; not a tenant-scoped data table)
+CREATE TABLE IF NOT EXISTS schema_migrations (
+  version INTEGER PRIMARY KEY,
+  name TEXT NOT NULL,
+  applied_at_ms BIGINT NOT NULL
+);
+GRANT SELECT ON schema_migrations TO memory_app;
+
 -- 1. Compiled taxonomy snapshots (immutable per tenant + snapshot digest)
 CREATE TABLE IF NOT EXISTS taxonomies (
   tenant_id TEXT NOT NULL,
@@ -215,9 +223,6 @@ CREATE TABLE IF NOT EXISTS quarantine (
 
 CREATE INDEX IF NOT EXISTS idx_quarantine_tenant_status
   ON quarantine (tenant_id, status, created_at DESC);
-
-CREATE INDEX IF NOT EXISTS idx_quarantine_tenant_subject
-  ON quarantine (tenant_id, subject_id);
 
 -- 9. Per-subject cryptographic erasure key epochs (opaque wrapped_key bytes)
 CREATE TABLE IF NOT EXISTS subject_keys (

@@ -52,7 +52,7 @@ jobs:
       - name: Check empirical wording policy
         run: python3 tools/wordcheck/wordcheck.py
 
-      - name: Run 10-scenario billing credit pilot
+      - name: Run 14-scenario billing credit pilot
         run: cargo test -p geometerdb-cli --test billing_credit_pilot
 
   postgres-rls:
@@ -75,6 +75,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -82,14 +84,139 @@ jobs:
       - name: Cache Cargo artifacts
         uses: Swatinem/rust-cache@v2
 
-      - name: Apply PostgreSQL RLS migration and configure memory_app role
+      - name: Test PostgreSQL v0.1.0-alpha (efdcebc) -> v3 upgrade path
+        env:
+          PGPASSWORD: postgres
+        run: |
+          psql -h 127.0.0.1 -U postgres -d postgres -v ON_ERROR_STOP=1 \
+            -c "DROP DATABASE IF EXISTS geometerdb_upgrade_test;" \
+            -c "CREATE DATABASE geometerdb_upgrade_test;"
+
+          git show efdcebc:crates/geometerdb-sql/migrations/0001_init_postgres_rls.sql \
+            | psql -h 127.0.0.1 -U postgres -d geometerdb_upgrade_test -v ON_ERROR_STOP=1
+
+          psql -h 127.0.0.1 -U postgres -d geometerdb_upgrade_test -v ON_ERROR_STOP=1 <<'SQL'
+          BEGIN;
+          SELECT set_config('memory.tenant_id', 't_upgrade', true);
+
+          INSERT INTO taxonomies (tenant_id, taxonomy_snapshot_id, skeleton_json, node_count, created_at)
+          VALUES ('t_upgrade', 'tax_v1_snap', '{"nodes":[]}', 1, 1700000000000);
+
+          INSERT INTO facts_eavt (
+            tenant_id, fact_id, plane, entity_id, predicate, value_json, authority_tier, sensitivity,
+            subject_id, branch_prefix_hex, confidence, valid_from, valid_to, recorded_at, superseded_at,
+            fact_digest, erased
+          ) VALUES (
+            't_upgrade', 'fact_v1_legacy', 'world', 'customer_418', 'billing.remaining_credit_inr',
+            '{"remaining_credit_inr":5000}', 4, 1, 'customer_418', '01', 1.0,
+            1700000000000, 9223372036854775807, 1700000000000, 9223372036854775807,
+            'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', FALSE
+          );
+
+          INSERT INTO quarantine (
+            tenant_id, quarantine_id, kind, status, guard_code, proposed_fact_json, created_at
+          ) VALUES (
+            't_upgrade', 'q_v1_legacy', 'proposal', 'pending', 'world_write_requires_review',
+            '{"entity_id":"customer_418"}', 1700000000100
+          );
+
+          INSERT INTO agent_tasks (
+            tenant_id, task_id, principal_id, delegated_subject_id, base_snapshot_id,
+            base_acl_revision, status, created_at
+          ) VALUES (
+            't_upgrade', 'task_v1_legacy', 'agent_support_1', 'customer_418',
+            'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb', 1, 'open', 1700000000200
+          );
+
+          INSERT INTO task_proposals (
+            tenant_id, proposal_id, task_id, entity_id, predicate, value_json, plane,
+            authority_tier, sensitivity, subject_id, episode_sha256, confidence,
+            touches_guarded_predicate, referenced_fact_ids_json, disposition, created_at
+          ) VALUES (
+            't_upgrade', 'prop_v1_legacy', 'task_v1_legacy', 'customer_418', 'support.note',
+            '{"note":"v1 legacy proposal"}', 'observation', 1, 1, 'customer_418',
+            'cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc', 0.9,
+            FALSE, '[]', 'pending', 1700000000300
+          );
+          COMMIT;
+          SQL
+
+          psql -h 127.0.0.1 -U postgres -d geometerdb_upgrade_test -v ON_ERROR_STOP=1 \
+            -f crates/geometerdb-sql/migrations/0001_init_postgres_rls.sql
+          psql -h 127.0.0.1 -U postgres -d geometerdb_upgrade_test -v ON_ERROR_STOP=1 \
+            -f crates/geometerdb-sql/migrations/0002_milestone1_2_upgrade.sql
+          psql -h 127.0.0.1 -U postgres -d geometerdb_upgrade_test -v ON_ERROR_STOP=1 \
+            -f crates/geometerdb-sql/migrations/0003_action_intent_reconciliation_and_clocks.sql
+
+          psql -h 127.0.0.1 -U postgres -d geometerdb_upgrade_test -v ON_ERROR_STOP=1 <<'SQL'
+          INSERT INTO schema_migrations (version, name, applied_at_ms) VALUES
+            (1, '0001_init_postgres_rls', 1700000001000),
+            (2, '0002_milestone1_2_upgrade', 1700000001001),
+            (3, '0003_action_intent_reconciliation_and_clocks', 1700000001002)
+          ON CONFLICT (version) DO NOTHING;
+          ALTER ROLE memory_app WITH PASSWORD 'memory_app_pw';
+          SQL
+
+          PGPASSWORD=memory_app_pw psql -h 127.0.0.1 -U memory_app -d geometerdb_upgrade_test -v ON_ERROR_STOP=1 <<'SQL'
+          DO $$
+          DECLARE
+            max_ver INTEGER;
+            cnt_tax INTEGER;
+            cnt_fact INTEGER;
+            cnt_quar INTEGER;
+            cnt_task INTEGER;
+            cnt_prop INTEGER;
+            cnt_other INTEGER;
+          BEGIN
+            PERFORM set_config('memory.tenant_id', 't_upgrade', true);
+
+            SELECT COALESCE(MAX(version), 0) INTO max_ver FROM schema_migrations;
+            IF max_ver <> 3 THEN
+              RAISE EXCEPTION 'Expected MAX(schema_migrations.version) = 3, got %', max_ver;
+            END IF;
+
+            SELECT COUNT(*) INTO cnt_tax FROM taxonomies WHERE taxonomy_snapshot_id = 'tax_v1_snap';
+            SELECT COUNT(*) INTO cnt_fact FROM facts_eavt WHERE fact_id = 'fact_v1_legacy' AND search_text IS NULL;
+            SELECT COUNT(*) INTO cnt_quar FROM quarantine WHERE quarantine_id = 'q_v1_legacy' AND subject_id IS NULL AND erased = FALSE;
+            SELECT COUNT(*) INTO cnt_task FROM agent_tasks WHERE task_id = 'task_v1_legacy';
+            SELECT COUNT(*) INTO cnt_prop FROM task_proposals WHERE proposal_id = 'prop_v1_legacy' AND created_fact_id IS NULL AND quarantine_id IS NULL AND erased = FALSE;
+
+            IF cnt_tax <> 1 OR cnt_fact <> 1 OR cnt_quar <> 1 OR cnt_task <> 1 OR cnt_prop <> 1 THEN
+              RAISE EXCEPTION 'Seeded v1 rows did not survive upgrade intact (tax=%, fact=%, quar=%, task=%, prop=%)',
+                cnt_tax, cnt_fact, cnt_quar, cnt_task, cnt_prop;
+            END IF;
+
+            PERFORM prepared_action_id, intent_digest, authorized_facts_json, reconciled_receipt_id
+              FROM prepared_actions LIMIT 1;
+            PERFORM receipt_id, prepared_action_id, received_at_ms, executed_at_ms, clock_source, supersedes_receipt_id
+              FROM action_commits LIMIT 1;
+
+            PERFORM set_config('memory.tenant_id', 't_other', true);
+            SELECT COUNT(*) INTO cnt_other FROM facts_eavt;
+            IF cnt_other <> 0 THEN
+              RAISE EXCEPTION 'RLS isolation failed after upgrade: saw % rows in foreign tenant', cnt_other;
+            END IF;
+          END $$;
+          SQL
+
+      - name: Apply PostgreSQL RLS migrations (v1-v3) and configure memory_app role
         env:
           PGPASSWORD: postgres
         run: |
           psql -h 127.0.0.1 -U postgres -d geometerdb_test -v ON_ERROR_STOP=1 \
             -f crates/geometerdb-sql/migrations/0001_init_postgres_rls.sql
           psql -h 127.0.0.1 -U postgres -d geometerdb_test -v ON_ERROR_STOP=1 \
-            -c "ALTER ROLE memory_app WITH PASSWORD 'memory_app_pw';"
+            -f crates/geometerdb-sql/migrations/0002_milestone1_2_upgrade.sql
+          psql -h 127.0.0.1 -U postgres -d geometerdb_test -v ON_ERROR_STOP=1 \
+            -f crates/geometerdb-sql/migrations/0003_action_intent_reconciliation_and_clocks.sql
+          psql -h 127.0.0.1 -U postgres -d geometerdb_test -v ON_ERROR_STOP=1 <<'SQL'
+          INSERT INTO schema_migrations (version, name, applied_at_ms) VALUES
+            (1, '0001_init_postgres_rls', 1700000001000),
+            (2, '0002_milestone1_2_upgrade', 1700000001001),
+            (3, '0003_action_intent_reconciliation_and_clocks', 1700000001002)
+          ON CONFLICT (version) DO NOTHING;
+          ALTER ROLE memory_app WITH PASSWORD 'memory_app_pw';
+          SQL
 
       - name: Run PostgreSQL RLS integration test
         env:

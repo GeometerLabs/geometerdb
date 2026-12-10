@@ -1,6 +1,7 @@
-// Purpose: Phase 2/3 End-to-End 10-Scenario Billing Credit Adjustment Pilot covering
-//          mandatory evidence, natural approval expiry, honest external reconciliation,
-//          idempotent commits, task-scoped re-validated merges, and complete 7-table
+// Purpose: Phase 2/3 End-to-End 14-Scenario Billing Credit Adjustment Pilot covering
+//          mandatory evidence, natural approval expiry, honest external reconciliation & settlement,
+//          idempotent prepares/commits, trusted-connector vs server clock provenance, dual-scope
+//          CaseTime/ExecutionTime evidence, task-scoped re-validated merges, and complete 7-table
 //          subject erasure after reopen, verified offline with `geometerdb-verify` (ADR 0003).
 // Architectural layer: crates/geometerdb-cli (integration test suite).
 
@@ -12,8 +13,9 @@ use geometerdb_core::acl::{
     BranchGrant, GrantEffect, Operation, PrincipalContext, PrincipalGrant, Role, Sensitivity,
 };
 use geometerdb_core::action::{
-    compute_args_digest, sign_action_receipt, ActionOutcome, ActionReceipt,
-    ConditionalWriteSupport, ExternalOutcome, RequiredEvidence, ValidityScope,
+    compute_args_digest, sign_action_receipt, ActionOutcome, ActionReceipt, ClockSource,
+    ConditionalWriteSupport, ExternalOutcome, ReconciliationResolution, RequiredEvidence,
+    ValidityScope,
 };
 use geometerdb_core::authority::AuthorityTier;
 use geometerdb_core::bitemporal::INFINITY_TS;
@@ -24,7 +26,8 @@ use geometerdb_core::snapshot::compute_fact_digest;
 use geometerdb_core::task::{MergeDisposition, TaskStatus};
 use geometerdb_core::taxonomy::{PrefixCode, TaxonomyNodeInput, TaxonomySkeleton};
 use geometerdb_query::{
-    ActionCommitRequest, ActionPrepRequest, GeometerDb, ProposalInput, RecallRequest,
+    ActionCommitRequest, ActionPrepRequest, ActionReconcileRequest, GeometerDb, ProposalInput,
+    QueryError, RecallRequest,
 };
 use geometerdb_sql::{
     QuarantineStatus, StoredAclGrant, StoredEdge, StoredEntity, StoredEpisode, StoredFact,
@@ -831,6 +834,9 @@ fn scenario_1_clean_authorized_5000_inr_credit() {
                 commit_ref: Some(tx_ref.clone()),
             },
             committed_at_ms: t_prep + 1_500,
+            received_at_ms: None,
+            executed_at_ms: None,
+            clock_source: None,
             args_digest: Some(expected_args_digest),
             principal_id: Some("agent_support_1".into()),
             delegated_subject_id: Some(Some("customer_418".into())),
@@ -916,6 +922,9 @@ fn scenario_2_mid_flight_balance_race_prevented() {
                 reason: cas_err.clone(),
             },
             committed_at_ms: t_prep + 2_000,
+            received_at_ms: None,
+            executed_at_ms: None,
+            clock_source: None,
             args_digest: prep.args_digest.clone(),
             principal_id: None,
             delegated_subject_id: None,
@@ -988,6 +997,9 @@ fn scenario_3_mid_flight_finance_policy_correction_blocked() {
                 reason: "pre-execution policy freshness check halted billing call".into(),
             },
             committed_at_ms: t_prep + 1_200,
+            received_at_ms: None,
+            executed_at_ms: None,
+            clock_source: None,
             args_digest: prep.args_digest.clone(),
             principal_id: None,
             delegated_subject_id: None,
@@ -1052,6 +1064,9 @@ fn scenario_4_mid_flight_delegation_revocation_blocked() {
                 reason: "halted before downstream execution after ACL check".into(),
             },
             committed_at_ms: t_prep + 1_000,
+            received_at_ms: None,
+            executed_at_ms: None,
+            clock_source: None,
             args_digest: prep.args_digest.clone(),
             principal_id: None,
             delegated_subject_id: None,
@@ -1117,6 +1132,9 @@ fn scenario_5_legacy_unconditional_target_records_honest_warning() {
                 commit_ref: Some(legacy_ref),
             },
             committed_at_ms: t_prep + 1_500,
+            received_at_ms: None,
+            executed_at_ms: None,
+            clock_source: None,
             args_digest: prep.args_digest.clone(),
             principal_id: None,
             delegated_subject_id: None,
@@ -1516,6 +1534,9 @@ fn test_natural_expiry_of_approval_aborts_commit() {
                 reason: "aborted before external commit after approval window elapsed".into(),
             },
             committed_at_ms: t_prep + 600,
+            received_at_ms: None,
+            executed_at_ms: None,
+            clock_source: None,
             args_digest: prep.args_digest.clone(),
             principal_id: None,
             delegated_subject_id: None,
@@ -1581,6 +1602,9 @@ fn test_local_failure_after_external_commit_records_awaiting_reconciliation() {
                 commit_ref: Some(tx_ref.clone()),
             },
             committed_at_ms: t_prep + 1_000,
+            received_at_ms: None,
+            executed_at_ms: None,
+            clock_source: None,
             args_digest: prep.args_digest.clone(),
             principal_id: None,
             delegated_subject_id: None,
@@ -1648,6 +1672,9 @@ fn test_idempotent_commit_retry_and_complete_proposal_erasure_after_reopen() {
                 commit_ref: Some(tx_ref),
             },
             committed_at_ms: t0 + 500,
+            received_at_ms: None,
+            executed_at_ms: None,
+            clock_source: None,
             args_digest: prep.args_digest.clone(),
             principal_id: Some("agent_support_1".into()),
             delegated_subject_id: Some(Some("customer_418".into())),
@@ -1847,4 +1874,618 @@ fn test_idempotent_commit_retry_and_complete_proposal_erasure_after_reopen() {
     assert!(!hit_ids.iter().any(|id| id.contains("c418")));
 
     let _ = (india_prefix, billing_prefix, payroll_prefix, ticket_sha256);
+}
+
+// ---------------------------------------------------------------------------
+// Scenario 11: Idempotent prepare_action retry preserves evidence & rejects changed intent
+// ---------------------------------------------------------------------------
+
+#[test]
+fn test_prepare_retry_returns_consistent_evidence_and_rejects_changed_intent() {
+    let env = setup_pilot_env();
+    let principal = env.support_agent_for_customer_418();
+    let t_prep = SEED_TS_MS + 10_000;
+
+    let req = env.build_credit_5000_prep_request(
+        t_prep,
+        ConditionalWriteSupport::EnforcedCas,
+        vec![],
+        Some("idem-pilot-retry-01".into()),
+    );
+
+    let first = env
+        .db
+        .prepare_action(&principal, &req)
+        .expect("first prepare_action succeeds");
+    let retry = env
+        .db
+        .prepare_action(&principal, &req)
+        .expect("identical retry prepare_action succeeds");
+
+    assert_eq!(retry.prepared_action_id, first.prepared_action_id);
+    assert_eq!(retry.idempotency_key, first.idempotency_key);
+    assert_eq!(retry.context_receipt_hash, first.context_receipt_hash);
+    assert_eq!(retry.context_receipt, first.context_receipt);
+    assert_eq!(retry.preconditions, first.preconditions);
+    assert_eq!(retry.args_digest, first.args_digest);
+    assert!(
+        !retry.authorized_facts.is_empty(),
+        "idempotent prepare retry must return cached authorized facts, not an empty list"
+    );
+    assert_eq!(retry.authorized_facts, first.authorized_facts);
+
+    // Reusing the same idempotency_key with modified arguments must fail closed with Conflict.
+    let mut changed_args = req.clone();
+    changed_args.args_json = Some(json!({
+        "customer_id": "customer_418",
+        "amount_inr": 4500,
+        "currency": "INR"
+    }));
+    let err_args = env
+        .db
+        .prepare_action(&principal, &changed_args)
+        .expect_err("changed args_json with same idempotency_key must return Conflict");
+    assert!(
+        matches!(err_args, QueryError::Conflict(_)),
+        "expected QueryError::Conflict for changed args, got: {err_args:?}"
+    );
+
+    // Reusing the same idempotency_key with a different action_kind must return Conflict.
+    let mut changed_kind = req.clone();
+    changed_kind.action_kind = "billing.void_credit".into();
+    let err_kind = env
+        .db
+        .prepare_action(&principal, &changed_kind)
+        .expect_err("changed action_kind with same idempotency_key must return Conflict");
+    assert!(
+        matches!(err_kind, QueryError::Conflict(_)),
+        "expected QueryError::Conflict for changed action_kind, got: {err_kind:?}"
+    );
+
+    // Reusing the same idempotency_key with changed required_evidence must return Conflict.
+    let mut changed_required = req;
+    changed_required.required_evidence.push(RequiredEvidence {
+        entity_id: "customer_418".into(),
+        predicate: "account.standing".into(),
+        validity_scope: ValidityScope::ExecutionTime,
+        min_authority: None,
+    });
+    let err_req = env
+        .db
+        .prepare_action(&principal, &changed_required)
+        .expect_err("changed required_evidence with same idempotency_key must return Conflict");
+    assert!(
+        matches!(err_req, QueryError::Conflict(_)),
+        "expected QueryError::Conflict for changed required_evidence, got: {err_req:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Scenario 12: reconcile_action resolves AwaitingReconciliation & preserves both receipts
+// ---------------------------------------------------------------------------
+
+#[test]
+fn test_reconcile_action_resolves_awaiting_reconciliation_and_preserves_both_events() {
+    let mut env = setup_pilot_env();
+    let principal = env.support_agent_for_customer_418();
+    let t_prep = SEED_TS_MS + 10_000;
+
+    let prep = env.prep_credit_5000(&principal, t_prep, ConditionalWriteSupport::EnforcedCas);
+    let bal_etag = prep
+        .preconditions
+        .iter()
+        .find(|p| p.fact_id == "fact_c418_credit_allowance")
+        .and_then(|p| p.external_version_token.clone())
+        .expect("etag precondition");
+
+    // Step 1: Downstream gateway times out -> record initial AwaitingReconciliation receipt.
+    let initial = env
+        .db
+        .commit_action(&ActionCommitRequest {
+            tenant_id: TENANT_ID.into(),
+            prepared_action_id: prep.prepared_action_id.clone(),
+            external_outcome: ExternalOutcome::AwaitingReconciliation {
+                reason: "billing gateway timed out before confirmation".into(),
+            },
+            committed_at_ms: t_prep + 1_000,
+            received_at_ms: Some(t_prep + 1_000),
+            executed_at_ms: None,
+            clock_source: Some(ClockSource::ServerClock),
+            args_digest: prep.args_digest.clone(),
+            principal_id: Some("agent_support_1".into()),
+            delegated_subject_id: Some(Some("customer_418".into())),
+        })
+        .expect("initial AwaitingReconciliation commit");
+
+    assert_eq!(initial.outcome, ActionOutcome::AwaitingReconciliation);
+    assert!(!initial.committed);
+    assert!(initial.supersedes_receipt_id.is_none());
+
+    // Step 2: Downstream ledger confirms the ₹5,000 credit actually posted; settle via reconcile_action.
+    let tx_ref = env
+        .ledger
+        .issue_credit_cas("customer_418", "agent_support_1", 5_000, &bal_etag, 5_000)
+        .expect("downstream ledger confirmed credit");
+
+    let reconcile_req = ActionReconcileRequest {
+        tenant_id: TENANT_ID.into(),
+        prepared_action_id: prep.prepared_action_id.clone(),
+        resolution: ReconciliationResolution::ConfirmedCommitted {
+            commit_ref: tx_ref.clone(),
+        },
+        received_at_ms: t_prep + 5_000,
+        executed_at_ms: Some(t_prep + 1_200),
+        clock_source: Some(ClockSource::TrustedConnector {
+            connector_id: "billing_ledger_webhook".into(),
+        }),
+        principal_id: Some("agent_support_1".into()),
+        delegated_subject_id: Some(Some("customer_418".into())),
+    };
+
+    let resolved = env
+        .db
+        .reconcile_action(&reconcile_req)
+        .expect("reconcile_action settles AwaitingReconciliation");
+
+    assert_eq!(resolved.outcome, ActionOutcome::Committed);
+    assert!(resolved.committed);
+    assert_ne!(
+        resolved.action_receipt.payload.receipt_id,
+        initial.action_receipt.payload.receipt_id
+    );
+    assert_eq!(
+        resolved.supersedes_receipt_id.as_deref(),
+        Some(initial.action_receipt.payload.receipt_id.as_str())
+    );
+    assert_eq!(
+        resolved
+            .action_receipt
+            .payload
+            .supersedes_receipt_id
+            .as_deref(),
+        Some(initial.action_receipt.payload.receipt_id.as_str())
+    );
+    assert_eq!(
+        resolved
+            .action_receipt
+            .payload
+            .external_commit_ref
+            .as_deref(),
+        Some(tx_ref.as_str())
+    );
+    assert_eq!(
+        resolved
+            .action_receipt
+            .payload
+            .reconciliation_note
+            .as_deref(),
+        Some("reconciled_confirmed_committed")
+    );
+
+    // Step 3: Identical reconciliation retry is idempotent; conflicting settlement returns Conflict.
+    let retry_resolved = env
+        .db
+        .reconcile_action(&reconcile_req)
+        .expect("idempotent reconcile_action retry");
+    assert_eq!(retry_resolved.action_receipt, resolved.action_receipt);
+    assert_eq!(
+        retry_resolved.action_receipt_hash,
+        resolved.action_receipt_hash
+    );
+    assert_eq!(retry_resolved.audit_seq, resolved.audit_seq);
+
+    let conflicting_req = ActionReconcileRequest {
+        resolution: ReconciliationResolution::ConfirmedAborted {
+            reason: "contradictory late abort".into(),
+        },
+        ..reconcile_req
+    };
+    let err_conflict = env
+        .db
+        .reconcile_action(&conflicting_req)
+        .expect_err("conflicting reconciliation after settlement must return Conflict");
+    assert!(
+        matches!(err_conflict, QueryError::Conflict(_)),
+        "expected QueryError::Conflict on conflicting reconciliation, got: {err_conflict:?}"
+    );
+
+    // Step 4: Both receipts verify offline and both are preserved in explain_action + audit_chain.
+    verify_offline_with_context(&initial.action_receipt, &prep.context_receipt, &env.pk_hex);
+    verify_offline_with_context(&resolved.action_receipt, &prep.context_receipt, &env.pk_hex);
+
+    for receipt_id in [
+        initial.action_receipt.payload.receipt_id.as_str(),
+        resolved.action_receipt.payload.receipt_id.as_str(),
+    ] {
+        let explanation = env
+            .db
+            .explain_action(TENANT_ID, receipt_id)
+            .expect("explain_action");
+        assert_eq!(
+            explanation.related_action_receipts.len(),
+            2,
+            "explain_action({receipt_id}) must preserve both initial and resolution receipts"
+        );
+        assert_eq!(
+            explanation.related_action_receipts[0].payload.receipt_id,
+            initial.action_receipt.payload.receipt_id
+        );
+        assert_eq!(
+            explanation.related_action_receipts[0].payload.outcome,
+            ActionOutcome::AwaitingReconciliation
+        );
+        assert_eq!(
+            explanation.related_action_receipts[1].payload.receipt_id,
+            resolved.action_receipt.payload.receipt_id
+        );
+        assert_eq!(
+            explanation.related_action_receipts[1].payload.outcome,
+            ActionOutcome::Committed
+        );
+    }
+
+    let action_audit_entries: Vec<_> = env
+        .db
+        .store()
+        .list_audit_chain(TENANT_ID)
+        .unwrap()
+        .into_iter()
+        .filter(|e| e.kind == "action_receipt")
+        .collect();
+    assert_eq!(
+        action_audit_entries.len(),
+        2,
+        "audit_chain must preserve both the initial AwaitingReconciliation and superseding resolution receipts"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Scenario 13: Trusted connector executed_at_ms distinguished from server received_at_ms
+// ---------------------------------------------------------------------------
+
+#[test]
+fn test_trusted_connector_executed_at_distinguished_from_server_received_at() {
+    let mut env = setup_pilot_env();
+    let principal = env.support_agent_for_customer_418();
+    let t_prep = SEED_TS_MS + 10_000;
+    let hmac_salt = env.db.tenant_hmac_salt(TENANT_ID);
+
+    // Short-lived manager approval valid on [t_prep, t_prep + 10_000).
+    let approval_fact = make_fact_with_validity(
+        &hmac_salt,
+        "fact_c418_mgr_approval_clock",
+        EpistemicPlane::World,
+        "customer_418",
+        "approval.manager_credit_override",
+        json!({"approved_by": "mgr_priya", "max_credit_inr": 5000, "version": "appr-clock-1"}),
+        AuthorityTier::HumanApproved,
+        Sensitivity::CustomerVisible,
+        Some("customer_418"),
+        Some(env.billing_prefix.to_hex()),
+        &env.erp_sha256,
+        t_prep,
+        t_prep + 10_000,
+        t_prep,
+    );
+    env.db
+        .insert_fact_and_index(&approval_fact, Some("manager credit override approval"))
+        .unwrap();
+
+    let extra_req = vec![RequiredEvidence {
+        entity_id: "customer_418".into(),
+        predicate: "approval.manager_credit_override".into(),
+        validity_scope: ValidityScope::ExecutionTime,
+        min_authority: Some(AuthorityTier::HumanApproved),
+    }];
+
+    // Case A: TrustedConnector executed at t_prep + 5_000 (while approval was valid),
+    // but webhook delivery arrived at server clock received_at_ms = t_prep + 25_000.
+    let prep_req_a = env.build_credit_5000_prep_request(
+        t_prep,
+        ConditionalWriteSupport::EnforcedCas,
+        extra_req.clone(),
+        Some("idem-clock-trusted".into()),
+    );
+    let prep_a = env
+        .db
+        .prepare_action(&principal, &prep_req_a)
+        .expect("prepare_action A");
+    let bal_etag = prep_a
+        .preconditions
+        .iter()
+        .find(|p| p.fact_id == "fact_c418_credit_allowance")
+        .and_then(|p| p.external_version_token.clone())
+        .expect("etag precondition");
+    let tx_ref = env
+        .ledger
+        .issue_credit_cas("customer_418", "agent_support_1", 5_000, &bal_etag, 5_000)
+        .expect("CAS credit executes during valid approval window");
+
+    let commit_a = env
+        .db
+        .commit_action(&ActionCommitRequest {
+            tenant_id: TENANT_ID.into(),
+            prepared_action_id: prep_a.prepared_action_id.clone(),
+            external_outcome: ExternalOutcome::ConfirmedCommitted {
+                commit_ref: Some(tx_ref),
+            },
+            committed_at_ms: t_prep + 25_000,
+            received_at_ms: Some(t_prep + 25_000),
+            executed_at_ms: Some(t_prep + 5_000),
+            clock_source: Some(ClockSource::TrustedConnector {
+                connector_id: "erp_billing_connector_in".into(),
+            }),
+            args_digest: prep_a.args_digest.clone(),
+            principal_id: Some("agent_support_1".into()),
+            delegated_subject_id: Some(Some("customer_418".into())),
+        })
+        .expect("delayed trusted-connector commit succeeds");
+
+    assert_eq!(commit_a.outcome, ActionOutcome::Committed);
+    assert!(commit_a.committed);
+    assert_eq!(
+        commit_a.action_receipt.payload.received_at_ms,
+        Some(t_prep + 25_000)
+    );
+    assert_eq!(
+        commit_a.action_receipt.payload.executed_at_ms,
+        Some(t_prep + 5_000)
+    );
+    assert_eq!(
+        commit_a.action_receipt.payload.clock_source,
+        Some(ClockSource::TrustedConnector {
+            connector_id: "erp_billing_connector_in".into(),
+        })
+    );
+    verify_offline_with_context(&commit_a.action_receipt, &prep_a.context_receipt, &env.pk_hex);
+
+    // Case B: ServerClock at the same received_at_ms = t_prep + 25_000 evaluates against server
+    // receive time and catches that the approval expired at t_prep + 10_000.
+    let prep_req_b = env.build_credit_5000_prep_request(
+        t_prep,
+        ConditionalWriteSupport::EnforcedCas,
+        extra_req,
+        Some("idem-clock-server".into()),
+    );
+    let prep_b = env
+        .db
+        .prepare_action(&principal, &prep_req_b)
+        .expect("prepare_action B");
+    let commit_b = env
+        .db
+        .commit_action(&ActionCommitRequest {
+            tenant_id: TENANT_ID.into(),
+            prepared_action_id: prep_b.prepared_action_id.clone(),
+            external_outcome: ExternalOutcome::ConfirmedAborted {
+                reason: "halted after approval expired".into(),
+            },
+            committed_at_ms: t_prep + 25_000,
+            received_at_ms: Some(t_prep + 25_000),
+            executed_at_ms: None,
+            clock_source: Some(ClockSource::ServerClock),
+            args_digest: prep_b.args_digest.clone(),
+            principal_id: None,
+            delegated_subject_id: None,
+        })
+        .expect("server-clock commit records expiry abort");
+
+    assert_eq!(commit_b.outcome, ActionOutcome::AbortedStalePrecondition);
+    assert_eq!(
+        commit_b.action_receipt.payload.received_at_ms,
+        Some(t_prep + 25_000)
+    );
+    assert!(commit_b.action_receipt.payload.executed_at_ms.is_none());
+    assert_eq!(
+        commit_b.action_receipt.payload.clock_source,
+        Some(ClockSource::ServerClock)
+    );
+    assert!(commit_b
+        .action_receipt
+        .payload
+        .abort_reason
+        .as_deref()
+        .unwrap_or("")
+        .contains("precondition_expired_at_execution"));
+    verify_offline_with_context(&commit_b.action_receipt, &prep_b.context_receipt, &env.pk_hex);
+
+    // Case C: Offline verifier rejects future-skewed executed_at_ms > received_at_ms + 300_000.
+    let mut skewed_payload = commit_a.action_receipt.payload.clone();
+    skewed_payload.executed_at_ms = Some(t_prep + 25_000 + 300_001);
+    let skewed_signed = sign_action_receipt(skewed_payload, env.db.signing_key());
+    let skewed_json = serde_json::to_string(&skewed_signed).unwrap();
+    let ctx_json = serde_json::to_string(&prep_a.context_receipt).unwrap();
+    let skewed_report = verify_action_receipt_with_context_json(
+        &skewed_json,
+        Some(&ctx_json),
+        Some(&env.pk_hex),
+    );
+    assert_eq!(
+        skewed_report.status,
+        VerifyStatus::Counterexample,
+        "future-skewed executed_at_ms exceeding 300000ms tolerance must be rejected offline"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Scenario 14: Dual-scope CaseTime + ExecutionTime required evidence both preserved
+// ---------------------------------------------------------------------------
+
+#[test]
+fn test_dual_scope_case_time_and_execution_time_required_evidence_both_preserved() {
+    let mut env = setup_pilot_env();
+    let principal = env.support_agent_for_customer_418();
+    let hmac_salt = env.db.tenant_hmac_salt(TENANT_ID);
+
+    // Two non-overlapping bitemporal validity windows on the SAME (entity_id, predicate):
+    // - Q3 historical policy valid [SEED_TS_MS, SEED_TS_MS + 20_000)
+    // - Q4 current policy valid [SEED_TS_MS + 20_000, INFINITY_TS)
+    let policy_q3 = make_fact_with_validity(
+        &hmac_salt,
+        "fact_policy_tier_cap_q3",
+        EpistemicPlane::World,
+        "policy_india_credit_v1",
+        "policy.tier_cap_inr",
+        json!({"quarter": "Q3", "cap_inr": 5000, "version": "tier-q3"}),
+        AuthorityTier::Supplied,
+        Sensitivity::CustomerVisible,
+        None,
+        Some(env.india_prefix.to_hex()),
+        &env.erp_sha256,
+        SEED_TS_MS,
+        SEED_TS_MS + 20_000,
+        SEED_TS_MS,
+    );
+    let policy_q4 = make_fact_with_validity(
+        &hmac_salt,
+        "fact_policy_tier_cap_q4",
+        EpistemicPlane::World,
+        "policy_india_credit_v1",
+        "policy.tier_cap_inr",
+        json!({"quarter": "Q4", "cap_inr": 7500, "version": "tier-q4"}),
+        AuthorityTier::Supplied,
+        Sensitivity::CustomerVisible,
+        None,
+        Some(env.india_prefix.to_hex()),
+        &env.erp_sha256,
+        SEED_TS_MS + 20_000,
+        INFINITY_TS,
+        SEED_TS_MS + 20_000,
+    );
+    env.db
+        .insert_fact_and_index(&policy_q3, Some("india credit policy tier cap q3"))
+        .unwrap();
+    env.db
+        .insert_fact_and_index(&policy_q4, Some("india credit policy tier cap q4"))
+        .unwrap();
+
+    let t_case = SEED_TS_MS + 5_000;
+    let t_exec = SEED_TS_MS + 30_000;
+
+    let mut prep_req = env.build_credit_5000_prep_request(
+        t_exec,
+        ConditionalWriteSupport::EnforcedCas,
+        vec![
+            RequiredEvidence {
+                entity_id: "policy_india_credit_v1".into(),
+                predicate: "policy.tier_cap_inr".into(),
+                validity_scope: ValidityScope::CaseTime,
+                min_authority: None,
+            },
+            RequiredEvidence {
+                entity_id: "policy_india_credit_v1".into(),
+                predicate: "policy.tier_cap_inr".into(),
+                validity_scope: ValidityScope::ExecutionTime,
+                min_authority: None,
+            },
+        ],
+        Some("idem-dual-scope-1".into()),
+    );
+    prep_req.case_as_of = Some(t_case);
+
+    let prep = env
+        .db
+        .prepare_action(&principal, &prep_req)
+        .expect("dual-scope prepare_action succeeds");
+
+    // Both CaseTime (Q3) and ExecutionTime (Q4) preconditions for the SAME (entity, predicate) MUST be preserved.
+    let case_pre = prep
+        .preconditions
+        .iter()
+        .find(|p| {
+            p.entity_id == "policy_india_credit_v1"
+                && p.predicate == "policy.tier_cap_inr"
+                && p.validity_scope == ValidityScope::CaseTime
+        })
+        .expect("CaseTime precondition for policy.tier_cap_inr must be preserved");
+    let exec_pre = prep
+        .preconditions
+        .iter()
+        .find(|p| {
+            p.entity_id == "policy_india_credit_v1"
+                && p.predicate == "policy.tier_cap_inr"
+                && p.validity_scope == ValidityScope::ExecutionTime
+        })
+        .expect("ExecutionTime precondition for policy.tier_cap_inr must be preserved");
+
+    assert_eq!(case_pre.fact_id, "fact_policy_tier_cap_q3");
+    assert_eq!(case_pre.expected_valid_to, SEED_TS_MS + 20_000);
+    assert_eq!(exec_pre.fact_id, "fact_policy_tier_cap_q4");
+    assert_eq!(exec_pre.expected_valid_to, INFINITY_TS);
+
+    let auth_ids: Vec<&str> = prep
+        .authorized_facts
+        .iter()
+        .map(|f| f.fact_id.as_str())
+        .collect();
+    assert!(auth_ids.contains(&"fact_policy_tier_cap_q3"));
+    assert!(auth_ids.contains(&"fact_policy_tier_cap_q4"));
+
+    // Commit at t_exec + 1_000: Q3 ended naturally before t_exec, but because it is CaseTime
+    // (and not superseded) while Q4 is ExecutionTime and still valid, commit succeeds cleanly.
+    let bal_etag = prep
+        .preconditions
+        .iter()
+        .find(|p| p.fact_id == "fact_c418_credit_allowance")
+        .and_then(|p| p.external_version_token.clone())
+        .expect("etag precondition");
+    let tx_ref = env
+        .ledger
+        .issue_credit_cas("customer_418", "agent_support_1", 5_000, &bal_etag, 5_000)
+        .expect("CAS credit succeeds");
+
+    let commit = env
+        .db
+        .commit_action(&ActionCommitRequest {
+            tenant_id: TENANT_ID.into(),
+            prepared_action_id: prep.prepared_action_id.clone(),
+            external_outcome: ExternalOutcome::ConfirmedCommitted {
+                commit_ref: Some(tx_ref),
+            },
+            committed_at_ms: t_exec + 1_000,
+            received_at_ms: Some(t_exec + 1_000),
+            executed_at_ms: None,
+            clock_source: Some(ClockSource::ServerClock),
+            args_digest: prep.args_digest.clone(),
+            principal_id: None,
+            delegated_subject_id: None,
+        })
+        .expect("dual-scope commit succeeds");
+    assert_eq!(commit.outcome, ActionOutcome::Committed);
+    verify_offline_with_context(&commit.action_receipt, &prep.context_receipt, &env.pk_hex);
+
+    // Second check: retroactively superseding the CaseTime historical fact mid-flight MUST abort
+    // a new dual-scope action even though the ExecutionTime Q4 fact is untouched.
+    let mut prep_req_2 = prep_req;
+    prep_req_2.idempotency_key = Some("idem-dual-scope-2".into());
+    let prep_2 = env
+        .db
+        .prepare_action(&principal, &prep_req_2)
+        .expect("second dual-scope prepare_action");
+
+    assert!(env
+        .db
+        .store()
+        .supersede_fact(TENANT_ID, "fact_policy_tier_cap_q3", t_exec + 2_000)
+        .unwrap());
+
+    let commit_2 = env
+        .db
+        .commit_action(&ActionCommitRequest {
+            tenant_id: TENANT_ID.into(),
+            prepared_action_id: prep_2.prepared_action_id.clone(),
+            external_outcome: ExternalOutcome::ConfirmedAborted {
+                reason: "aborted after retroactive correction of Q3 historical policy".into(),
+            },
+            committed_at_ms: t_exec + 2_500,
+            received_at_ms: Some(t_exec + 2_500),
+            executed_at_ms: None,
+            clock_source: Some(ClockSource::ServerClock),
+            args_digest: prep_2.args_digest.clone(),
+            principal_id: None,
+            delegated_subject_id: None,
+        })
+        .expect("superseded CaseTime fact causes deterministic abort");
+    assert_eq!(commit_2.outcome, ActionOutcome::AbortedStalePrecondition);
+    assert!(!commit_2.committed);
+    verify_offline_with_context(&commit_2.action_receipt, &prep_2.context_receipt, &env.pk_hex);
 }

@@ -8,20 +8,23 @@ pub mod schema;
 pub mod store;
 
 pub use models::{
-    prefix_hex_range, ActionCommitTxOutcome, AuditChainEntry, FactQueryFilter,
-    PreparedActionStatus, QuarantineItem, QuarantineKind, QuarantineStatus, ScopedFactQuery,
-    SnapshotState, StoreError, StoredAclGrant, StoredActionCommit, StoredAgentTask, StoredEdge,
-    StoredEntity, StoredEpisode, StoredExperience, StoredFact, StoredPreparedAction,
-    StoredTaskProposal, StoredTaxonomy, SubjectKeyRecord, SubjectKeyStatus, SubjectResidualCounts,
-    TaskMergeItemWrite,
+    prefix_hex_range, ActionCommitTxOutcome, ActionReconcileTxOutcome, AuditChainEntry,
+    FactQueryFilter, PreparedActionStatus, QuarantineItem, QuarantineKind, QuarantineStatus,
+    ScopedFactQuery, SnapshotState, StoreError, StoredAclGrant, StoredActionCommit,
+    StoredAgentTask, StoredEdge, StoredEntity, StoredEpisode, StoredExperience, StoredFact,
+    StoredPreparedAction, StoredTaskProposal, StoredTaxonomy, SubjectKeyRecord, SubjectKeyStatus,
+    SubjectResidualCounts, TaskMergeItemWrite,
 };
 pub use pg::{apply_postgres_migrations, bind_tenant_local, PostgresStore, SyncPostgresStore};
 pub use quarantine::{
     promote_quarantine_item, reject_quarantine_item, validate_taxonomy_promotion, PromotionOutcome,
     ProposedFactSpec, QuarantineError,
 };
-pub use schema::{ALL_TENANT_TABLES, POSTGRES_SCHEMA_SQL, SQLITE_SCHEMA_SQL};
-pub use store::{GeometerSqlStore, SqliteStore};
+pub use schema::{
+    ALL_TENANT_TABLES, LATEST_SCHEMA_VERSION, POSTGRES_MIGRATIONS, POSTGRES_SCHEMA_SQL,
+    SQLITE_SCHEMA_SQL,
+};
+pub use store::{migrate_sqlite, GeometerSqlStore, SqliteStore};
 
 #[cfg(test)]
 mod tests {
@@ -995,6 +998,11 @@ mod tests {
                 envelope_json: "{}".into(),
                 context_envelope_json: Some("{}".into()),
                 committed_at_ms: 250,
+                prepared_action_id: None,
+                received_at_ms: None,
+                executed_at_ms: None,
+                clock_source: None,
+                supersedes_receipt_id: None,
             })
             .unwrap();
         let got_act = store.get_action_commit(tenant, "act_1").unwrap().unwrap();
@@ -1100,6 +1108,9 @@ mod tests {
             action_receipt_id: None,
             created_at_ms: 1_000,
             finalized_at_ms: None,
+            intent_digest: Some("55".repeat(32)),
+            authorized_facts_json: Some("[{\"fact_id\":\"f_policy\"}]".into()),
+            reconciled_receipt_id: None,
         };
 
         let inserted = store.insert_prepared_action(&prep).unwrap();
@@ -1146,6 +1157,11 @@ mod tests {
             envelope_json: audit_env.to_string(),
             context_envelope_json: None,
             committed_at_ms: 2_000,
+            prepared_action_id: Some("prep_1".into()),
+            received_at_ms: Some(1_995),
+            executed_at_ms: Some(1_998),
+            clock_source: Some(geometerdb_core::action::ClockSource::ServerClock),
+            supersedes_receipt_id: None,
         };
 
         let tx1 = store
@@ -1349,6 +1365,7 @@ mod tests {
         assert_eq!(scrubbed_prep.status, PreparedActionStatus::Erased);
         assert!(scrubbed_prep.preconditions.is_empty());
         assert!(scrubbed_prep.context_envelope_json.is_none());
+        assert!(scrubbed_prep.authorized_facts_json.is_none());
 
         // 4. list_tenants discovers distinct tenants across facts_eavt, taxonomies, subject_keys.
         store
@@ -1366,5 +1383,553 @@ mod tests {
             store.list_tenants().unwrap(),
             vec!["t_m1".to_string(), "t_z_key_only".to_string()]
         );
+    }
+
+    #[test]
+    fn upgrades_populated_efdcebc_v0_1_0_alpha_sqlite_database_to_latest() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db_path = dir.path().join("legacy_v0_1_0_alpha.sqlite");
+        let tenant = "t_legacy";
+        let subject = "subj_legacy";
+
+        // 1. Seed a literal v0.1.0-alpha (`efdcebc`) 16-table SQLite database using raw rusqlite
+        //    WITHOUT facts_eavt.search_text, quarantine.subject_id, quarantine.erased,
+        //    task_proposals.created_fact_id/quarantine_id/erased, prepared_actions, or schema_migrations.
+        {
+            let raw = rusqlite::Connection::open(&db_path).expect("open raw legacy sqlite");
+            raw.execute_batch("PRAGMA foreign_keys = ON;")
+                .expect("pragma");
+            raw.execute_batch(crate::schema::SQLITE_MIGRATION_V1_SQL)
+                .expect("apply literal efdcebc v1 schema");
+
+            let has_prepared_actions: bool = raw
+                .query_row(
+                    "SELECT COUNT(*) > 0 FROM sqlite_master WHERE type = 'table' AND name = 'prepared_actions'",
+                    [],
+                    |r| r.get(0),
+                )
+                .expect("check prepared_actions absent");
+            let has_schema_migrations: bool = raw
+                .query_row(
+                    "SELECT COUNT(*) > 0 FROM sqlite_master WHERE type = 'table' AND name = 'schema_migrations'",
+                    [],
+                    |r| r.get(0),
+                )
+                .expect("check schema_migrations absent");
+            assert!(!has_prepared_actions);
+            assert!(!has_schema_migrations);
+
+            let skel = sample_taxonomy();
+            let skel_json = serde_json::to_string(&skel).expect("serialize taxonomy");
+            raw.execute(
+                "INSERT INTO taxonomies (tenant_id, taxonomy_snapshot_id, skeleton_json, node_count, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                rusqlite::params![
+                    tenant,
+                    skel.taxonomy_snapshot_id,
+                    skel_json,
+                    skel.nodes().len() as i64,
+                    100i64,
+                ],
+            )
+            .expect("insert legacy taxonomy");
+
+            raw.execute(
+                "INSERT INTO acl_grants (
+                    tenant_id, rule_id, principal_id, branch_prefix_hex, branch_label,
+                    effect, max_sensitivity, operations_json, roles_json,
+                    allowed_planes_json, allowed_blocks_json, subject_scope, revoked_at, created_at
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, 'allow', 3, '[\"read_fact\"]', '[\"agent_runtime\"]',
+                           '[\"world\"]', '[\"active_policy\"]', NULL, NULL, 110)",
+                rusqlite::params![tenant, "rule_legacy", "agent_legacy", "0001", "EMEA"],
+            )
+            .expect("insert legacy acl_grant");
+
+            raw.execute(
+                "INSERT INTO entities (
+                    tenant_id, entity_id, canonical_name, aliases_json,
+                    taxonomy_node_uuid, branch_prefix_hex, entity_kind, created_at
+                 ) VALUES (?1, ?2, ?3, '[\"legacy-cust\"]', 'emea', '0001', 'customer', 120)",
+                rusqlite::params![tenant, "ent_legacy", "Legacy Customer"],
+            )
+            .expect("insert legacy entity");
+
+            raw.execute(
+                "INSERT INTO facts_eavt (
+                    tenant_id, fact_id, plane, entity_id, predicate, value_json, value_cipher,
+                    authority_tier, sensitivity, subject_id, branch_prefix_hex,
+                    episode_id, episode_sha256, span_start, span_end, extractor_id,
+                    confidence, valid_from, valid_to, recorded_at, superseded_at,
+                    fact_digest, erased
+                 ) VALUES (
+                    ?1, 'fact_legacy_sub', 'world', 'ent_legacy', 'customer.email',
+                    '\"legacy@example.com\"', NULL, 4, 4, ?2, '0001',
+                    NULL, ?3, 0, 18, 'legacy_sync',
+                    1.0, 100, ?4, 130, ?4, ?5, 0
+                 )",
+                rusqlite::params![
+                    tenant,
+                    subject,
+                    "ab".repeat(32),
+                    INFINITY_TS,
+                    "11".repeat(32),
+                ],
+            )
+            .expect("insert legacy subject fact");
+
+            raw.execute(
+                "INSERT INTO facts_eavt (
+                    tenant_id, fact_id, plane, entity_id, predicate, value_json, value_cipher,
+                    authority_tier, sensitivity, subject_id, branch_prefix_hex,
+                    episode_id, episode_sha256, span_start, span_end, extractor_id,
+                    confidence, valid_from, valid_to, recorded_at, superseded_at,
+                    fact_digest, erased
+                 ) VALUES (
+                    ?1, 'fact_legacy_global', 'world', 'ent_legacy', 'policy.cap',
+                    '500', NULL, 4, 2, NULL, '0001',
+                    NULL, ?2, 0, 10, 'legacy_sync',
+                    1.0, 100, ?3, 135, ?3, ?4, 0
+                 )",
+                rusqlite::params![tenant, "cd".repeat(32), INFINITY_TS, "22".repeat(32)],
+            )
+            .expect("insert legacy global fact");
+
+            raw.execute(
+                "INSERT INTO quarantine (
+                    tenant_id, quarantine_id, kind, status, guard_code,
+                    proposed_fact_json, existing_fact_id, existing_value_json,
+                    proposed_parent_uuid, proposed_child_uuid, proposed_relation,
+                    solely_semantic, episode_sha256, span_start, span_end,
+                    extractor_id, branch_prefix_hex, created_at,
+                    decided_at, decided_by, decision_note
+                 ) VALUES (
+                    ?1, 'q_legacy_1', 'proposal', 'pending', 'world_write_blocked',
+                    ?2, NULL, '\"old_val\"', NULL, NULL, NULL,
+                    0, ?3, 0, 12, 'legacy_ext', '0001', 140, NULL, NULL, NULL
+                 )",
+                rusqlite::params![
+                    tenant,
+                    json!({
+                        "entity_id": "ent_legacy",
+                        "predicate": "customer.email",
+                        "value": "updated@example.com",
+                        "subject_id": subject
+                    })
+                    .to_string(),
+                    "ef".repeat(32),
+                ],
+            )
+            .expect("insert legacy quarantine");
+
+            raw.execute(
+                "INSERT INTO agent_tasks (
+                    tenant_id, task_id, principal_id, delegated_subject_id,
+                    base_snapshot_id, base_acl_revision, status, created_at, closed_at
+                 ) VALUES (?1, 'task_legacy_1', 'agent_legacy', ?2, ?3, 1, 'open', 150, NULL)",
+                rusqlite::params![tenant, subject, "00".repeat(32)],
+            )
+            .expect("insert legacy agent_task");
+
+            raw.execute(
+                "INSERT INTO task_proposals (
+                    tenant_id, proposal_id, task_id, entity_id, predicate, value_json,
+                    plane, authority_tier, sensitivity, subject_id, branch_prefix_hex,
+                    episode_sha256, span_start, span_end, extractor_id, confidence,
+                    touches_guarded_predicate, referenced_fact_ids_json, disposition,
+                    reason_code, created_at
+                 ) VALUES (
+                    ?1, 'prop_legacy_1', 'task_legacy_1', 'ent_legacy', 'support.note',
+                    '\"legacy pii note\"', 'observation', 1, 4, ?2, '0001',
+                    ?3, 0, 15, 'legacy_bot', 0.9, 0, '[\"fact_legacy_global\"]',
+                    'pending', NULL, 155
+                 )",
+                rusqlite::params![tenant, subject, "aa".repeat(32)],
+            )
+            .expect("insert legacy task_proposal");
+        }
+
+        // 2. Open the literal v0.1.0-alpha database with SqliteStore::open_file;
+        //    ordered migrations 1 -> 2 -> 3 must upgrade it seamlessly with zero data loss.
+        let store = SqliteStore::open_file(&db_path)
+            .expect("SqliteStore::open_file must upgrade efdcebc SQLite DB cleanly");
+        assert_eq!(
+            store.current_schema_version().expect("schema version"),
+            LATEST_SCHEMA_VERSION
+        );
+
+        assert!(store.get_latest_taxonomy(tenant).unwrap().is_some());
+        assert_eq!(store.list_acl_grants(tenant, None, false).unwrap().len(), 1);
+        assert_eq!(
+            store
+                .get_entity(tenant, "ent_legacy")
+                .unwrap()
+                .unwrap()
+                .canonical_name,
+            "Legacy Customer"
+        );
+
+        let sub_fact = store
+            .get_fact_by_id(tenant, "fact_legacy_sub")
+            .unwrap()
+            .expect("legacy subject fact preserved");
+        assert_eq!(sub_fact.value_json, Some(json!("legacy@example.com")));
+        assert!(sub_fact.search_text.is_none());
+
+        let global_fact = store
+            .get_fact_by_id(tenant, "fact_legacy_global")
+            .unwrap()
+            .expect("legacy global fact preserved");
+        assert_eq!(global_fact.value_json, Some(json!(500)));
+
+        let q = store
+            .get_quarantine(tenant, "q_legacy_1")
+            .unwrap()
+            .expect("legacy quarantine preserved");
+        assert!(q.subject_id.is_none());
+        assert!(!q.erased);
+
+        let props = store.list_task_proposals(tenant, "task_legacy_1").unwrap();
+        assert_eq!(props.len(), 1);
+        assert_eq!(props[0].proposal_id, "prop_legacy_1");
+        assert!(props[0].created_fact_id.is_none());
+        assert!(props[0].quarantine_id.is_none());
+        assert!(!props[0].erased);
+
+        // 3. Full 7-table subject erasure works on the upgraded legacy database.
+        let before = store
+            .count_subject_residual_payloads(tenant, subject)
+            .unwrap();
+        assert_eq!(before.facts, 1);
+        assert_eq!(before.quarantine, 1);
+        assert_eq!(before.task_proposals, 1);
+
+        let purged = store.purge_subject_records(tenant, subject).unwrap();
+        assert_eq!(purged, 3);
+        let after = store
+            .count_subject_residual_payloads(tenant, subject)
+            .unwrap();
+        assert_eq!(after.total(), 0);
+
+        // Global non-subject fact must remain intact.
+        assert_eq!(
+            store
+                .get_fact_by_id(tenant, "fact_legacy_global")
+                .unwrap()
+                .unwrap()
+                .value_json,
+            Some(json!(500))
+        );
+
+        // 4. Closing and reopening is strictly idempotent at LATEST_SCHEMA_VERSION.
+        drop(store);
+        let reopened =
+            SqliteStore::open_file(&db_path).expect("idempotent reopen at latest schema version");
+        assert_eq!(
+            reopened.current_schema_version().unwrap(),
+            LATEST_SCHEMA_VERSION
+        );
+        assert_eq!(
+            reopened
+                .count_subject_residual_payloads(tenant, subject)
+                .unwrap()
+                .total(),
+            0
+        );
+    }
+
+    #[test]
+    fn prepared_action_intent_digest_conflict_and_atomic_reconciliation() {
+        use geometerdb_core::action::{
+            ActionOutcome, ActionPrecondition, ClockSource, ConditionalWriteSupport, ValidityScope,
+        };
+
+        let store = SqliteStore::open_in_memory().expect("open in-memory");
+        assert_eq!(store.current_schema_version().unwrap(), LATEST_SCHEMA_VERSION);
+        let tenant = "t_reconcile";
+
+        let prep = StoredPreparedAction {
+            tenant_id: tenant.into(),
+            prepared_action_id: "prep_rec_1".into(),
+            idempotency_key: "idem_rec_1".into(),
+            principal_id: "agent_1".into(),
+            delegated_subject_id: Some("cust_1".into()),
+            action_kind: "billing.issue_credit".into(),
+            target_entity_ids: vec!["ent_cust_1".into()],
+            args_digest: Some("ab".repeat(32)),
+            context_receipt_id: "ctx_1".into(),
+            context_receipt_hash: "11".repeat(32),
+            context_envelope_json: Some("{\"context\":true}".into()),
+            acl_revision_prepared: 3,
+            taxonomy_snapshot_id: "22".repeat(32),
+            memory_snapshot_id: "33".repeat(32),
+            preconditions: vec![ActionPrecondition {
+                fact_id: "f_cap".into(),
+                fact_digest: "44".repeat(32),
+                entity_id: "ent_policy".into(),
+                predicate: "policy.cap".into(),
+                expected_valid_from: 100,
+                expected_valid_to: INFINITY_TS,
+                expected_recorded_at: 100,
+                validity_scope: ValidityScope::ExecutionTime,
+                external_version_token: Some("etag-9".into()),
+            }],
+            valid_until_ms: 10_000,
+            source_enforcement_mode: ConditionalWriteSupport::EnforcedCas,
+            status: PreparedActionStatus::Prepared,
+            action_receipt_id: None,
+            created_at_ms: 1_000,
+            finalized_at_ms: None,
+            intent_digest: Some("77".repeat(32)),
+            authorized_facts_json: Some("[{\"fact_id\":\"f_cap\"}]".into()),
+            reconciled_receipt_id: None,
+        };
+
+        let inserted = store.insert_prepared_action(&prep).unwrap();
+        assert_eq!(inserted.intent_digest.as_deref(), Some("77".repeat(32).as_str()));
+        assert_eq!(
+            inserted.authorized_facts_json.as_deref(),
+            Some("[{\"fact_id\":\"f_cap\"}]")
+        );
+
+        // Idempotent replay with identical intent_digest and payload returns original prepared action.
+        let mut replay = prep.clone();
+        replay.prepared_action_id = "prep_rec_retry".into();
+        let replayed = store.insert_prepared_action(&replay).unwrap();
+        assert_eq!(replayed.prepared_action_id, "prep_rec_1");
+
+        // Mismatched intent_digest must fail with Conflict even if action_kind/principal/args_digest match.
+        let mut bad_intent = prep.clone();
+        bad_intent.prepared_action_id = "prep_bad_intent".into();
+        bad_intent.intent_digest = Some("88".repeat(32));
+        assert!(matches!(
+            store.insert_prepared_action(&bad_intent),
+            Err(StoreError::Conflict(_))
+        ));
+
+        // Mismatched delegated_subject_id, target_entity_ids, or source_enforcement_mode must also Conflict.
+        let mut bad_sub = prep.clone();
+        bad_sub.prepared_action_id = "prep_bad_sub".into();
+        bad_sub.intent_digest = None;
+        bad_sub.delegated_subject_id = Some("cust_2".into());
+        assert!(matches!(
+            store.insert_prepared_action(&bad_sub),
+            Err(StoreError::Conflict(_))
+        ));
+
+        let mut bad_targets = prep.clone();
+        bad_targets.prepared_action_id = "prep_bad_targets".into();
+        bad_targets.intent_digest = None;
+        bad_targets.target_entity_ids = vec!["ent_other".into()];
+        assert!(matches!(
+            store.insert_prepared_action(&bad_targets),
+            Err(StoreError::Conflict(_))
+        ));
+
+        let mut bad_mode = prep.clone();
+        bad_mode.prepared_action_id = "prep_bad_mode".into();
+        bad_mode.intent_digest = None;
+        bad_mode.source_enforcement_mode = ConditionalWriteSupport::AdvisoryOnly;
+        assert!(matches!(
+            store.insert_prepared_action(&bad_mode),
+            Err(StoreError::Conflict(_))
+        ));
+
+        // 1. Reconciling while still in `Prepared` status must be rejected.
+        let env_first = json!({
+            "payload": {
+                "receipt_id": "act_orig_1",
+                "kind": "action_receipt",
+                "prev_receipt_hash": null
+            },
+            "signature_hex": "aa".repeat(64)
+        });
+        let orig_commit = StoredActionCommit {
+            tenant_id: tenant.into(),
+            receipt_id: "act_orig_1".into(),
+            context_receipt_id: "ctx_1".into(),
+            context_receipt_hash: "11".repeat(32),
+            principal_id: "agent_1".into(),
+            delegated_subject_id: Some("cust_1".into()),
+            action_kind: "billing.issue_credit".into(),
+            target_entity_ids: vec!["ent_cust_1".into()],
+            acl_revision_prepared: 3,
+            acl_revision_committed: 3,
+            source_enforcement_mode: ConditionalWriteSupport::EnforcedCas,
+            outcome: ActionOutcome::AwaitingReconciliation,
+            external_commit_ref: None,
+            abort_reason: Some("gateway timeout".into()),
+            envelope_json: env_first.to_string(),
+            context_envelope_json: None,
+            committed_at_ms: 2_000,
+            prepared_action_id: Some("prep_rec_1".into()),
+            received_at_ms: Some(1_990),
+            executed_at_ms: Some(1_995),
+            clock_source: Some(ClockSource::TrustedConnector {
+                connector_id: "billing_eu_1".into(),
+            }),
+            supersedes_receipt_id: None,
+        };
+        assert!(matches!(
+            store.reconcile_action_atomic(
+                tenant,
+                "prep_rec_1",
+                PreparedActionStatus::Committed,
+                &env_first,
+                &orig_commit,
+            ),
+            Err(StoreError::Conflict(_))
+        ));
+
+        // 2. Commit into `Reconciling` state.
+        let tx_initial = store
+            .commit_action_atomic(
+                tenant,
+                "prep_rec_1",
+                PreparedActionStatus::Reconciling,
+                &env_first,
+                &orig_commit,
+            )
+            .unwrap();
+        assert!(matches!(tx_initial, ActionCommitTxOutcome::CommittedNew(_)));
+        let first_audit_hash = store.latest_audit_hash(tenant).unwrap().unwrap();
+
+        let env_reconcile = json!({
+            "payload": {
+                "receipt_id": "act_rec_2",
+                "kind": "action_receipt",
+                "prev_receipt_hash": first_audit_hash
+            },
+            "signature_hex": "bb".repeat(64)
+        });
+        let mut rec_commit = StoredActionCommit {
+            tenant_id: tenant.into(),
+            receipt_id: "act_rec_2".into(),
+            context_receipt_id: "ctx_1".into(),
+            context_receipt_hash: "11".repeat(32),
+            principal_id: "agent_1".into(),
+            delegated_subject_id: Some("cust_1".into()),
+            action_kind: "billing.issue_credit".into(),
+            target_entity_ids: vec!["ent_cust_1".into()],
+            acl_revision_prepared: 3,
+            acl_revision_committed: 3,
+            source_enforcement_mode: ConditionalWriteSupport::EnforcedCas,
+            outcome: ActionOutcome::Committed,
+            external_commit_ref: Some("ledger_settled_42".into()),
+            abort_reason: None,
+            envelope_json: env_reconcile.to_string(),
+            context_envelope_json: None,
+            committed_at_ms: 3_500,
+            prepared_action_id: Some("prep_rec_1".into()),
+            received_at_ms: Some(3_495),
+            executed_at_ms: Some(3_490),
+            clock_source: Some(ClockSource::ServerClock),
+            supersedes_receipt_id: Some("wrong_receipt_id".into()),
+        };
+
+        // 3. Wrong supersedes_receipt_id must be rejected with Conflict.
+        assert!(matches!(
+            store.reconcile_action_atomic(
+                tenant,
+                "prep_rec_1",
+                PreparedActionStatus::Committed,
+                &env_reconcile,
+                &rec_commit,
+            ),
+            Err(StoreError::Conflict(_))
+        ));
+
+        // 4. Valid reconciliation succeeds atomically and appends audit_chain + action_commits.
+        rec_commit.supersedes_receipt_id = Some("act_orig_1".into());
+        let rec_out = store
+            .reconcile_action_atomic(
+                tenant,
+                "prep_rec_1",
+                PreparedActionStatus::Committed,
+                &env_reconcile,
+                &rec_commit,
+            )
+            .unwrap();
+        assert!(matches!(
+            rec_out,
+            ActionReconcileTxOutcome::ReconciledNew(ref c) if c.receipt_id == "act_rec_2"
+        ));
+
+        let updated_prep = store
+            .get_prepared_action(tenant, "prep_rec_1")
+            .unwrap()
+            .unwrap();
+        assert_eq!(updated_prep.status, PreparedActionStatus::Committed);
+        assert_eq!(
+            updated_prep.action_receipt_id.as_deref(),
+            Some("act_orig_1")
+        );
+        assert_eq!(
+            updated_prep.reconciled_receipt_id.as_deref(),
+            Some("act_rec_2")
+        );
+        assert_eq!(updated_prep.finalized_at_ms, Some(3_500));
+
+        // 5. Idempotent replay with matching outcome + external_commit_ref returns AlreadyReconciled.
+        let mut replay_rec = rec_commit.clone();
+        replay_rec.receipt_id = "act_rec_replay_ignored".into();
+        let rec_replay = store
+            .reconcile_action_atomic(
+                tenant,
+                "prep_rec_1",
+                PreparedActionStatus::Committed,
+                &env_reconcile,
+                &replay_rec,
+            )
+            .unwrap();
+        assert!(matches!(
+            rec_replay,
+            ActionReconcileTxOutcome::AlreadyReconciled(ref c) if c.receipt_id == "act_rec_2"
+        ));
+        assert_eq!(store.list_audit_chain(tenant).unwrap().len(), 2);
+
+        // 6. Conflicting resolution (different outcome or external_commit_ref) is rejected.
+        let mut conflicting_rec = rec_commit.clone();
+        conflicting_rec.receipt_id = "act_rec_conflict".into();
+        conflicting_rec.outcome = ActionOutcome::AbortedStalePrecondition;
+        conflicting_rec.external_commit_ref = None;
+        assert!(matches!(
+            store.reconcile_action_atomic(
+                tenant,
+                "prep_rec_1",
+                PreparedActionStatus::Aborted,
+                &env_reconcile,
+                &conflicting_rec,
+            ),
+            Err(StoreError::Conflict(_))
+        ));
+
+        // 7. Chronological commit history & ClockSource metadata round-trip.
+        let history = store
+            .list_action_commits_for_prepared_action(tenant, "prep_rec_1")
+            .unwrap();
+        assert_eq!(history.len(), 2);
+        assert_eq!(history[0].receipt_id, "act_orig_1");
+        assert_eq!(
+            history[0].clock_source,
+            Some(ClockSource::TrustedConnector {
+                connector_id: "billing_eu_1".into(),
+            })
+        );
+        assert_eq!(history[0].received_at_ms, Some(1_990));
+        assert_eq!(history[0].executed_at_ms, Some(1_995));
+        assert_eq!(history[0].supersedes_receipt_id, None);
+
+        assert_eq!(history[1].receipt_id, "act_rec_2");
+        assert_eq!(history[1].clock_source, Some(ClockSource::ServerClock));
+        assert_eq!(history[1].supersedes_receipt_id.as_deref(), Some("act_orig_1"));
+
+        // Verify persisted audit hash chain integrity across original + reconciliation receipts.
+        let envelopes: Vec<serde_json::Value> = store
+            .list_audit_chain(tenant)
+            .unwrap()
+            .into_iter()
+            .map(|e| e.envelope_json)
+            .collect();
+        verify_hash_chain(&envelopes).expect("audit chain after reconciliation must verify");
     }
 }

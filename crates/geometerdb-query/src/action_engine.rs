@@ -1,16 +1,19 @@
 // Purpose: Phase 2 Action-Time Precondition Engine (`prepare_action`, `commit_action_outcome`,
-//          `explain_action`) closing the read-to-action TOCTOU gap with durable `prepared_actions`,
-//          mandatory `RequiredEvidence`, `ValidityScope` checks, honest external reconciliation,
-//          and atomic idempotent Ed25519-signed `ActionReceipt` persistence (ADR 0003).
+//          `reconcile_action`, `explain_action`) closing the read-to-action TOCTOU gap with
+//          durable `prepared_actions`, full intent-digest idempotency, mandatory `RequiredEvidence`,
+//          `ValidityScope` checks, distinct server/connector clocks, honest external reconciliation
+//          completion, and atomic idempotent Ed25519-signed `ActionReceipt` persistence (ADR 0003).
 // Architectural layer: crates/geometerdb-query (action precondition & commit verification layer).
 
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 
 use geometerdb_core::acl::{evaluate_acl, AclTarget, Operation, PrincipalContext};
 use geometerdb_core::action::{
-    compute_args_digest, evaluate_action_commit, sign_action_receipt, ActionOutcome,
-    ActionPrecondition, ActionReceipt, ActionReceiptPayload, ConditionalWriteSupport,
-    ExternalOutcome, RequiredEvidence, ValidityScope, KIND_ACTION_RECEIPT,
+    compute_args_digest, compute_prepare_intent_digest, evaluate_action_commit,
+    evaluate_action_reconciliation, sign_action_receipt, ActionOutcome, ActionPrecondition,
+    ActionReceipt, ActionReceiptPayload, ClockSource, ConditionalWriteSupport, ExternalOutcome,
+    PrepareIntentFingerprint, ReconciliationResolution, RequiredEvidence, ValidityScope,
+    KIND_ACTION_RECEIPT,
 };
 use geometerdb_core::bitemporal::INFINITY_TS;
 use geometerdb_core::epistemic::EpistemicPlane;
@@ -20,8 +23,8 @@ use geometerdb_core::receipt::{
 use geometerdb_core::taxonomy::PrefixCode;
 use geometerdb_core::verify_types::VerifyStatus;
 use geometerdb_sql::{
-    ActionCommitTxOutcome, AuditChainEntry, PreparedActionStatus, StoredActionCommit, StoredFact,
-    StoredPreparedAction,
+    ActionCommitTxOutcome, ActionReconcileTxOutcome, AuditChainEntry, PreparedActionStatus,
+    StoreError, StoredActionCommit, StoredFact, StoredPreparedAction,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -31,6 +34,8 @@ use crate::planner::{
     branch_matches, collect_erased_subjects, decode_prefix_opt, decrypt_stored_fact,
     load_taxonomy_skeleton, recall, QueryContext, QueryError, RecallRequest,
 };
+
+const MAX_CONNECTOR_CLOCK_SKEW_MS: i64 = 300_000;
 
 /// Request to prepare an agent action by running scoped recall, verifying every caller-declared
 /// [`RequiredEvidence`] item (fail-closed), pinning `args_digest`, capturing live `acl_revision`,
@@ -82,6 +87,12 @@ pub struct ActionCommitRequest {
     pub external_outcome: ExternalOutcome,
     pub committed_at_ms: i64,
     #[serde(default)]
+    pub received_at_ms: Option<i64>,
+    #[serde(default)]
+    pub executed_at_ms: Option<i64>,
+    #[serde(default)]
+    pub clock_source: Option<ClockSource>,
+    #[serde(default)]
     pub args_digest: Option<String>,
     #[serde(default)]
     pub principal_id: Option<String>,
@@ -89,9 +100,27 @@ pub struct ActionCommitRequest {
     pub delegated_subject_id: Option<Option<String>>,
 }
 
-/// Output of [`commit_action_outcome`]: Ed25519-signed [`ActionReceipt`], canonical receipt hash,
-/// monotonic `audit_seq`, deterministic outcome, `committed` convenience flag, plain-English
-/// verdict, and honest boundary warnings.
+/// Request submitted to settle an action currently in `AwaitingReconciliation` once the downstream
+/// system confirms whether the external mutation posted or aborted.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ActionReconcileRequest {
+    pub tenant_id: String,
+    pub prepared_action_id: String,
+    pub resolution: ReconciliationResolution,
+    pub received_at_ms: i64,
+    #[serde(default)]
+    pub executed_at_ms: Option<i64>,
+    #[serde(default)]
+    pub clock_source: Option<ClockSource>,
+    #[serde(default)]
+    pub principal_id: Option<String>,
+    #[serde(default)]
+    pub delegated_subject_id: Option<Option<String>>,
+}
+
+/// Output of [`commit_action_outcome`] or [`reconcile_action`]: Ed25519-signed [`ActionReceipt`],
+/// canonical receipt hash, monotonic `audit_seq`, deterministic outcome, `committed` convenience
+/// flag, plain-English verdict, honest boundary warnings, and optional `supersedes_receipt_id`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ActionCommitResponse {
     pub action_receipt: ActionReceipt,
@@ -101,6 +130,8 @@ pub struct ActionCommitResponse {
     pub committed: bool,
     pub plain_english_verdict: String,
     pub warnings: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supersedes_receipt_id: Option<String>,
 }
 
 /// Reconstructed disputed-action timeline emitted by [`explain_action`].
@@ -112,6 +143,134 @@ pub struct ActionExplanation {
     pub acl_changed_between_read_and_commit: bool,
     pub precondition_count: usize,
     pub plain_english_timeline: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub related_action_receipts: Vec<ActionReceipt>,
+}
+
+fn map_store_error(err: StoreError) -> QueryError {
+    match err {
+        StoreError::Conflict(msg) => QueryError::Conflict(msg),
+        other => QueryError::Sql(other),
+    }
+}
+
+fn resolve_action_clock(
+    server_received_ms: i64,
+    executed_at_ms: Option<i64>,
+    clock_source: Option<&ClockSource>,
+) -> Result<(i64, Option<i64>, ClockSource), QueryError> {
+    if server_received_ms < 0 {
+        return Err(QueryError::InvalidArgument(format!(
+            "received_at_ms must be non-negative (got {server_received_ms})"
+        )));
+    }
+    let resolved_source = clock_source.cloned().unwrap_or(ClockSource::ServerClock);
+    if let ClockSource::TrustedConnector { ref connector_id } = resolved_source {
+        if connector_id.trim().is_empty() {
+            return Err(QueryError::InvalidArgument(
+                "clock_source.connector_id must be non-empty".to_string(),
+            ));
+        }
+    }
+    match (&resolved_source, executed_at_ms) {
+        (ClockSource::TrustedConnector { .. }, Some(exec_ms)) => {
+            if exec_ms < 0
+                || exec_ms > server_received_ms.saturating_add(MAX_CONNECTOR_CLOCK_SKEW_MS)
+            {
+                return Err(QueryError::InvalidArgument(format!(
+                    "executed_at_ms ({exec_ms}) must be within [0, received_at_ms + {MAX_CONNECTOR_CLOCK_SKEW_MS}]"
+                )));
+            }
+            Ok((exec_ms, Some(exec_ms), resolved_source))
+        }
+        _ => Ok((server_received_ms, None, resolved_source)),
+    }
+}
+
+fn format_enforcement_note(mode: ConditionalWriteSupport) -> &'static str {
+    match mode {
+        ConditionalWriteSupport::EnforcedCas => {
+            "Downstream target enforces atomic conditional writes (CAS/ETag)."
+        }
+        ConditionalWriteSupport::AdvisoryOnly => {
+            "WARNING: Downstream target is advisory-only (no atomic CAS/ETag); commit will record an unconditional warning."
+        }
+        ConditionalWriteSupport::Unknown => {
+            "WARNING: Downstream conditional-write support is unknown; commit will record an unconditional warning."
+        }
+    }
+}
+
+fn build_prep_response_from_stored(
+    ctx: &QueryContext<'_>,
+    stored: StoredPreparedAction,
+) -> Result<ActionPrepResponse, QueryError> {
+    let context_receipt: ContextReceipt = match stored.context_envelope_json.as_deref() {
+        Some(raw) => serde_json::from_str(raw)?,
+        None => {
+            let entry = ctx
+                .sql
+                .get_receipt_by_id(&stored.tenant_id, &stored.context_receipt_id)?
+                .ok_or_else(|| {
+                    QueryError::NotFound(format!(
+                        "persisted context receipt '{}' for prepared action '{}' not found",
+                        stored.context_receipt_id, stored.prepared_action_id
+                    ))
+                })?;
+            serde_json::from_value(entry.envelope_json)?
+        }
+    };
+
+    let authorized_facts: Vec<StoredFact> = match stored.authorized_facts_json.as_deref() {
+        Some(raw) => serde_json::from_str(raw)?,
+        None => {
+            // Backwards-compatible fallback for rows migrated from schema v2 before
+            // `authorized_facts_json` existed: resolve strictly by pinned precondition fact_ids
+            // (never running a fresh recall that could mix newer superseded values).
+            let mut seen_ids = HashSet::new();
+            let mut facts = Vec::new();
+            for pre in &stored.preconditions {
+                if seen_ids.insert(pre.fact_id.clone()) {
+                    if let Some(mut f) = ctx.sql.get_fact_by_id(&stored.tenant_id, &pre.fact_id)? {
+                        if f.value_json.is_none() {
+                            f.value_json = decrypt_stored_fact(ctx.sql, &ctx.tenant_master_key, &f);
+                        }
+                        facts.push(f);
+                    }
+                }
+            }
+            facts
+        }
+    };
+
+    let enforcement_note = format_enforcement_note(stored.source_enforcement_mode);
+    let plain_english_summary = format!(
+        "Prepared action '{}' ({}) for principal '{}' with {} authorized action-grade fact(s) and {} precondition(s) (ACL revision {}, valid until {}). {}",
+        stored.action_kind,
+        stored.prepared_action_id,
+        stored.principal_id,
+        authorized_facts.len(),
+        stored.preconditions.len(),
+        stored.acl_revision_prepared,
+        stored.valid_until_ms,
+        enforcement_note,
+    );
+
+    Ok(ActionPrepResponse {
+        prepared_action_id: stored.prepared_action_id,
+        idempotency_key: stored.idempotency_key,
+        args_digest: stored.args_digest,
+        context_receipt,
+        context_receipt_hash: stored.context_receipt_hash,
+        authorized_facts,
+        acl_revision_prepared: stored.acl_revision_prepared,
+        taxonomy_snapshot_id: stored.taxonomy_snapshot_id,
+        memory_snapshot_id: stored.memory_snapshot_id,
+        preconditions: stored.preconditions,
+        valid_until_ms: stored.valid_until_ms,
+        source_enforcement_mode: stored.source_enforcement_mode,
+        plain_english_summary,
+    })
 }
 
 /// Prepare an action by running scoped action-grade recall, fail-closed verification of every
@@ -145,11 +304,70 @@ pub fn prepare_action(
     };
 
     let tenant_id = principal.effective.tenant_id.clone();
+
+    let mut canonical_target_entity_ids = req.target_entity_ids.clone();
+    canonical_target_entity_ids.sort();
+    canonical_target_entity_ids.dedup();
+
+    let fingerprint = PrepareIntentFingerprint {
+        tenant_id: tenant_id.clone(),
+        principal_id: principal.agent_or_actor.principal_id.clone(),
+        delegated_subject_id: principal.effective.subject_scope.clone(),
+        action_kind: req.action_kind.clone(),
+        target_entity_ids: canonical_target_entity_ids.clone(),
+        args_digest: args_digest.clone(),
+        source_enforcement_mode: req.source_enforcement_mode,
+        ttl_ms: req.ttl_ms,
+        required_evidence: req.required_evidence.clone(),
+        case_as_of: req.case_as_of,
+        recall_query_text: req.recall.query_text.clone(),
+        recall_branch_id: req.recall.branch_id.clone(),
+        recall_as_of: req.recall.as_of,
+        recall_recorded_as_of: req.recall.recorded_as_of,
+        recall_top_k: req.recall.top_k,
+        recall_include_global_policies: req.recall.include_global_policies,
+    };
+    let intent_digest = compute_prepare_intent_digest(&fingerprint)?;
+
+    let normalized_idempotency_key = req
+        .idempotency_key
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+
+    // Check idempotency BEFORE running recall so retries return the exact persisted
+    // context_receipt, preconditions, and authorized_facts without mixing newer policy state.
+    if let Some(ref key) = normalized_idempotency_key {
+        if let Some(existing) = ctx.sql.get_prepared_action_by_idempotency(&tenant_id, key)? {
+            if existing.status == PreparedActionStatus::Erased {
+                return Err(QueryError::Forbidden(format!(
+                    "prepared action '{}' for idempotency key '{}' has been cryptographically erased",
+                    existing.prepared_action_id, key
+                )));
+            }
+            let intent_matches = existing.intent_digest.as_deref() == Some(intent_digest.as_str())
+                && existing.principal_id == principal.agent_or_actor.principal_id
+                && existing.delegated_subject_id == principal.effective.subject_scope
+                && existing.action_kind == req.action_kind
+                && existing.target_entity_ids == canonical_target_entity_ids
+                && existing.args_digest == args_digest
+                && existing.source_enforcement_mode == req.source_enforcement_mode;
+            if !intent_matches {
+                return Err(QueryError::Conflict(format!(
+                    "idempotency key '{}' already exists with a different preparation intent",
+                    key
+                )));
+            }
+            return build_prep_response_from_stored(ctx, existing);
+        }
+    }
+
     let acl_revision_prepared = ctx.sql.get_acl_revision(&tenant_id)?;
 
     let mut recall_req = req.recall.clone();
     recall_req.include_unverified_proposals = false;
-    for target in &req.target_entity_ids {
+    for target in &canonical_target_entity_ids {
         if !recall_req.seed_entity_ids.contains(target) {
             recall_req.seed_entity_ids.push(target.clone());
         }
@@ -196,7 +414,7 @@ pub fn prepare_action(
         Vec::with_capacity(req.required_evidence.len() + recall_resp.facts.len());
     let mut preconditions: Vec<ActionPrecondition> =
         Vec::with_capacity(req.required_evidence.len() + recall_resp.facts.len());
-    let mut covered_keys: HashSet<(String, String)> = HashSet::new();
+    let mut seen_preconditions: BTreeSet<(String, String, &'static str, String)> = BTreeSet::new();
     let mut seen_fact_ids: HashSet<String> = HashSet::new();
 
     // 1. Fail-closed direct indexed resolution of every declared RequiredEvidence item.
@@ -302,8 +520,13 @@ pub fn prepare_action(
             fact.value_json = decrypted;
         }
 
-        let key = (fact.entity_id.clone(), fact.predicate.clone());
-        if covered_keys.insert(key) {
+        let key = (
+            fact.entity_id.clone(),
+            fact.predicate.clone(),
+            ev.validity_scope.as_str(),
+            fact.fact_id.clone(),
+        );
+        if seen_preconditions.insert(key) {
             let external_version_token = extract_external_version_token(fact.value_json.as_ref());
             preconditions.push(ActionPrecondition {
                 fact_id: fact.fact_id.clone(),
@@ -330,8 +553,22 @@ pub fn prepare_action(
         if fact.value_json.is_none() {
             fact.value_json = Some(hit.value.clone());
         }
-        let key = (fact.entity_id.clone(), fact.predicate.clone());
-        if fact.plane == EpistemicPlane::World && covered_keys.insert(key) {
+        let exec_key = (
+            fact.entity_id.clone(),
+            fact.predicate.clone(),
+            ValidityScope::ExecutionTime.as_str(),
+            fact.fact_id.clone(),
+        );
+        let case_key = (
+            fact.entity_id.clone(),
+            fact.predicate.clone(),
+            ValidityScope::CaseTime.as_str(),
+            fact.fact_id.clone(),
+        );
+        if fact.plane == EpistemicPlane::World
+            && !seen_preconditions.contains(&case_key)
+            && seen_preconditions.insert(exec_key)
+        {
             let external_version_token = extract_external_version_token(fact.value_json.as_ref());
             preconditions.push(ActionPrecondition {
                 fact_id: fact.fact_id.clone(),
@@ -351,10 +588,18 @@ pub fn prepare_action(
     }
 
     preconditions.sort_by(|a, b| {
-        a.entity_id
-            .cmp(&b.entity_id)
-            .then_with(|| a.predicate.cmp(&b.predicate))
-            .then_with(|| a.fact_id.cmp(&b.fact_id))
+        (
+            a.entity_id.as_str(),
+            a.predicate.as_str(),
+            a.validity_scope.as_str(),
+            a.fact_id.as_str(),
+        )
+            .cmp(&(
+                b.entity_id.as_str(),
+                b.predicate.as_str(),
+                b.validity_scope.as_str(),
+                b.fact_id.as_str(),
+            ))
     });
 
     let valid_until_ms = req.recall.as_of.saturating_add(req.ttl_ms);
@@ -362,15 +607,10 @@ pub fn prepare_action(
     let memory_snapshot_id = context_receipt.payload.memory_snapshot_id.clone();
 
     let prepared_action_id = format!("prep_{}", Uuid::new_v4().simple());
-    let idempotency_key = req
-        .idempotency_key
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string)
-        .unwrap_or_else(|| prepared_action_id.clone());
+    let idempotency_key = normalized_idempotency_key.unwrap_or_else(|| prepared_action_id.clone());
 
     let context_envelope_json = Some(serde_json::to_string(&context_receipt)?);
+    let authorized_facts_json = Some(serde_json::to_string(&authorized_facts)?);
 
     let prepared = StoredPreparedAction {
         tenant_id: tenant_id.clone(),
@@ -379,7 +619,7 @@ pub fn prepare_action(
         principal_id: principal.agent_or_actor.principal_id.clone(),
         delegated_subject_id: principal.effective.subject_scope.clone(),
         action_kind: req.action_kind.clone(),
-        target_entity_ids: req.target_entity_ids.clone(),
+        target_entity_ids: canonical_target_entity_ids,
         args_digest: args_digest.clone(),
         context_receipt_id: context_receipt.payload.receipt_id.clone(),
         context_receipt_hash: context_receipt_hash.clone(),
@@ -394,69 +634,38 @@ pub fn prepare_action(
         action_receipt_id: None,
         created_at_ms: req.recall.as_of,
         finalized_at_ms: None,
+        intent_digest: Some(intent_digest),
+        authorized_facts_json,
+        reconciled_receipt_id: None,
     };
 
-    let persisted = ctx.sql.insert_prepared_action(&prepared)?;
+    let persisted = ctx
+        .sql
+        .insert_prepared_action(&prepared)
+        .map_err(map_store_error)?;
 
-    // Reuse persisted record fields when an identical idempotency_key already existed.
-    let (
-        final_context_receipt,
-        final_context_receipt_hash,
-        final_acl_revision,
-        final_taxonomy_snapshot_id,
-        final_memory_snapshot_id,
-        final_preconditions,
-        final_valid_until_ms,
-        final_enforcement_mode,
-    ) = if persisted.prepared_action_id != prepared_action_id {
-        let reused_ctx = match persisted.context_envelope_json.as_deref() {
-            Some(raw) => serde_json::from_str::<ContextReceipt>(raw)?,
-            None => context_receipt,
-        };
-        (
-            reused_ctx,
-            persisted.context_receipt_hash,
-            persisted.acl_revision_prepared,
-            persisted.taxonomy_snapshot_id,
-            persisted.memory_snapshot_id,
-            persisted.preconditions,
-            persisted.valid_until_ms,
-            persisted.source_enforcement_mode,
-        )
-    } else {
-        (
-            context_receipt,
-            context_receipt_hash,
-            acl_revision_prepared,
-            taxonomy_snapshot_id,
-            memory_snapshot_id,
-            preconditions,
-            valid_until_ms,
-            req.source_enforcement_mode,
-        )
-    };
+    // If a concurrent caller won the idempotency race with matching intent, return the winning
+    // persisted snapshot verbatim (including its persisted authorized_facts).
+    if persisted.prepared_action_id != prepared_action_id {
+        if persisted.status == PreparedActionStatus::Erased {
+            return Err(QueryError::Forbidden(format!(
+                "prepared action '{}' has been cryptographically erased",
+                persisted.prepared_action_id
+            )));
+        }
+        return build_prep_response_from_stored(ctx, persisted);
+    }
 
-    let enforcement_note = match final_enforcement_mode {
-        ConditionalWriteSupport::EnforcedCas => {
-            "Downstream target enforces atomic conditional writes (CAS/ETag)."
-        }
-        ConditionalWriteSupport::AdvisoryOnly => {
-            "WARNING: Downstream target is advisory-only (no atomic CAS/ETag); commit will record an unconditional warning."
-        }
-        ConditionalWriteSupport::Unknown => {
-            "WARNING: Downstream conditional-write support is unknown; commit will record an unconditional warning."
-        }
-    };
-
+    let enforcement_note = format_enforcement_note(req.source_enforcement_mode);
     let plain_english_summary = format!(
         "Prepared action '{}' ({}) for principal '{}' with {} authorized action-grade fact(s) and {} precondition(s) (ACL revision {}, valid until {}). {}",
         req.action_kind,
         persisted.prepared_action_id,
         principal.agent_or_actor.principal_id,
         authorized_facts.len(),
-        final_preconditions.len(),
-        final_acl_revision,
-        final_valid_until_ms,
+        preconditions.len(),
+        acl_revision_prepared,
+        valid_until_ms,
         enforcement_note,
     );
 
@@ -464,15 +673,15 @@ pub fn prepare_action(
         prepared_action_id: persisted.prepared_action_id,
         idempotency_key: persisted.idempotency_key,
         args_digest: persisted.args_digest,
-        context_receipt: final_context_receipt,
-        context_receipt_hash: final_context_receipt_hash,
+        context_receipt,
+        context_receipt_hash,
         authorized_facts,
-        acl_revision_prepared: final_acl_revision,
-        taxonomy_snapshot_id: final_taxonomy_snapshot_id,
-        memory_snapshot_id: final_memory_snapshot_id,
-        preconditions: final_preconditions,
-        valid_until_ms: final_valid_until_ms,
-        source_enforcement_mode: final_enforcement_mode,
+        acl_revision_prepared,
+        taxonomy_snapshot_id,
+        memory_snapshot_id,
+        preconditions,
+        valid_until_ms,
+        source_enforcement_mode: req.source_enforcement_mode,
         plain_english_summary,
     })
 }
@@ -522,6 +731,14 @@ pub fn commit_action_outcome(
             "delegated_subject_id does not match prepared action".to_string(),
         ));
     }
+
+    // Resolve server receive clock vs. optional trusted connector execution clock.
+    let server_received_ms = req.received_at_ms.unwrap_or(req.committed_at_ms);
+    let (eval_ts, recorded_executed_at_ms, clock_source) = resolve_action_clock(
+        server_received_ms,
+        req.executed_at_ms,
+        req.clock_source.as_ref(),
+    )?;
 
     // Fast idempotent replay if already finalized.
     if prepared.status != PreparedActionStatus::Prepared {
@@ -591,7 +808,7 @@ pub fn commit_action_outcome(
     }
 
     let case_ts = context_receipt.payload.as_of;
-    let exec_ts = req.committed_at_ms;
+    let exec_ts = eval_ts;
 
     // Re-check every precondition respecting ValidityScope (CaseTime vs ExecutionTime).
     for pre in &prepared.preconditions {
@@ -660,7 +877,7 @@ pub fn commit_action_outcome(
         prepared.acl_revision_prepared,
         acl_revision_committed,
         prepared.valid_until_ms,
-        req.committed_at_ms,
+        eval_ts,
         internal_preconditions_ok,
         prepared.source_enforcement_mode,
         &req.external_outcome,
@@ -711,12 +928,16 @@ pub fn commit_action_outcome(
             memory_snapshot_id: prepared.memory_snapshot_id.clone(),
             preconditions: prepared.preconditions.clone(),
             valid_until_ms: prepared.valid_until_ms,
-            committed_at_ms: req.committed_at_ms,
+            committed_at_ms: eval_ts,
             source_enforcement_mode: prepared.source_enforcement_mode,
             outcome,
             external_commit_ref: external_commit_ref.clone(),
             abort_reason: abort_reason.clone(),
             reconciliation_note,
+            received_at_ms: Some(server_received_ms),
+            executed_at_ms: recorded_executed_at_ms,
+            clock_source: Some(clock_source.clone()),
+            supersedes_receipt_id: None,
             prev_receipt_hash,
             privacy_mode: ctx.privacy_mode.clone(),
         };
@@ -742,16 +963,25 @@ pub fn commit_action_outcome(
             abort_reason,
             envelope_json: envelope_str,
             context_envelope_json: prepared.context_envelope_json.clone(),
-            committed_at_ms: req.committed_at_ms,
+            committed_at_ms: eval_ts,
+            prepared_action_id: Some(prepared.prepared_action_id.clone()),
+            received_at_ms: Some(server_received_ms),
+            executed_at_ms: recorded_executed_at_ms,
+            clock_source: Some(clock_source),
+            supersedes_receipt_id: None,
         };
 
-        match ctx.sql.commit_action_atomic(
-            &req.tenant_id,
-            &prepared.prepared_action_id,
-            final_status,
-            &envelope_val,
-            &stored_commit,
-        )? {
+        match ctx
+            .sql
+            .commit_action_atomic(
+                &req.tenant_id,
+                &prepared.prepared_action_id,
+                final_status,
+                &envelope_val,
+                &stored_commit,
+            )
+            .map_err(map_store_error)?
+        {
             ActionCommitTxOutcome::CommittedNew(c) => c.receipt_id,
             ActionCommitTxOutcome::AlreadyFinalized(existing) => existing.receipt_id,
         }
@@ -763,6 +993,197 @@ pub fn commit_action_outcome(
         .ok_or_else(|| {
             QueryError::NotFound(format!(
                 "committed action receipt '{winning_receipt_id}' not found in audit_chain"
+            ))
+        })?;
+    build_commit_response_from_audit_entry(entry)
+}
+
+/// Settle a `reconciling` prepared action once the downstream system confirms whether the external
+/// mutation posted (`ConfirmedCommitted`) or did not post (`ConfirmedAborted`), signing and
+/// atomically persisting a linked resolution [`ActionReceipt`] whose `supersedes_receipt_id`
+/// points to the initial `AwaitingReconciliation` receipt.
+pub fn reconcile_action(
+    ctx: &QueryContext<'_>,
+    req: &ActionReconcileRequest,
+) -> Result<ActionCommitResponse, QueryError> {
+    let prepared = ctx
+        .sql
+        .get_prepared_action(&req.tenant_id, &req.prepared_action_id)?
+        .ok_or_else(|| {
+            QueryError::NotFound(format!(
+                "prepared action '{}' not found in tenant '{}'",
+                req.prepared_action_id, req.tenant_id
+            ))
+        })?;
+
+    if prepared.status == PreparedActionStatus::Erased {
+        return Err(QueryError::Forbidden(format!(
+            "prepared action '{}' has been cryptographically erased",
+            prepared.prepared_action_id
+        )));
+    }
+
+    if req.principal_id.is_some()
+        && req.principal_id.as_deref() != Some(prepared.principal_id.as_str())
+    {
+        return Err(QueryError::Forbidden(
+            "principal_id does not match prepared action".to_string(),
+        ));
+    }
+    if req.delegated_subject_id.is_some()
+        && req.delegated_subject_id.as_ref() != Some(&prepared.delegated_subject_id)
+    {
+        return Err(QueryError::Forbidden(
+            "delegated_subject_id does not match prepared action".to_string(),
+        ));
+    }
+
+    let (eval_ts, recorded_executed_at_ms, clock_source) = resolve_action_clock(
+        req.received_at_ms,
+        req.executed_at_ms,
+        req.clock_source.as_ref(),
+    )?;
+
+    let (outcome, external_commit_ref, abort_reason, reconciliation_note) =
+        evaluate_action_reconciliation(prepared.source_enforcement_mode, &req.resolution);
+    let final_status = if outcome.is_committed() {
+        PreparedActionStatus::Committed
+    } else {
+        PreparedActionStatus::Aborted
+    };
+
+    // Idempotent replay or conflict rejection if already reconciled.
+    if let Some(ref existing_rid) = prepared.reconciled_receipt_id {
+        let existing = ctx
+            .sql
+            .get_action_commit(&req.tenant_id, existing_rid)?
+            .ok_or_else(|| {
+                QueryError::NotFound(format!(
+                    "reconciled action commit '{existing_rid}' not found"
+                ))
+            })?;
+        if existing.outcome != outcome || existing.external_commit_ref != external_commit_ref {
+            return Err(QueryError::Conflict(
+                "prepared action was already reconciled with a different resolution".to_string(),
+            ));
+        }
+        let entry = ctx
+            .sql
+            .get_receipt_by_id(&req.tenant_id, existing_rid)?
+            .ok_or_else(|| {
+                QueryError::NotFound(format!(
+                    "reconciled action receipt '{existing_rid}' not found in audit_chain"
+                ))
+            })?;
+        return build_commit_response_from_audit_entry(entry);
+    }
+
+    if prepared.status != PreparedActionStatus::Reconciling {
+        return Err(QueryError::Conflict(format!(
+            "prepared action '{}' is in status '{}', not reconciling",
+            prepared.prepared_action_id,
+            prepared.status.as_str()
+        )));
+    }
+
+    let initial_receipt_id = prepared.action_receipt_id.clone().ok_or_else(|| {
+        QueryError::InvalidArgument(format!(
+            "prepared action '{}' is reconciling without an initial action_receipt_id",
+            prepared.prepared_action_id
+        ))
+    })?;
+
+    let acl_revision_committed = ctx.sql.get_acl_revision(&req.tenant_id)?;
+
+    let winning_receipt_id = {
+        let _guard = ctx.audit_lock.lock();
+        let prev_receipt_hash = ctx.sql.latest_audit_hash(&req.tenant_id)?;
+        let receipt_id = format!("act_{}", Uuid::new_v4().simple());
+
+        let payload = ActionReceiptPayload {
+            schema_version: ATTEST_SCHEMA_VERSION.to_string(),
+            kind: KIND_ACTION_RECEIPT.to_string(),
+            receipt_id: receipt_id.clone(),
+            prepared_action_id: Some(prepared.prepared_action_id.clone()),
+            tenant_id: prepared.tenant_id.clone(),
+            principal_id: prepared.principal_id.clone(),
+            delegated_subject_id: prepared.delegated_subject_id.clone(),
+            action_kind: prepared.action_kind.clone(),
+            args_digest: prepared.args_digest.clone(),
+            target_entity_ids: prepared.target_entity_ids.clone(),
+            context_receipt_id: prepared.context_receipt_id.clone(),
+            context_receipt_hash: prepared.context_receipt_hash.clone(),
+            acl_revision_prepared: prepared.acl_revision_prepared,
+            acl_revision_committed,
+            taxonomy_snapshot_id: prepared.taxonomy_snapshot_id.clone(),
+            memory_snapshot_id: prepared.memory_snapshot_id.clone(),
+            preconditions: prepared.preconditions.clone(),
+            valid_until_ms: prepared.valid_until_ms,
+            committed_at_ms: eval_ts,
+            source_enforcement_mode: prepared.source_enforcement_mode,
+            outcome,
+            external_commit_ref: external_commit_ref.clone(),
+            abort_reason: abort_reason.clone(),
+            reconciliation_note,
+            received_at_ms: Some(req.received_at_ms),
+            executed_at_ms: recorded_executed_at_ms,
+            clock_source: Some(clock_source.clone()),
+            supersedes_receipt_id: Some(initial_receipt_id.clone()),
+            prev_receipt_hash,
+            privacy_mode: ctx.privacy_mode.clone(),
+        };
+
+        let receipt = sign_action_receipt(payload, ctx.signing_key);
+        let envelope_val = serde_json::to_value(&receipt)?;
+        let envelope_str = serde_json::to_string(&receipt)?;
+
+        let stored_commit = StoredActionCommit {
+            tenant_id: prepared.tenant_id.clone(),
+            receipt_id: receipt_id.clone(),
+            context_receipt_id: prepared.context_receipt_id.clone(),
+            context_receipt_hash: prepared.context_receipt_hash.clone(),
+            principal_id: prepared.principal_id.clone(),
+            delegated_subject_id: prepared.delegated_subject_id.clone(),
+            action_kind: prepared.action_kind.clone(),
+            target_entity_ids: prepared.target_entity_ids.clone(),
+            acl_revision_prepared: prepared.acl_revision_prepared,
+            acl_revision_committed,
+            source_enforcement_mode: prepared.source_enforcement_mode,
+            outcome,
+            external_commit_ref,
+            abort_reason,
+            envelope_json: envelope_str,
+            context_envelope_json: prepared.context_envelope_json.clone(),
+            committed_at_ms: eval_ts,
+            prepared_action_id: Some(prepared.prepared_action_id.clone()),
+            received_at_ms: Some(req.received_at_ms),
+            executed_at_ms: recorded_executed_at_ms,
+            clock_source: Some(clock_source),
+            supersedes_receipt_id: Some(initial_receipt_id),
+        };
+
+        match ctx
+            .sql
+            .reconcile_action_atomic(
+                &req.tenant_id,
+                &prepared.prepared_action_id,
+                final_status,
+                &envelope_val,
+                &stored_commit,
+            )
+            .map_err(map_store_error)?
+        {
+            ActionReconcileTxOutcome::ReconciledNew(c) => c.receipt_id,
+            ActionReconcileTxOutcome::AlreadyReconciled(existing) => existing.receipt_id,
+        }
+    };
+
+    let entry = ctx
+        .sql
+        .get_receipt_by_id(&req.tenant_id, &winning_receipt_id)?
+        .ok_or_else(|| {
+            QueryError::NotFound(format!(
+                "reconciled action receipt '{winning_receipt_id}' not found in audit_chain"
             ))
         })?;
     build_commit_response_from_audit_entry(entry)
@@ -866,6 +1287,7 @@ fn build_commit_response_from_audit_entry(
     let action_receipt: ActionReceipt = serde_json::from_value(entry.envelope_json)?;
     let outcome = action_receipt.payload.outcome;
     let committed = outcome.is_committed();
+    let supersedes_receipt_id = action_receipt.payload.supersedes_receipt_id.clone();
     let (plain_english_verdict, warnings) = format_action_verdict(&action_receipt.payload);
     Ok(ActionCommitResponse {
         action_receipt,
@@ -875,6 +1297,7 @@ fn build_commit_response_from_audit_entry(
         committed,
         plain_english_verdict,
         warnings,
+        supersedes_receipt_id,
     })
 }
 
@@ -936,21 +1359,66 @@ fn format_action_verdict(p: &ActionReceiptPayload) -> (String, Vec<String>) {
     (verdict, warnings)
 }
 
-/// Reconstruct a complete plain-English timeline for a persisted [`ActionReceipt`] and its paired
-/// [`ContextReceipt`] for sub-second incident investigation (`geometerdb explain-action`).
+fn format_clock_metadata(p: &ActionReceiptPayload) -> String {
+    let mut parts = Vec::new();
+    if let Some(recv) = p.received_at_ms {
+        parts.push(format!("received_at_ms={recv}"));
+    }
+    if let Some(exec) = p.executed_at_ms {
+        parts.push(format!("executed_at_ms={exec}"));
+    }
+    if let Some(ref source) = p.clock_source {
+        match source {
+            ClockSource::ServerClock => parts.push("clock_source=server_clock".to_string()),
+            ClockSource::TrustedConnector { connector_id } => {
+                parts.push(format!("clock_source=trusted_connector:{connector_id}"));
+            }
+        }
+    }
+    if parts.is_empty() {
+        String::new()
+    } else {
+        format!(" [{}]", parts.join(", "))
+    }
+}
+
+/// Reconstruct a complete plain-English timeline for a persisted [`ActionReceipt`] (or
+/// `prepared_action_id`), its paired [`ContextReceipt`], and any linked reconciliation
+/// resolution receipt for sub-second incident investigation (`geometerdb explain-action`).
 pub fn explain_action(
     ctx: &QueryContext<'_>,
     tenant_id: &str,
-    action_receipt_id: &str,
+    receipt_or_prepared_id: &str,
 ) -> Result<ActionExplanation, QueryError> {
-    let commit = ctx
-        .sql
-        .get_action_commit(tenant_id, action_receipt_id)?
-        .ok_or_else(|| {
-            QueryError::NotFound(format!(
-                "action commit '{action_receipt_id}' not found in tenant '{tenant_id}'"
-            ))
-        })?;
+    let commit = match ctx.sql.get_action_commit(tenant_id, receipt_or_prepared_id)? {
+        Some(c) => c,
+        None => {
+            let prep = ctx
+                .sql
+                .get_prepared_action(tenant_id, receipt_or_prepared_id)?
+                .ok_or_else(|| {
+                    QueryError::NotFound(format!(
+                        "action commit or prepared action '{receipt_or_prepared_id}' not found in tenant '{tenant_id}'"
+                    ))
+                })?;
+            let target_receipt_id = prep
+                .reconciled_receipt_id
+                .as_deref()
+                .or(prep.action_receipt_id.as_deref())
+                .ok_or_else(|| {
+                    QueryError::NotFound(format!(
+                        "prepared action '{receipt_or_prepared_id}' in tenant '{tenant_id}' has not been committed yet"
+                    ))
+                })?;
+            ctx.sql
+                .get_action_commit(tenant_id, target_receipt_id)?
+                .ok_or_else(|| {
+                    QueryError::NotFound(format!(
+                        "action commit '{target_receipt_id}' for prepared action '{receipt_or_prepared_id}' not found in tenant '{tenant_id}'"
+                    ))
+                })?
+        }
+    };
 
     let action_receipt: ActionReceipt = serde_json::from_str(&commit.envelope_json)?;
     let context_receipt: Option<ContextReceipt> = match commit.context_envelope_json {
@@ -961,8 +1429,51 @@ pub fn explain_action(
             .and_then(|entry| serde_json::from_value(entry.envelope_json).ok()),
     };
 
+    let prep_id_opt = commit
+        .prepared_action_id
+        .as_deref()
+        .or(action_receipt.payload.prepared_action_id.as_deref());
+    let mut related_action_receipts: Vec<ActionReceipt> = if let Some(prep_id) = prep_id_opt {
+        let rows = ctx
+            .sql
+            .list_action_commits_for_prepared_action(tenant_id, prep_id)?;
+        let mut parsed = Vec::with_capacity(rows.len());
+        for row in rows {
+            parsed.push(serde_json::from_str::<ActionReceipt>(&row.envelope_json)?);
+        }
+        parsed
+    } else {
+        Vec::new()
+    };
+
+    if related_action_receipts.is_empty() {
+        related_action_receipts.push(action_receipt.clone());
+    } else {
+        if !related_action_receipts
+            .iter()
+            .any(|r| r.payload.receipt_id == action_receipt.payload.receipt_id)
+        {
+            related_action_receipts.push(action_receipt.clone());
+        }
+        related_action_receipts.sort_by(|a, b| {
+            let key = |r: &ActionReceipt| {
+                (
+                    r.payload.supersedes_receipt_id.is_some(),
+                    r.payload
+                        .received_at_ms
+                        .unwrap_or(r.payload.committed_at_ms),
+                    r.payload.committed_at_ms,
+                    r.payload.receipt_id.clone(),
+                )
+            };
+            key(a).cmp(&key(b))
+        });
+    }
+
     let p = &action_receipt.payload;
-    let acl_changed = p.acl_revision_prepared != p.acl_revision_committed;
+    let acl_changed = related_action_receipts
+        .iter()
+        .any(|r| r.payload.acl_revision_prepared != r.payload.acl_revision_committed);
     let precondition_count = p.preconditions.len();
 
     let mut timeline = Vec::new();
@@ -1024,34 +1535,71 @@ pub fn explain_action(
         ));
     }
 
-    timeline.push(format!(
-        "3. Commit Gate ({}): committed_at_ms={} vs valid_until_ms={}; ACL revision {} -> {}; downstream enforcement='{}'; outcome='{}'{}{}.",
-        p.receipt_id,
-        p.committed_at_ms,
-        p.valid_until_ms,
-        p.acl_revision_prepared,
-        p.acl_revision_committed,
-        p.source_enforcement_mode.as_str(),
-        p.outcome.as_str(),
-        p.external_commit_ref
-            .as_deref()
-            .map(|r| format!(" (external_ref={r})"))
-            .unwrap_or_default(),
-        p.abort_reason
-            .as_deref()
-            .map(|r| format!(" (reason: {r})"))
-            .unwrap_or_default(),
-    ));
+    let mut step_num = 3usize;
+    for rcpt in &related_action_receipts {
+        let rp = &rcpt.payload;
+        let clock_meta = format_clock_metadata(rp);
+        if let Some(ref orig_id) = rp.supersedes_receipt_id {
+            timeline.push(format!(
+                "{step_num}. Reconciliation Resolution ({}, supersedes {}): committed_at_ms={}{}; ACL revision {} -> {}; downstream enforcement='{}'; outcome='{}'{}{}{}.",
+                rp.receipt_id,
+                orig_id,
+                rp.committed_at_ms,
+                clock_meta,
+                rp.acl_revision_prepared,
+                rp.acl_revision_committed,
+                rp.source_enforcement_mode.as_str(),
+                rp.outcome.as_str(),
+                rp.external_commit_ref
+                    .as_deref()
+                    .map(|r| format!(" (external_ref={r})"))
+                    .unwrap_or_default(),
+                rp.abort_reason
+                    .as_deref()
+                    .map(|r| format!(" (reason: {r})"))
+                    .unwrap_or_default(),
+                rp.reconciliation_note
+                    .as_deref()
+                    .map(|n| format!(" (reconciliation: {n})"))
+                    .unwrap_or_default(),
+            ));
+        } else {
+            timeline.push(format!(
+                "{step_num}. Commit Gate ({}): committed_at_ms={} vs valid_until_ms={}{}; ACL revision {} -> {}; downstream enforcement='{}'; outcome='{}'{}{}.",
+                rp.receipt_id,
+                rp.committed_at_ms,
+                rp.valid_until_ms,
+                clock_meta,
+                rp.acl_revision_prepared,
+                rp.acl_revision_committed,
+                rp.source_enforcement_mode.as_str(),
+                rp.outcome.as_str(),
+                rp.external_commit_ref
+                    .as_deref()
+                    .map(|r| format!(" (external_ref={r})"))
+                    .unwrap_or_default(),
+                rp.abort_reason
+                    .as_deref()
+                    .map(|r| format!(" (reason: {r})"))
+                    .unwrap_or_default(),
+            ));
+        }
+        step_num += 1;
+    }
 
-    if p.outcome == ActionOutcome::CommittedUnconditionalWarning {
-        timeline.push(
-            "4. Honest Boundary Notice: Downstream system lacked enforced CAS/ETag; GeometerDB verified its own state at commit time, but concurrent downstream changes cannot be proved absent."
-                .to_string(),
-        );
-    } else if p.outcome == ActionOutcome::AwaitingReconciliation {
+    let latest_payload = related_action_receipts
+        .last()
+        .map(|r| &r.payload)
+        .unwrap_or(p);
+    if latest_payload.outcome == ActionOutcome::CommittedUnconditionalWarning {
         timeline.push(format!(
-            "4. Reconciliation Notice: Action outcome awaits external reconciliation ({}).",
-            p.reconciliation_note
+            "{step_num}. Honest Boundary Notice: Downstream system lacked enforced CAS/ETag; GeometerDB verified its own state at commit time, but concurrent downstream changes cannot be proved absent."
+        ));
+    } else if latest_payload.outcome == ActionOutcome::AwaitingReconciliation {
+        timeline.push(format!(
+            "{step_num}. Reconciliation Notice: Action outcome awaits external reconciliation ({}).",
+            latest_payload
+                .reconciliation_note
                 .as_deref()
                 .unwrap_or("unconfirmed_external_outcome")
         ));
@@ -1065,6 +1613,7 @@ pub fn explain_action(
         acl_changed_between_read_and_commit: acl_changed,
         precondition_count,
         plain_english_timeline: timeline,
+        related_action_receipts,
     })
 }
 

@@ -2,7 +2,9 @@
 // Architectural layer: crates/geometerdb-sql (data models & error definitions).
 
 use geometerdb_core::acl::{BranchGrant, GrantEffect, Operation, Role, Sensitivity};
-use geometerdb_core::action::{ActionOutcome, ActionPrecondition, ConditionalWriteSupport};
+use geometerdb_core::action::{
+    ActionOutcome, ActionPrecondition, ClockSource, ConditionalWriteSupport,
+};
 use geometerdb_core::authority::AuthorityTier;
 use geometerdb_core::bitemporal::{BitemporalError, BitemporalWindow};
 use geometerdb_core::epistemic::EpistemicPlane;
@@ -42,6 +44,11 @@ pub enum StoreError {
     InvalidData(String),
     #[error("tenant mismatch: expected '{expected}', got '{actual}'")]
     TenantMismatch { expected: String, actual: String },
+    #[error(
+        "database schema migration required: current schema version is {current}, expected {expected}. \
+         Apply ordered SQL migrations with the migration runner (e.g. `geometerdb migrate` or `apply_postgres_migrations`) before starting"
+    )]
+    MigrationRequired { current: i32, expected: i32 },
 }
 
 /// Stored compiled taxonomy snapshot (`taxonomies` table).
@@ -585,6 +592,16 @@ pub struct StoredActionCommit {
     pub envelope_json: String,
     pub context_envelope_json: Option<String>,
     pub committed_at_ms: i64,
+    #[serde(default)]
+    pub prepared_action_id: Option<String>,
+    #[serde(default)]
+    pub received_at_ms: Option<i64>,
+    #[serde(default)]
+    pub executed_at_ms: Option<i64>,
+    #[serde(default)]
+    pub clock_source: Option<ClockSource>,
+    #[serde(default)]
+    pub supersedes_receipt_id: Option<String>,
 }
 
 /// Phase 3 task-scoped agent write session (`agent_tasks` table).
@@ -693,6 +710,12 @@ pub struct StoredPreparedAction {
     pub action_receipt_id: Option<String>,
     pub created_at_ms: i64,
     pub finalized_at_ms: Option<i64>,
+    #[serde(default)]
+    pub intent_digest: Option<String>,
+    #[serde(default)]
+    pub authorized_facts_json: Option<String>,
+    #[serde(default)]
+    pub reconciled_receipt_id: Option<String>,
 }
 
 /// Outcome of an atomic action commit transaction (`commit_action_atomic`).
@@ -700,6 +723,49 @@ pub struct StoredPreparedAction {
 pub enum ActionCommitTxOutcome {
     CommittedNew(StoredActionCommit),
     AlreadyFinalized(StoredActionCommit),
+}
+
+/// Outcome of an atomic action reconciliation transaction (`reconcile_action_atomic`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ActionReconcileTxOutcome {
+    ReconciledNew(StoredActionCommit),
+    AlreadyReconciled(StoredActionCommit),
+}
+
+/// Check whether an incoming `StoredPreparedAction` matches an existing row bound to the
+/// same `(tenant_id, idempotency_key)` across full intent-digest and payload fields.
+pub(crate) fn prepared_action_matches_intent(
+    existing: &StoredPreparedAction,
+    incoming: &StoredPreparedAction,
+) -> bool {
+    if let (Some(a), Some(b)) = (&existing.intent_digest, &incoming.intent_digest) {
+        if a != b {
+            return false;
+        }
+    }
+    existing.action_kind == incoming.action_kind
+        && existing.principal_id == incoming.principal_id
+        && existing.delegated_subject_id == incoming.delegated_subject_id
+        && existing.target_entity_ids == incoming.target_entity_ids
+        && existing.args_digest == incoming.args_digest
+        && existing.source_enforcement_mode == incoming.source_enforcement_mode
+}
+
+pub(crate) fn clock_source_to_opt_json(
+    clock_source: Option<&ClockSource>,
+) -> Result<Option<String>, StoreError> {
+    clock_source
+        .map(serde_json::to_string)
+        .transpose()
+        .map_err(StoreError::from)
+}
+
+pub(crate) fn clock_source_from_opt_json(
+    raw: Option<&str>,
+) -> Result<Option<ClockSource>, StoreError> {
+    raw.map(serde_json::from_str)
+        .transpose()
+        .map_err(StoreError::from)
 }
 
 /// Per-proposal write specification executed atomically inside `merge_task_atomic`.

@@ -10,11 +10,11 @@ use serde_json::Value;
 use crate::jcs::{to_jcs_bytes, JcsError};
 use crate::merkle::{compute_memory_snapshot_id, sha256_hex};
 use crate::types::{
-    ActionOutcome, ActionPrecondition, ActionReceipt, ConditionalWriteSupport, ContextReceipt,
-    ErasureReceipt, ReceiptFactEntry, SnapshotManifest, TermsAcceptanceReceipt, VerificationReport,
-    VerificationResult, VerifyStatus, ATTEST_DOMAIN_PREFIX, KIND_ACTION_RECEIPT,
-    KIND_CONTEXT_RECEIPT, KIND_ERASURE_RECEIPT, KIND_RECEIPT_CHAIN, KIND_SNAPSHOT_MANIFEST,
-    KIND_TERMS_ACCEPTANCE, SCHEMA_VERSION,
+    ActionOutcome, ActionPrecondition, ActionReceipt, ClockSource, ConditionalWriteSupport,
+    ContextReceipt, ErasureReceipt, ReceiptFactEntry, SnapshotManifest, TermsAcceptanceReceipt,
+    VerificationReport, VerificationResult, VerifyStatus, ATTEST_DOMAIN_PREFIX,
+    KIND_ACTION_RECEIPT, KIND_CONTEXT_RECEIPT, KIND_ERASURE_RECEIPT, KIND_RECEIPT_CHAIN,
+    KIND_SNAPSHOT_MANIFEST, KIND_TERMS_ACCEPTANCE, SCHEMA_VERSION,
 };
 
 const VALID_PLANES: &[&str] = &["world", "experience", "observation", "opinion"];
@@ -623,6 +623,10 @@ fn verify_action_receipt_core(
     }
 
     // 4. Consistency between outcome, source_enforcement_mode, ACL revisions, and TTL
+    const MAX_ACTION_CLOCK_SKEW_MS: i64 = 300_000;
+    let is_reconciliation_resolution = p.supersedes_receipt_id.is_some();
+    let mut any_pii_failure = false;
+
     let consistency_failures_before = failures.len();
     if p.outcome == ActionOutcome::Committed
         && p.source_enforcement_mode != ConditionalWriteSupport::EnforcedCas
@@ -640,13 +644,16 @@ fn verify_action_receipt_core(
                 .to_string(),
         );
     }
-    if p.acl_revision_committed < p.acl_revision_prepared {
+    if !is_reconciliation_resolution && p.acl_revision_committed < p.acl_revision_prepared {
         failures.push(format!(
             "non-monotonic acl_revision: committed ({}) < prepared ({})",
             p.acl_revision_committed, p.acl_revision_prepared
         ));
     }
-    if p.outcome == ActionOutcome::Committed && p.committed_at_ms > p.valid_until_ms {
+    if !is_reconciliation_resolution
+        && p.outcome == ActionOutcome::Committed
+        && p.committed_at_ms > p.valid_until_ms
+    {
         failures.push(format!(
             "outcome 'committed' exceeds preparation TTL: committed_at_ms ({}) > valid_until_ms ({})",
             p.committed_at_ms, p.valid_until_ms
@@ -654,6 +661,77 @@ fn verify_action_receipt_core(
     }
     if failures.len() == consistency_failures_before {
         checked_claims.push("outcome_and_enforcement_mode_consistent".to_string());
+    }
+
+    // 4b. Optional clock metadata validation (`received_at_ms`, `executed_at_ms`, `clock_source`)
+    let has_clock_metadata =
+        p.received_at_ms.is_some() || p.executed_at_ms.is_some() || p.clock_source.is_some();
+    if has_clock_metadata {
+        let clock_failures_before = failures.len();
+        if let Some(received_at_ms) = p.received_at_ms {
+            if received_at_ms < 0 {
+                failures.push(format!(
+                    "received_at_ms must be non-negative, got {received_at_ms}"
+                ));
+            }
+        }
+        if let Some(executed_at_ms) = p.executed_at_ms {
+            if executed_at_ms < 0 {
+                failures.push(format!(
+                    "executed_at_ms must be non-negative, got {executed_at_ms}"
+                ));
+            }
+        }
+        if let (Some(received_at_ms), Some(executed_at_ms)) = (p.received_at_ms, p.executed_at_ms) {
+            if executed_at_ms > received_at_ms.saturating_add(MAX_ACTION_CLOCK_SKEW_MS) {
+                failures.push(format!(
+                    "executed_at_ms ({executed_at_ms}) exceeds received_at_ms ({received_at_ms}) by more than {MAX_ACTION_CLOCK_SKEW_MS}ms"
+                ));
+            }
+        }
+        if let Some(ref source) = p.clock_source {
+            match source {
+                ClockSource::ServerClock => {}
+                ClockSource::TrustedConnector { connector_id } => {
+                    if connector_id.trim().is_empty() {
+                        failures.push("clock_source.connector_id must not be empty".to_string());
+                    } else {
+                        let pii_before = failures.len();
+                        check_no_raw_pii("clock_source.connector_id", connector_id, &mut failures);
+                        if failures.len() > pii_before {
+                            any_pii_failure = true;
+                        }
+                    }
+                    untested_boundaries
+                        .push("trusted_connector_clock_attestation_not_verified_offline".to_string());
+                }
+            }
+        }
+        if failures.len() == clock_failures_before {
+            checked_claims.push("action_clock_metadata_valid".to_string());
+        }
+    }
+
+    // 4c. Optional reconciliation resolution linkage (`supersedes_receipt_id`)
+    if let Some(ref orig_id) = p.supersedes_receipt_id {
+        let sup_failures_before = failures.len();
+        if orig_id.trim().is_empty() {
+            failures.push("supersedes_receipt_id must not be empty".to_string());
+        } else {
+            if orig_id == &p.receipt_id {
+                failures.push(format!(
+                    "supersedes_receipt_id ('{orig_id}') must not equal receipt_id"
+                ));
+            }
+            let pii_before = failures.len();
+            check_no_raw_pii("supersedes_receipt_id", orig_id, &mut failures);
+            if failures.len() > pii_before {
+                any_pii_failure = true;
+            }
+        }
+        if failures.len() == sup_failures_before {
+            checked_claims.push("reconciliation_resolution_supersedes_initial_receipt".to_string());
+        }
     }
 
     // Explicit boundary notice whenever downstream CAS was not enforced.
@@ -777,7 +855,7 @@ fn verify_action_receipt_core(
     if let Some(ref rec_note) = p.reconciliation_note {
         check_no_raw_pii("reconciliation_note", rec_note, &mut failures);
     }
-    if failures.len() == pii_failures_before {
+    if !any_pii_failure && failures.len() == pii_failures_before {
         checked_claims.push("zero_raw_pii_sanity_passed".to_string());
     }
 

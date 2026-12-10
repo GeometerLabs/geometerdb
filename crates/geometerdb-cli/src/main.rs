@@ -14,15 +14,16 @@ use chrono::DateTime;
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use geometerdb_core::acl::Sensitivity;
 use geometerdb_core::action::{
-    compute_args_digest, ActionOutcome, ConditionalWriteSupport, ExternalOutcome, RequiredEvidence,
-    ValidityScope,
+    compute_args_digest, ActionOutcome, ClockSource, ConditionalWriteSupport, ExternalOutcome,
+    ReconciliationResolution, RequiredEvidence, ValidityScope,
 };
 use geometerdb_core::authority::AuthorityTier;
 use geometerdb_core::epistemic::EpistemicPlane;
 use geometerdb_core::receipt::receipt_envelope_hash;
 use geometerdb_core::task::MergeDisposition;
 use geometerdb_query::{
-    ActionCommitRequest, ActionPrepRequest, GeometerDb, ProposalInput, QueryError, RecallRequest,
+    ActionCommitRequest, ActionPrepRequest, ActionReconcileRequest, GeometerDb, ProposalInput,
+    QueryError, RecallRequest,
 };
 use geometerdb_sql::QuarantineStatus;
 use geometerdb_verify::{verify_action_receipt_with_context_json, verify_any_json};
@@ -164,7 +165,41 @@ enum Commands {
         /// Commit timestamp in Unix milliseconds (defaults to current epoch ms).
         #[arg(long = "committed-at")]
         committed_at: Option<i64>,
+        /// Optional downstream execution timestamp in Unix milliseconds (used with `--connector-id`).
+        #[arg(long = "executed-at")]
+        executed_at: Option<i64>,
+        /// Optional trusted downstream connector identifier attesting `--executed-at`.
+        #[arg(long = "connector-id")]
+        connector_id: Option<String>,
         /// Optional path to write the signed ActionReceipt JSON.
+        #[arg(long = "out", alias = "save-receipt")]
+        out: Option<PathBuf>,
+    },
+    /// Settle an `AwaitingReconciliation` action with a confirmed downstream outcome and superseding ActionReceipt.
+    ReconcileAction {
+        #[arg(long, default_value = "./geometer.db")]
+        db: PathBuf,
+        #[arg(long, default_value = DEMO_TENANT_ID)]
+        tenant: String,
+        /// Prepared action ID currently awaiting reconciliation.
+        #[arg(long = "id")]
+        id: String,
+        /// Confirmed downstream settlement (`committed` or `aborted`).
+        #[arg(long, value_enum)]
+        outcome: CliReconcileOutcome,
+        /// External transaction or ledger reference (required when `--outcome committed`).
+        #[arg(long = "ref", alias = "commit-ref")]
+        commit_ref: Option<String>,
+        /// Confirmed abort reason (optional when `--outcome aborted`).
+        #[arg(long)]
+        reason: Option<String>,
+        /// Optional downstream execution timestamp in Unix milliseconds (used with `--connector-id`).
+        #[arg(long = "executed-at")]
+        executed_at: Option<i64>,
+        /// Optional trusted downstream connector identifier attesting `--executed-at`.
+        #[arg(long = "connector-id")]
+        connector_id: Option<String>,
+        /// Optional path to write the signed resolution ActionReceipt JSON.
         #[arg(long = "out", alias = "save-receipt")]
         out: Option<PathBuf>,
     },
@@ -320,6 +355,14 @@ enum CliExternalOutcome {
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
+enum CliReconcileOutcome {
+    #[value(name = "committed")]
+    Committed,
+    #[value(name = "aborted")]
+    Aborted,
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
 enum CliPlane {
     #[value(name = "world")]
     World,
@@ -419,6 +462,8 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
             reason,
             args_json,
             committed_at,
+            executed_at,
+            connector_id,
             out,
         } => cmd_commit_action(
             &db,
@@ -430,6 +475,30 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
             reason,
             args_json.as_deref(),
             committed_at,
+            executed_at,
+            connector_id,
+            out.as_deref(),
+        ),
+        Commands::ReconcileAction {
+            db,
+            tenant,
+            id,
+            outcome,
+            commit_ref,
+            reason,
+            executed_at,
+            connector_id,
+            out,
+        } => cmd_reconcile_action(
+            &db,
+            pg_url,
+            &tenant,
+            &id,
+            outcome,
+            commit_ref,
+            reason,
+            executed_at,
+            connector_id,
             out.as_deref(),
         ),
         Commands::ExplainAction {
@@ -612,6 +681,7 @@ fn cmd_status(
         ));
     }
     let (db, _, _) = open_db(db_path, postgres_url)?;
+    let schema_version = db.schema_version().map_err(format_query_error)?;
     let snap = db
         .store()
         .get_current_snapshot(tenant)
@@ -635,6 +705,7 @@ fn cmd_status(
 
     println!("GeometerDB Status");
     println!("  Database:           {}", describe_backend(db_path, postgres_url));
+    println!("  Schema Version:     v{schema_version}");
     println!("  Tenant:             {tenant}");
     println!("  Privacy Mode:       standard-vpc");
     println!("  Signer Public Key:  {}", db.verifying_key_hex());
@@ -886,6 +957,42 @@ fn cmd_check_action(
     Ok(ExitCode::SUCCESS)
 }
 
+fn resolve_clock_provenance(
+    connector_id: Option<String>,
+    executed_at: Option<i64>,
+) -> (Option<ClockSource>, Option<i64>) {
+    match connector_id
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+    {
+        Some(cid) => (
+            Some(ClockSource::TrustedConnector { connector_id: cid }),
+            executed_at,
+        ),
+        None => (Some(ClockSource::ServerClock), None),
+    }
+}
+
+fn format_clock_source(source: Option<&ClockSource>) -> String {
+    match source {
+        Some(ClockSource::TrustedConnector { connector_id }) => {
+            format!("trusted_connector ({connector_id})")
+        }
+        Some(ClockSource::ServerClock) | None => "server_clock".to_string(),
+    }
+}
+
+fn outcome_banner_label(outcome: ActionOutcome) -> &'static str {
+    match outcome {
+        ActionOutcome::Committed => "COMMITTED",
+        ActionOutcome::CommittedUnconditionalWarning => "COMMITTED_UNCONDITIONAL_WARNING",
+        ActionOutcome::AbortedStalePrecondition => "ABORTED_STALE_PRECONDITION",
+        ActionOutcome::AbortedRevokedAcl => "ABORTED_REVOKED_ACL",
+        ActionOutcome::AbortedExpired => "ABORTED_EXPIRED",
+        ActionOutcome::AwaitingReconciliation => "AWAITING_RECONCILIATION",
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn cmd_commit_action(
     db_path: &Path,
@@ -897,6 +1004,8 @@ fn cmd_commit_action(
     reason: Option<String>,
     args_json_raw: Option<&str>,
     committed_at: Option<i64>,
+    executed_at: Option<i64>,
+    connector_id: Option<String>,
     out_path: Option<&Path>,
 ) -> Result<ExitCode, String> {
     let (db, _, _) = open_db(db_path, postgres_url)?;
@@ -923,13 +1032,17 @@ fn cmd_commit_action(
         None => None,
     };
 
-    let committed_at_ms = committed_at.unwrap_or_else(now_unix_ms);
+    let received_at_ms = committed_at.unwrap_or_else(now_unix_ms);
+    let (clock_source, effective_executed_at) = resolve_clock_provenance(connector_id, executed_at);
 
     let commit_req = ActionCommitRequest {
         tenant_id: tenant.to_string(),
         prepared_action_id: prepared_action_id.to_string(),
         external_outcome,
-        committed_at_ms,
+        committed_at_ms: received_at_ms,
+        received_at_ms: Some(received_at_ms),
+        executed_at_ms: effective_executed_at,
+        clock_source,
         args_digest,
         principal_id: None,
         delegated_subject_id: None,
@@ -940,14 +1053,7 @@ fn cmd_commit_action(
         .map_err(format_query_error)?;
     let payload = &resp.action_receipt.payload;
 
-    let outcome_label = match resp.outcome {
-        ActionOutcome::Committed => "COMMITTED",
-        ActionOutcome::CommittedUnconditionalWarning => "COMMITTED_UNCONDITIONAL_WARNING",
-        ActionOutcome::AbortedStalePrecondition => "ABORTED_STALE_PRECONDITION",
-        ActionOutcome::AbortedRevokedAcl => "ABORTED_REVOKED_ACL",
-        ActionOutcome::AbortedExpired => "ABORTED_EXPIRED",
-        ActionOutcome::AwaitingReconciliation => "AWAITING_RECONCILIATION",
-    };
+    let outcome_label = outcome_banner_label(resp.outcome);
 
     println!("ACTION COMMIT RESULT");
     println!(
@@ -963,6 +1069,17 @@ fn cmd_commit_action(
     );
     println!("  Action Receipt ID:   {}", payload.receipt_id);
     println!("  Audit Seq:           {}", resp.audit_seq);
+    println!(
+        "  Received At:         {}",
+        format_ts_ms(payload.received_at_ms.unwrap_or(payload.committed_at_ms))
+    );
+    if let Some(exec_ms) = payload.executed_at_ms {
+        println!("  Executed At:         {}", format_ts_ms(exec_ms));
+    }
+    println!(
+        "  Clock Source:        {}",
+        format_clock_source(payload.clock_source.as_ref())
+    );
     if let Some(ref note) = payload.reconciliation_note {
         println!("  Reconciliation Note: {note}");
     }
@@ -992,6 +1109,141 @@ fn cmd_commit_action(
         std::fs::write(path, json_str)
             .map_err(|e| format!("Could not write ActionReceipt to '{}': {e}", path.display()))?;
         println!("\nSaved signed ActionReceipt to {}", path.display());
+    }
+
+    if postgres_url.is_some() {
+        println!(
+            "\nInspect timeline anytime:\n  geometerdb explain-action {}",
+            payload.receipt_id
+        );
+    } else {
+        println!(
+            "\nInspect timeline anytime:\n  geometerdb explain-action --db {} {}",
+            db_path.display(),
+            payload.receipt_id
+        );
+    }
+
+    Ok(ExitCode::SUCCESS)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn cmd_reconcile_action(
+    db_path: &Path,
+    postgres_url: Option<&str>,
+    tenant: &str,
+    prepared_action_id: &str,
+    outcome: CliReconcileOutcome,
+    commit_ref: Option<String>,
+    reason: Option<String>,
+    executed_at: Option<i64>,
+    connector_id: Option<String>,
+    out_path: Option<&Path>,
+) -> Result<ExitCode, String> {
+    let (db, _, _) = open_db(db_path, postgres_url)?;
+
+    let resolution = match outcome {
+        CliReconcileOutcome::Committed => {
+            let trimmed_ref = commit_ref
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    "Missing required `--ref <COMMIT_REF>` when `--outcome committed` is specified."
+                        .to_string()
+                })?;
+            ReconciliationResolution::ConfirmedCommitted {
+                commit_ref: trimmed_ref,
+            }
+        }
+        CliReconcileOutcome::Aborted => {
+            let detail = reason
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "confirmed_aborted_during_reconciliation".to_string());
+            ReconciliationResolution::ConfirmedAborted { reason: detail }
+        }
+    };
+
+    let received_at_ms = now_unix_ms();
+    let (clock_source, effective_executed_at) = resolve_clock_provenance(connector_id, executed_at);
+
+    let reconcile_req = ActionReconcileRequest {
+        tenant_id: tenant.to_string(),
+        prepared_action_id: prepared_action_id.to_string(),
+        resolution,
+        received_at_ms,
+        executed_at_ms: effective_executed_at,
+        clock_source,
+        principal_id: None,
+        delegated_subject_id: None,
+    };
+
+    let resp = db
+        .reconcile_action(&reconcile_req)
+        .map_err(format_query_error)?;
+    let payload = &resp.action_receipt.payload;
+    let outcome_label = outcome_banner_label(resp.outcome);
+    let supersedes_id = resp
+        .supersedes_receipt_id
+        .as_deref()
+        .or(payload.supersedes_receipt_id.as_deref())
+        .unwrap_or("<none>");
+
+    println!("ACTION RECONCILIATION RESULT");
+    println!(
+        "  Outcome:                {} ({outcome_label})",
+        resp.outcome.as_str()
+    );
+    println!(
+        "  Prepared Action ID:     {}",
+        payload
+            .prepared_action_id
+            .as_deref()
+            .unwrap_or(prepared_action_id)
+    );
+    println!("  Resolution Receipt ID:  {}", payload.receipt_id);
+    println!("  Supersedes Receipt ID:  {supersedes_id}");
+    println!("  Audit Seq:              {}", resp.audit_seq);
+    println!(
+        "  Received At:            {}",
+        format_ts_ms(payload.received_at_ms.unwrap_or(payload.committed_at_ms))
+    );
+    if let Some(exec_ms) = payload.executed_at_ms {
+        println!("  Executed At:            {}", format_ts_ms(exec_ms));
+    }
+    println!(
+        "  Clock Source:           {}",
+        format_clock_source(payload.clock_source.as_ref())
+    );
+    if let Some(ref note) = payload.reconciliation_note {
+        println!("  Reconciliation Note:    {note}");
+    }
+    println!("  Verdict:                {}", resp.plain_english_verdict);
+    println!("  Receipt Digest:         {}", resp.action_receipt_hash);
+    if let Some(ref ext_ref) = payload.external_commit_ref {
+        println!("  External Ref:           {ext_ref}");
+    }
+    if let Some(ref abort_reason) = payload.abort_reason {
+        println!("  Abort Reason:           {abort_reason}");
+    }
+
+    if !resp.warnings.is_empty() {
+        println!("\nWARNINGS:");
+        for w in &resp.warnings {
+            println!("  ! {w}");
+        }
+    }
+
+    if let Some(path) = out_path {
+        let json_str = serde_json::to_string_pretty(&resp.action_receipt)
+            .map_err(|e| format!("Failed to format resolution ActionReceipt JSON: {e}"))?;
+        std::fs::write(path, json_str).map_err(|e| {
+            format!(
+                "Could not write resolution ActionReceipt to '{}': {e}",
+                path.display()
+            )
+        })?;
+        println!("\nSaved signed resolution ActionReceipt to {}", path.display());
     }
 
     if postgres_url.is_some() {
@@ -1054,6 +1306,25 @@ fn cmd_explain_action(
         exp.action_receipt.payload.action_kind
     );
     println!("  Outcome:          {}", exp.outcome.as_str());
+    if let Some(ref supersedes) = exp.action_receipt.payload.supersedes_receipt_id {
+        println!("  Supersedes:       {supersedes}");
+    }
+    println!(
+        "  Received At:      {}",
+        format_ts_ms(
+            exp.action_receipt
+                .payload
+                .received_at_ms
+                .unwrap_or(exp.action_receipt.payload.committed_at_ms)
+        )
+    );
+    if let Some(exec_ms) = exp.action_receipt.payload.executed_at_ms {
+        println!("  Executed At:      {}", format_ts_ms(exec_ms));
+    }
+    println!(
+        "  Clock Source:     {}",
+        format_clock_source(exp.action_receipt.payload.clock_source.as_ref())
+    );
     if let Some(ref note) = exp.action_receipt.payload.reconciliation_note {
         println!("  Reconciliation:   {note}");
     }
@@ -1066,6 +1337,37 @@ fn cmd_explain_action(
         }
     );
     println!("  Preconditions:    {}", exp.precondition_count);
+
+    if exp.related_action_receipts.len() > 1 {
+        println!(
+            "\nRelated Action Receipts ({}):",
+            exp.related_action_receipts.len()
+        );
+        for (idx, r) in exp.related_action_receipts.iter().enumerate() {
+            let p = &r.payload;
+            let supersedes_part = p
+                .supersedes_receipt_id
+                .as_deref()
+                .map(|s| format!(" supersedes={s}"))
+                .unwrap_or_default();
+            let ref_part = p
+                .external_commit_ref
+                .as_deref()
+                .map(|ext| format!(" ref={ext}"))
+                .unwrap_or_default();
+            let clock_part = format!(" clock={}", format_clock_source(p.clock_source.as_ref()));
+            println!(
+                "  {}. {} outcome={} at={}{}{}{}",
+                idx + 1,
+                p.receipt_id,
+                p.outcome.as_str(),
+                format_ts_ms(p.received_at_ms.unwrap_or(p.committed_at_ms)),
+                supersedes_part,
+                ref_part,
+                clock_part
+            );
+        }
+    }
 
     println!("\nTimeline:");
     for step in &exp.plain_english_timeline {
@@ -1397,6 +1699,7 @@ fn format_query_error(err: QueryError) -> String {
         QueryError::NotFound(detail) => format!(
             "Record not found: {detail}. Verify the ID and tenant name with `geometerdb status`."
         ),
+        QueryError::Conflict(detail) => format!("Conflict: {detail}."),
         QueryError::InvalidArgument(detail) => format!("Invalid request: {detail}."),
         QueryError::Sql(e) => format!("Database error: {e}"),
         QueryError::Io(e) => format!("File I/O error: {e}"),
