@@ -21,12 +21,15 @@ pub use action_engine::{
     ActionReconcileRequest,
 };
 pub use engine::{GeometerDb, IndexReadiness};
-pub use erasure::{forget_subject, ERASURE_PROBE_RESIDUAL_PAYLOAD_COUNT_ZERO};
+pub use erasure::{
+    forget_subject, probe_bm25_subject_hits, probe_ppr_subject_hits, probe_sql_subject_hits,
+    snapshot_subject_entity_ids, ERASURE_PROBE_RESIDUAL_PAYLOAD_COUNT_ZERO,
+};
 pub use geometerdb_core::action::{ClockSource, ReconciliationResolution};
 pub use planner::{
-    build_active_entity_alias_fst, link_query_entities_via_alias_fst, recall,
-    recall_full_scan_reference, QueryContext, QueryError, RecallHit, RecallRequest, RecallResponse,
-    DEFAULT_MAX_HOPS,
+    build_active_entity_alias_fst, compute_scoped_branch_ranges, link_query_entities_via_alias_fst,
+    recall, recall_full_scan_reference, resolve_effective_subject_scope, QueryContext, QueryError,
+    RecallHit, RecallRequest, RecallResponse, DEFAULT_MAX_HOPS,
 };
 pub use task_engine::{
     merge_task, open_task, propose_write, ProposalInput, TaskMergeItemResult, TaskMergeReport,
@@ -384,7 +387,7 @@ mod tests {
         for (edge_id, src, dst, branch, subj) in [
             ("e_ok", "cust_418", "policy_india", india_prefix.to_hex(), Some("cust_418")),
             ("e_other", "cust_999", "policy_india", india_prefix.to_hex(), Some("cust_999")),
-            ("e_hr1", "cust_418", "hr_bridge", hr_prefix.to_hex(), None),
+            ("e_hr1", "cust_418", "hr_bridge", hr_prefix.to_hex(), Some("cust_418")),
             ("e_hr2", "hr_bridge", "hr_secret", hr_prefix.to_hex(), None),
         ] {
             db.store()

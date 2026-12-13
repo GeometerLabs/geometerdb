@@ -48,7 +48,7 @@ impl CsrGraph {
         }
 
         // 1. Strip every edge touching an inactive or out-of-bounds node (T2 invariant).
-        let mut filtered: Vec<(usize, usize, f64)> = Vec::new();
+        let mut filtered: Vec<(usize, usize, f64)> = Vec::with_capacity(edges.len());
         for &(u, v, w) in edges {
             if u < num_nodes
                 && v < num_nodes
@@ -348,21 +348,25 @@ pub fn run_ppr(graph: &CsrGraph, seeds: &[(usize, f64)], config: &PprConfig) -> 
         }
     }
 
-    // Collect positive-mass active nodes and sort deterministically: (score DESC, node_id ASC).
+    // Collect positive-mass active nodes and select deterministic top-k: (score DESC, node_id ASC).
     let mut ranked: Vec<(usize, f64)> = (0..n)
         .filter(|&i| graph.active_mask[i] && rank[i] > 0.0)
         .map(|i| (i, rank[i]))
         .collect();
 
-    ranked.sort_by(|&(ia, sa), &(ib, sb)| {
+    let cmp_ranked = |&(ia, sa): &(usize, f64), &(ib, sb): &(usize, f64)| {
         sb.total_cmp(&sa)
             .then_with(|| graph.node_ids[ia].cmp(&graph.node_ids[ib]))
             .then_with(|| ia.cmp(&ib))
-    });
-    ranked.truncate(config.top_k);
+    };
+    if ranked.len() > config.top_k {
+        ranked.select_nth_unstable_by(config.top_k, cmp_ranked);
+        ranked.truncate(config.top_k);
+    }
+    ranked.sort_by(cmp_ranked);
 
     let target_indices: Vec<usize> = ranked.iter().map(|&(idx, _)| idx).collect();
-    let paths = reconstruct_best_hop_paths(
+    let mut paths = reconstruct_best_hop_paths(
         graph,
         &merged_seeds,
         &target_indices,
@@ -375,7 +379,7 @@ pub fn run_ppr(graph: &CsrGraph, seeds: &[(usize, f64)], config: &PprConfig) -> 
             node_idx,
             node_id: graph.node_ids[node_idx].clone(),
             score,
-            hop_path: paths.get(&node_idx).cloned(),
+            hop_path: paths.remove(&node_idx),
         })
         .collect();
 
@@ -427,44 +431,54 @@ fn reconstruct_best_hop_paths(
     targets: &[usize],
     max_hops: usize,
 ) -> HashMap<usize, HopPath> {
-    if targets.is_empty() || seeds.is_empty() {
+    let n = graph.num_nodes;
+    if targets.is_empty() || seeds.is_empty() || n == 0 {
         return HashMap::new();
     }
 
-    let mut remaining_targets: HashMap<usize, bool> =
-        targets.iter().copied().map(|t| (t, false)).collect();
+    // 0 = not a target, 1 = pending target, 2 = settled target
+    let mut target_state = vec![0u8; n];
+    let mut total_targets = 0usize;
+    for &t in targets {
+        if t < n && target_state[t] == 0 {
+            target_state[t] = 1;
+            total_targets += 1;
+        }
+    }
+    if total_targets == 0 {
+        return HashMap::new();
+    }
     let mut settled_targets = 0usize;
-    let total_targets = remaining_targets.len();
 
-    let mut best_weight: HashMap<usize, f64> = HashMap::new();
-    let mut parent: HashMap<usize, Option<usize>> = HashMap::new();
-    let mut heap: BinaryHeap<HeapState> = BinaryHeap::new();
+    let mut best_weight: Vec<Option<f64>> = vec![None; n];
+    let mut parent: Vec<Option<usize>> = vec![None; n];
+    let mut heap: BinaryHeap<HeapState> = BinaryHeap::with_capacity(seeds.len());
 
     for &(seed_idx, seed_prob) in seeds {
-        best_weight.insert(seed_idx, seed_prob);
-        parent.insert(seed_idx, None);
-        heap.push(HeapState {
-            weight: seed_prob,
-            hops: 0,
-            node: seed_idx,
-        });
+        if seed_idx < n {
+            best_weight[seed_idx] = Some(seed_prob);
+            parent[seed_idx] = None;
+            heap.push(HeapState {
+                weight: seed_prob,
+                hops: 0,
+                node: seed_idx,
+            });
+        }
     }
 
     while let Some(state) = heap.pop() {
-        let Some(&recorded) = best_weight.get(&state.node) else {
+        let Some(recorded) = best_weight[state.node] else {
             continue;
         };
         if state.weight.to_bits() != recorded.to_bits() {
             continue;
         }
 
-        if let Some(done) = remaining_targets.get_mut(&state.node) {
-            if !*done {
-                *done = true;
-                settled_targets += 1;
-                if settled_targets == total_targets {
-                    break;
-                }
+        if target_state[state.node] == 1 {
+            target_state[state.node] = 2;
+            settled_targets += 1;
+            if settled_targets == total_targets {
+                break;
             }
         }
 
@@ -477,13 +491,13 @@ fn reconstruct_best_hop_paths(
         for e in start..end {
             let next_node = graph.col_idx[e];
             let cand_w = state.weight * graph.weights[e];
-            let is_better = match best_weight.get(&next_node) {
+            let is_better = match best_weight[next_node] {
                 None => true,
-                Some(&prev_w) => cand_w > prev_w,
+                Some(prev_w) => cand_w > prev_w,
             };
             if is_better {
-                best_weight.insert(next_node, cand_w);
-                parent.insert(next_node, Some(state.node));
+                best_weight[next_node] = Some(cand_w);
+                parent[next_node] = Some(state.node);
                 heap.push(HeapState {
                     weight: cand_w,
                     hops: state.hops + 1,
@@ -493,9 +507,12 @@ fn reconstruct_best_hop_paths(
         }
     }
 
-    let mut result = HashMap::with_capacity(targets.len());
+    let mut result = HashMap::with_capacity(total_targets);
     for &t in targets {
-        let Some(&path_weight) = best_weight.get(&t) else {
+        if t >= n {
+            continue;
+        }
+        let Some(path_weight) = best_weight[t] else {
             continue;
         };
         let mut indices = Vec::new();
@@ -507,7 +524,7 @@ fn reconstruct_best_hop_paths(
             if guard > max_hops + 2 {
                 break;
             }
-            cur = parent.get(&node).copied().flatten();
+            cur = parent[node];
         }
         indices.reverse();
         let node_ids = indices.iter().map(|&i| graph.node_ids[i].clone()).collect();

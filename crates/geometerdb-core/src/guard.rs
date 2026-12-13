@@ -7,13 +7,13 @@ use std::collections::BTreeSet;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::acl::{evaluate_acl, AclTarget, Operation, PrincipalContext, Sensitivity};
+use crate::acl::{evaluate_acl_ref, AclTargetRef, Operation, PrincipalContext, Sensitivity};
 use crate::authority::{
     min_authority_allows, plane_allowed_for_tier, AuthorityTier, ProtectedNamespaces,
 };
 use crate::bitemporal::{is_visible, BitemporalWindow, TemporalQuery};
 use crate::epistemic::{BlockMutability, EpistemicPlane, MemoryBlockSpec};
-use crate::poison::{scan_json_value, scan_text, PoisonVerdict};
+use crate::poison::{BaselinePoisonScreener, PoisonScreener, PoisonVerdict};
 use crate::taxonomy::PrefixCode;
 
 /// Machine-readable deterministic Guard decision codes (ADR 0003, ADR 0006).
@@ -65,22 +65,34 @@ pub enum WriteDecision {
     Refuse { code: GuardCode, reason: String },
 }
 
-/// Evaluate a candidate write against all deterministic Write Guard invariants (ADR 0003 & ADR 0006).
+/// Evaluate a candidate write against all deterministic Write Guard invariants (ADR 0003 & ADR 0006)
+/// using [`BaselinePoisonScreener`].
+pub fn evaluate_write(
+    req: &WriteRequest,
+    protected_ns: &ProtectedNamespaces,
+    block_specs: &[MemoryBlockSpec],
+) -> WriteDecision {
+    evaluate_write_with_screener(req, protected_ns, block_specs, &BaselinePoisonScreener)
+}
+
+/// Evaluate a candidate write against all deterministic Write Guard invariants (ADR 0003 & ADR 0006)
+/// with a caller-supplied [`PoisonScreener`].
 ///
 /// Enforcement order:
-/// 1. ACL check (`evaluate_acl` for the required `Operation`)
+/// 1. ACL check (`evaluate_acl_ref` for the required `Operation`)
 /// 2. Memory Block mutability check (`ReadOnly` -> `BlockReadOnly`)
-/// 3. Deterministic intake screen (`poison.rs`, even on `opinion`)
+/// 3. Deterministic intake screen (`screener`, even on `opinion`)
 /// 4. Protected namespaces (`pricing.*`, `billing.*`, `rbac.*`, `policy.*`, `taxonomy.*`) refuse tier `0`–`1`
 /// 5. Provenance completeness (tier `1` `extracted_proposed` requires valid 64-hex `episode_sha256`,
 ///    valid byte `span`, and non-empty `extractor_id`)
 /// 6. Taxonomy edge mutations from tier `< HumanApproved` route to `Quarantine(TaxonomyMutationQuarantined)`
 /// 7. Active `world` contradiction from lower-ranked write routes to `Quarantine(ContradictionQuarantined)`
 /// 8. Authority-tier vs epistemic-plane fence (`plane_allowed_for_tier`) -> `Refuse(AuthorityInsufficient)`
-pub fn evaluate_write(
+pub fn evaluate_write_with_screener(
     req: &WriteRequest,
     protected_ns: &ProtectedNamespaces,
     block_specs: &[MemoryBlockSpec],
+    screener: &dyn PoisonScreener,
 ) -> WriteDecision {
     // 1. ACL check first.
     let required_op = if req.target_block.is_some() {
@@ -93,15 +105,15 @@ pub fn evaluate_write(
         Operation::WriteFact
     };
 
-    let acl_target = AclTarget {
-        tenant_id: req.principal.effective.tenant_id.clone(),
-        branch_prefix: req.branch_prefix.clone(),
+    let acl_target = AclTargetRef {
+        tenant_id: &req.principal.effective.tenant_id,
+        branch_prefix: req.branch_prefix.as_ref(),
         sensitivity: req.sensitivity,
         plane: req.plane,
-        subject_id: req.subject_id.clone(),
+        subject_id: req.subject_id.as_deref(),
         operation: required_op,
     };
-    let acl_dec = evaluate_acl(&req.principal, &acl_target);
+    let acl_dec = evaluate_acl_ref(&req.principal, &acl_target);
     if !acl_dec.allowed {
         return WriteDecision::Refuse {
             code: map_acl_reason_to_guard_code(&acl_dec.reason_code),
@@ -150,7 +162,7 @@ pub fn evaluate_write(
         code,
         rule,
         matched_excerpt,
-    } = scan_text(&req.predicate)
+    } = screener.scan_text(&req.predicate)
     {
         return WriteDecision::Refuse {
             code,
@@ -161,7 +173,7 @@ pub fn evaluate_write(
         code,
         rule,
         matched_excerpt,
-    } = scan_json_value(&req.value)
+    } = screener.scan_json(&req.value)
     {
         return WriteDecision::Refuse {
             code,
@@ -284,6 +296,35 @@ pub struct ReadCandidate {
     pub window: BitemporalWindow,
 }
 
+/// Zero-allocation borrowed candidate metadata evaluated by [`filter_read_candidate_ref`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReadCandidateRef<'a> {
+    pub fact_id: &'a str,
+    pub tenant_id: &'a str,
+    pub plane: EpistemicPlane,
+    pub authority: AuthorityTier,
+    pub branch_prefix: Option<&'a PrefixCode>,
+    pub sensitivity: Sensitivity,
+    pub subject_id: Option<&'a str>,
+    pub window: BitemporalWindow,
+}
+
+impl ReadCandidate {
+    /// Borrow this owned candidate as a [`ReadCandidateRef`] without allocating.
+    pub fn as_ref(&self) -> ReadCandidateRef<'_> {
+        ReadCandidateRef {
+            fact_id: &self.fact_id,
+            tenant_id: &self.tenant_id,
+            plane: self.plane,
+            authority: self.authority,
+            branch_prefix: self.branch_prefix.as_ref(),
+            sensitivity: self.sensitivity,
+            subject_id: self.subject_id.as_deref(),
+            window: self.window,
+        }
+    }
+}
+
 /// Three-way Read Guard filtering outcome.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "disposition", rename_all = "snake_case")]
@@ -299,8 +340,16 @@ pub enum ReadDisposition {
 /// Pure deterministic Read Guard filter enforcing erasure, bitemporal visibility, ACLs,
 /// `min_authority`, and segregation of lower-tier / `opinion` proposals (ADR 0003, ADR 0004, ADR 0006).
 pub fn filter_read_candidate(req: &ReadGuardRequest, cand: &ReadCandidate) -> ReadDisposition {
+    filter_read_candidate_ref(req, &cand.as_ref())
+}
+
+/// Zero-allocation borrowed Read Guard filter for Stage-1 recall and block rendering loops.
+pub fn filter_read_candidate_ref(
+    req: &ReadGuardRequest,
+    cand: &ReadCandidateRef<'_>,
+) -> ReadDisposition {
     // 1. Erased subject check (immediate RAM tombstone barrier).
-    if let Some(ref sub) = cand.subject_id {
+    if let Some(sub) = cand.subject_id {
         if req.erased_subjects.contains(sub) {
             return ReadDisposition::Exclude {
                 code: GuardCode::ErasedSubject,
@@ -321,14 +370,14 @@ pub fn filter_read_candidate(req: &ReadGuardRequest, cand: &ReadCandidate) -> Re
     }
 
     // 3. ACL check (`ReadFact`).
-    let acl_dec = evaluate_acl(
+    let acl_dec = evaluate_acl_ref(
         &req.principal,
-        &AclTarget {
-            tenant_id: cand.tenant_id.clone(),
-            branch_prefix: cand.branch_prefix.clone(),
+        &AclTargetRef {
+            tenant_id: cand.tenant_id,
+            branch_prefix: cand.branch_prefix,
             sensitivity: cand.sensitivity,
             plane: cand.plane,
-            subject_id: cand.subject_id.clone(),
+            subject_id: cand.subject_id,
             operation: Operation::ReadFact,
         },
     );

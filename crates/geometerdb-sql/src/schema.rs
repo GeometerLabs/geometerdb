@@ -287,14 +287,14 @@ CREATE INDEX IF NOT EXISTS idx_edges_tenant_dst_time
 CREATE INDEX IF NOT EXISTS idx_entities_tenant_branch_id
   ON entities (tenant_id, branch_prefix_hex, entity_id);
 
--- 13. Monotonic per-tenant ACL revision counter (ADR 0002 / ADR 0003)
+-- 11. Monotonic per-tenant ACL revision counter (ADR 0002 / ADR 0003)
 CREATE TABLE IF NOT EXISTS acl_revisions (
   tenant_id TEXT PRIMARY KEY,
   acl_revision INTEGER NOT NULL DEFAULT 0,
   updated_at INTEGER NOT NULL
 );
 
--- 14. Incremental 256-bucket Merkle snapshot state (ADR 0002)
+-- 12. Incremental 256-bucket Merkle snapshot state (ADR 0002)
 CREATE TABLE IF NOT EXISTS snapshot_buckets (
   tenant_id TEXT NOT NULL,
   bucket_id INTEGER NOT NULL CHECK (bucket_id BETWEEN 0 AND 255),
@@ -304,7 +304,7 @@ CREATE TABLE IF NOT EXISTS snapshot_buckets (
   PRIMARY KEY (tenant_id, bucket_id)
 );
 
--- 15. Versioned snapshot checkpoints (O(1) live root read + historical replay)
+-- 13. Versioned snapshot checkpoints (O(1) live root read + historical replay)
 CREATE TABLE IF NOT EXISTS snapshot_log (
   tenant_id TEXT NOT NULL,
   snapshot_seq INTEGER NOT NULL,
@@ -318,7 +318,7 @@ CREATE TABLE IF NOT EXISTS snapshot_log (
 CREATE INDEX IF NOT EXISTS idx_snapshot_log_tenant_recorded
   ON snapshot_log (tenant_id, recorded_at DESC, snapshot_seq DESC);
 
--- 16. Action-time precondition commit ledger (ADR 0003)
+-- 14. Action-time precondition commit ledger (ADR 0003)
 CREATE TABLE IF NOT EXISTS action_commits (
   tenant_id TEXT NOT NULL,
   receipt_id TEXT NOT NULL,
@@ -343,7 +343,7 @@ CREATE TABLE IF NOT EXISTS action_commits (
 CREATE INDEX IF NOT EXISTS idx_action_commits_tenant_time
   ON action_commits (tenant_id, committed_at_ms DESC);
 
--- 17. Task-scoped agent write sessions (ADR 0003)
+-- 15. Task-scoped agent write sessions (ADR 0003)
 CREATE TABLE IF NOT EXISTS agent_tasks (
   tenant_id TEXT NOT NULL,
   task_id TEXT NOT NULL,
@@ -357,7 +357,7 @@ CREATE TABLE IF NOT EXISTS agent_tasks (
   PRIMARY KEY (tenant_id, task_id)
 );
 
--- 18. Task-scoped proposed writes awaiting re-validated merge (ADR 0003)
+-- 16. Task-scoped proposed writes awaiting re-validated merge (ADR 0003)
 CREATE TABLE IF NOT EXISTS task_proposals (
   tenant_id TEXT NOT NULL,
   proposal_id TEXT NOT NULL,
@@ -691,14 +691,14 @@ CREATE INDEX IF NOT EXISTS idx_edges_tenant_dst_time
 CREATE INDEX IF NOT EXISTS idx_entities_tenant_branch_id
   ON entities (tenant_id, branch_prefix_hex, entity_id);
 
--- 13. Monotonic per-tenant ACL revision counter (ADR 0002 / ADR 0003)
+-- 11. Monotonic per-tenant ACL revision counter (ADR 0002 / ADR 0003)
 CREATE TABLE IF NOT EXISTS acl_revisions (
   tenant_id TEXT PRIMARY KEY,
   acl_revision INTEGER NOT NULL DEFAULT 0,
   updated_at INTEGER NOT NULL
 );
 
--- 14. Incremental 256-bucket Merkle snapshot state (ADR 0002)
+-- 12. Incremental 256-bucket Merkle snapshot state (ADR 0002)
 CREATE TABLE IF NOT EXISTS snapshot_buckets (
   tenant_id TEXT NOT NULL,
   bucket_id INTEGER NOT NULL CHECK (bucket_id BETWEEN 0 AND 255),
@@ -708,7 +708,7 @@ CREATE TABLE IF NOT EXISTS snapshot_buckets (
   PRIMARY KEY (tenant_id, bucket_id)
 );
 
--- 15. Versioned snapshot checkpoints (O(1) live root read + historical replay)
+-- 13. Versioned snapshot checkpoints (O(1) live root read + historical replay)
 CREATE TABLE IF NOT EXISTS snapshot_log (
   tenant_id TEXT NOT NULL,
   snapshot_seq INTEGER NOT NULL,
@@ -722,7 +722,7 @@ CREATE TABLE IF NOT EXISTS snapshot_log (
 CREATE INDEX IF NOT EXISTS idx_snapshot_log_tenant_recorded
   ON snapshot_log (tenant_id, recorded_at DESC, snapshot_seq DESC);
 
--- 16. Action-time precondition commit ledger (ADR 0003)
+-- 14. Action-time precondition commit ledger (ADR 0003)
 CREATE TABLE IF NOT EXISTS action_commits (
   tenant_id TEXT NOT NULL,
   receipt_id TEXT NOT NULL,
@@ -758,7 +758,7 @@ CREATE INDEX IF NOT EXISTS idx_action_commits_prepared
 CREATE INDEX IF NOT EXISTS idx_action_commits_supersedes
   ON action_commits (tenant_id, supersedes_receipt_id);
 
--- 17. Durable prepared-action ledger for atomic idempotent commits & reconciliation
+-- 15. Durable prepared-action ledger for atomic idempotent commits & reconciliation
 CREATE TABLE IF NOT EXISTS prepared_actions (
   tenant_id TEXT NOT NULL,
   prepared_action_id TEXT NOT NULL,
@@ -791,7 +791,7 @@ CREATE TABLE IF NOT EXISTS prepared_actions (
 CREATE INDEX IF NOT EXISTS idx_prepared_actions_tenant_subject
   ON prepared_actions (tenant_id, delegated_subject_id);
 
--- 18. Task-scoped agent write sessions (ADR 0003)
+-- 16. Task-scoped agent write sessions (ADR 0003)
 CREATE TABLE IF NOT EXISTS agent_tasks (
   tenant_id TEXT NOT NULL,
   task_id TEXT NOT NULL,
@@ -805,7 +805,7 @@ CREATE TABLE IF NOT EXISTS agent_tasks (
   PRIMARY KEY (tenant_id, task_id)
 );
 
--- 19. Task-scoped proposed writes awaiting re-validated merge (ADR 0003)
+-- 17. Task-scoped proposed writes awaiting re-validated merge (ADR 0003)
 CREATE TABLE IF NOT EXISTS task_proposals (
   tenant_id TEXT NOT NULL,
   proposal_id TEXT NOT NULL,

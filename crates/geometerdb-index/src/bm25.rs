@@ -315,6 +315,18 @@ impl Bm25Index {
         purged
     }
 
+    /// Count all live indexed BM25 documents belonging to `(tenant_id, subject_id)` by scanning
+    /// document metadata directly (sound even when `subject_id` never appears in document text).
+    pub fn count_docs_for_subject(&self, tenant_id: &str, subject_id: &str) -> u64 {
+        let Some(t) = self.tenants.get(tenant_id) else {
+            return 0;
+        };
+        t.docs
+            .values()
+            .filter(|doc| doc.meta.subject_id.as_deref() == Some(subject_id))
+            .count() as u64
+    }
+
     /// Search within `tenant_id` using Okapi BM25 (`k1 = 1.2`, `b = 0.75`), enforcing
     /// immediate [`ErasedSubjects`] zero-recall masking with deterministic tie-breaking.
     pub fn search(

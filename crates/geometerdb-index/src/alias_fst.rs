@@ -29,6 +29,13 @@ pub const ALIAS_FST_MAGIC: &[u8; 8] = b"GMFST001";
 /// Binary codec version for `AliasFst`.
 pub const ALIAS_FST_VERSION: u32 = 1;
 
+/// Minimum encoded byte length of an `AliasFst` image: 32-byte fixed header + 4-byte CRC-32.
+const MIN_HEADER_CRC_BYTES: usize = 36;
+/// Minimum encoded byte length per state: 1-byte flags + 4-byte `edge_len`.
+const MIN_STATE_BYTES: usize = 5;
+/// Exact encoded byte length per edge: 4-byte label + 8-byte output + 4-byte target.
+const EDGE_BYTES: usize = 16;
+
 /// Typed decode error for `AliasFst::from_bytes`.
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
 pub enum AliasFstError {
@@ -377,7 +384,7 @@ impl AliasFst {
 
     /// Deserialize and integrity-check an `AliasFst` from bytes produced by [`AliasFst::to_bytes`].
     pub fn from_bytes(data: &[u8]) -> Result<Self, AliasFstError> {
-        if data.len() < 36 {
+        if data.len() < MIN_HEADER_CRC_BYTES {
             return Err(AliasFstError::Truncated);
         }
         if &data[0..8] != ALIAS_FST_MAGIC {
@@ -410,6 +417,19 @@ impl AliasFst {
             return Err(AliasFstError::InvalidTopology(
                 "root state out of bounds".to_string(),
             ));
+        }
+
+        // Guard against allocation bombs from crafted headers before `Vec::with_capacity`.
+        let remaining = body.len().saturating_sub(cursor);
+        if num_states > remaining / MIN_STATE_BYTES || num_edges > remaining / EDGE_BYTES {
+            return Err(AliasFstError::Truncated);
+        }
+        let min_payload_bytes = num_states
+            .checked_mul(MIN_STATE_BYTES)
+            .and_then(|s| num_edges.checked_mul(EDGE_BYTES).and_then(|e| s.checked_add(e)))
+            .ok_or(AliasFstError::Truncated)?;
+        if min_payload_bytes > remaining {
+            return Err(AliasFstError::Truncated);
         }
 
         let mut states = Vec::with_capacity(num_states);

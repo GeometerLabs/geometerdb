@@ -6,33 +6,30 @@
 
 use std::collections::BTreeMap;
 
-use ed25519_dalek::SigningKey;
 use geo_contracts::{
     Access, Alternative, AlternativeKind, Boundary, FaultClass, Id, Observation, OperationRef,
     Phase, Value as GeoValue,
 };
-use geometerdb_core::acl::{
-    BranchGrant, GrantEffect, PrincipalContext, PrincipalGrant, Role, Sensitivity,
-};
+use geometerdb_core::acl::{PrincipalContext, Role, Sensitivity};
 use geometerdb_core::action::{
     ActionOutcome, ConditionalWriteSupport, ExternalOutcome, ReconciliationResolution,
     RequiredEvidence, ValidityScope,
 };
 use geometerdb_core::authority::AuthorityTier;
-use geometerdb_core::bitemporal::INFINITY_TS;
 use geometerdb_core::epistemic::EpistemicPlane;
-use geometerdb_core::jcs::to_jcs_bytes;
-use geometerdb_core::snapshot::compute_fact_digest;
-use geometerdb_core::taxonomy::{PrefixCode, TaxonomyNodeInput, TaxonomySkeleton};
+use geometerdb_core::taxonomy::PrefixCode;
 use geometerdb_query::{
     ActionCommitRequest, ActionPrepRequest, ActionPrepResponse, ActionReconcileRequest, GeometerDb,
     RecallRequest,
 };
-use geometerdb_sql::{StoredEntity, StoredEpisode, StoredFact, StoredTaxonomy};
+use geometerdb_sql::StoredFact;
 use geometerdb_verify::{verify_action_receipt_with_context_json, VerifyStatus};
 use serde_json::{json, Value};
-use sha2::{Digest, Sha256};
 
+use crate::helpers::{
+    delegated_india_ctx, fresh_signing_key, make_fact, seed_entities, seed_india_billing_taxonomy,
+    seed_plain_episode, single_branch_ctx,
+};
 use crate::protocol::{cid, fp_exact, Scenario, StepObservation, StepOutcome};
 
 pub const ACTION_TENANT_ID: &str = "tenant_explore_billing";
@@ -182,20 +179,6 @@ impl ActionScenario {
         }
     }
 
-    fn fresh_signing_key(generation: u64) -> SigningKey {
-        let mut h = Sha256::new();
-        h.update(b"geometerdb-explore-action-signing-key/v1\0");
-        h.update(generation.to_be_bytes());
-        let seed: [u8; 32] = h.finalize().into();
-        SigningKey::from_bytes(&seed)
-    }
-
-    fn sha256_hex(bytes: &[u8]) -> String {
-        let mut h = Sha256::new();
-        h.update(bytes);
-        hex::encode(h.finalize().as_slice())
-    }
-
     fn db(&self) -> &GeometerDb {
         self.db.as_ref().expect("scenario reset before step")
     }
@@ -206,69 +189,37 @@ impl ActionScenario {
     }
 
     fn agent_ctx(&self, agent_id: &str) -> PrincipalContext {
-        let agent = PrincipalGrant {
-            principal_id: agent_id.into(),
-            tenant_id: ACTION_TENANT_ID.into(),
-            roles: vec![Role::AgentRuntime],
-            branch_grants: vec![BranchGrant {
-                rule_id: format!("allow_india_{agent_id}"),
-                prefix: self.india_prefix.clone(),
-                branch_label: "India Retail".into(),
-                effect: GrantEffect::Allow,
-                max_sensitivity: Sensitivity::Confidential,
-                operations: vec![],
-            }],
-            allowed_planes: vec![
+        delegated_india_ctx(
+            ACTION_TENANT_ID,
+            agent_id,
+            "customer_418",
+            &self.india_prefix,
+            vec![
                 EpistemicPlane::World,
                 EpistemicPlane::Observation,
                 EpistemicPlane::Opinion,
             ],
-            allowed_blocks: vec!["active_policy".into()],
-            max_sensitivity: Sensitivity::Confidential,
-            subject_scope: None,
-        };
-        let customer = PrincipalGrant {
-            principal_id: "customer_418".into(),
-            tenant_id: ACTION_TENANT_ID.into(),
-            roles: vec![Role::Viewer, Role::AgentRuntime],
-            branch_grants: vec![BranchGrant {
-                rule_id: "allow_india_c418".into(),
-                prefix: self.india_prefix.clone(),
-                branch_label: "India Retail".into(),
-                effect: GrantEffect::Allow,
-                max_sensitivity: Sensitivity::CustomerVisible,
-                operations: vec![],
-            }],
-            allowed_planes: vec![EpistemicPlane::World, EpistemicPlane::Observation],
-            allowed_blocks: vec!["active_policy".into()],
-            max_sensitivity: Sensitivity::CustomerVisible,
-            subject_scope: Some("customer_418".into()),
-        };
-        PrincipalContext::delegated(agent, customer)
+            vec![EpistemicPlane::World, EpistemicPlane::Observation],
+            vec!["active_policy".into()],
+        )
     }
 
     fn audit_ctx(&self) -> PrincipalContext {
-        PrincipalContext::single(PrincipalGrant {
-            principal_id: "auditor_1".into(),
-            tenant_id: ACTION_TENANT_ID.into(),
-            roles: vec![Role::Viewer],
-            branch_grants: vec![BranchGrant {
-                rule_id: "allow_audit".into(),
-                prefix: self.india_prefix.clone(),
-                branch_label: "India Retail".into(),
-                effect: GrantEffect::Allow,
-                max_sensitivity: Sensitivity::CustomerVisible,
-                operations: vec![],
-            }],
-            allowed_planes: vec![EpistemicPlane::World],
-            allowed_blocks: vec!["active_policy".into()],
-            max_sensitivity: Sensitivity::CustomerVisible,
-            subject_scope: None,
-        })
+        single_branch_ctx(
+            ACTION_TENANT_ID,
+            "auditor_1",
+            vec![Role::Viewer],
+            "allow_audit",
+            self.india_prefix.clone(),
+            "India Retail",
+            Sensitivity::CustomerVisible,
+            vec![EpistemicPlane::World],
+            vec!["active_policy".into()],
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn make_fact(
+    fn make_world_fact(
         hmac_salt: &[u8; 32],
         fact_id: &str,
         entity_id: &str,
@@ -280,45 +231,23 @@ impl ActionScenario {
         valid_from: i64,
         recorded_at: i64,
     ) -> StoredFact {
-        let canonical = to_jcs_bytes(&value).expect("JCS value");
-        let fact_digest = compute_fact_digest(
+        make_fact(
+            ACTION_TENANT_ID,
             hmac_salt,
             fact_id,
             EpistemicPlane::World,
+            entity_id,
             predicate,
+            value,
             AuthorityTier::Supplied,
+            Sensitivity::CustomerVisible,
             subject_id,
-            &canonical,
-            valid_from,
-            INFINITY_TS,
-            &[episode_sha256.to_string()],
-        );
-        StoredFact {
-            tenant_id: ACTION_TENANT_ID.into(),
-            fact_id: fact_id.into(),
-            plane: EpistemicPlane::World,
-            entity_id: entity_id.into(),
-            predicate: predicate.into(),
-            value_json: Some(value),
-            value_cipher: None,
-            authority_tier: AuthorityTier::Supplied,
-            sensitivity: Sensitivity::CustomerVisible,
-            subject_id: subject_id.map(str::to_string),
             branch_prefix_hex,
-            episode_id: Some("ep_billing_seed".into()),
-            episode_sha256: Some(episode_sha256.to_string()),
-            span_start: Some(0),
-            span_end: Some(64),
-            extractor_id: Some("erp_sync".into()),
-            confidence: 1.0,
+            "ep_billing_seed",
+            episode_sha256,
             valid_from,
-            valid_to: INFINITY_TS,
             recorded_at,
-            superseded_at: INFINITY_TS,
-            fact_digest,
-            erased: false,
-            search_text: None,
-        }
+        )
     }
 
     fn exec_prepare(&mut self, agent_id: &str) -> StepOutcome {
@@ -701,7 +630,7 @@ impl ActionScenario {
             .store()
             .supersede_fact(ACTION_TENANT_ID, "fact_policy_cap_v1", now)
             .expect("supersede policy v1");
-        let v2 = Self::make_fact(
+        let v2 = Self::make_world_fact(
             &hmac_salt,
             "fact_policy_cap_v2",
             "policy_india_credit",
@@ -798,88 +727,38 @@ impl Scenario for ActionScenario {
     }
 
     fn reset(&mut self, generation: u64) -> Result<(), String> {
-        let sk = Self::fresh_signing_key(generation);
+        let sk = fresh_signing_key(b"geometerdb-explore-action-signing-key/v1\0", generation);
         let db = GeometerDb::open_in_memory(sk).map_err(|e| e.to_string())?;
         let pk_hex = db.verifying_key_hex();
         let hmac_salt = db.tenant_hmac_salt(ACTION_TENANT_ID);
 
-        let skeleton = TaxonomySkeleton::compile(vec![
-            TaxonomyNodeInput {
-                node_uuid: "org".into(),
-                label: "Org".into(),
-                parent_uuid: None,
-                secondary_parents: vec![],
-                rules: BTreeMap::new(),
-            },
-            TaxonomyNodeInput {
-                node_uuid: "india_retail".into(),
-                label: "India Retail".into(),
-                parent_uuid: Some("org".into()),
-                secondary_parents: vec![],
-                rules: BTreeMap::new(),
-            },
-            TaxonomyNodeInput {
-                node_uuid: "india_retail_billing".into(),
-                label: "Billing".into(),
-                parent_uuid: Some("india_retail".into()),
-                secondary_parents: vec![],
-                rules: BTreeMap::new(),
-            },
-        ])
-        .map_err(|e| e.to_string())?;
-
-        let india_prefix = skeleton.get("india_retail").unwrap().prefix.clone();
-        let billing_prefix = skeleton.get("india_retail_billing").unwrap().prefix.clone();
-
-        db.store()
-            .save_taxonomy(&StoredTaxonomy {
-                tenant_id: ACTION_TENANT_ID.into(),
-                taxonomy_snapshot_id: skeleton.taxonomy_snapshot_id.clone(),
-                skeleton_json: serde_json::to_string(&skeleton).map_err(|e| e.to_string())?,
-                node_count: skeleton.nodes().len(),
-                created_at: BASE_TS,
-            })
-            .map_err(|e| e.to_string())?;
+        let (india_prefix, billing_prefix) =
+            seed_india_billing_taxonomy(&db, ACTION_TENANT_ID, BASE_TS)?;
 
         let ep_text = "ERP Billing Seed: cap 5000 INR, customer_418 remaining 5000 INR";
-        let ep_sha = Self::sha256_hex(ep_text.as_bytes());
-        db.store()
-            .insert_episode(&StoredEpisode {
-                tenant_id: ACTION_TENANT_ID.into(),
-                episode_id: "ep_billing_seed".into(),
-                episode_sha256: ep_sha.clone(),
-                source_uri: "erp://billing/seed".into(),
-                content_type: "text/plain".into(),
-                content_text: Some(ep_text.into()),
-                content_cipher: None,
-                subject_ids: vec!["customer_418".into()],
-                branch_prefix_hex: Some(india_prefix.to_hex()),
-                sensitivity: Sensitivity::CustomerVisible,
-                recorded_at: BASE_TS,
-                erased: false,
-            })
-            .map_err(|e| e.to_string())?;
+        let ep_sha = seed_plain_episode(
+            &db,
+            ACTION_TENANT_ID,
+            "ep_billing_seed",
+            "erp://billing/seed",
+            ep_text,
+            vec!["customer_418".into()],
+            &india_prefix,
+            BASE_TS,
+        )?;
 
-        for (eid, name, prefix, kind) in [
-            ("policy_india_credit", "India Credit Policy", india_prefix.to_hex(), "policy"),
-            ("customer_418", "Customer 418", billing_prefix.to_hex(), "customer"),
-            ("audit_unrelated", "Audit Heartbeat", india_prefix.to_hex(), "audit"),
-        ] {
-            db.store()
-                .upsert_entity(&StoredEntity {
-                    tenant_id: ACTION_TENANT_ID.into(),
-                    entity_id: eid.into(),
-                    canonical_name: name.into(),
-                    aliases: vec![],
-                    taxonomy_node_uuid: None,
-                    branch_prefix_hex: Some(prefix),
-                    entity_kind: kind.into(),
-                    created_at: BASE_TS,
-                })
-                .map_err(|e| e.to_string())?;
-        }
+        seed_entities(
+            &db,
+            ACTION_TENANT_ID,
+            BASE_TS,
+            &[
+                ("policy_india_credit", "India Credit Policy", india_prefix.to_hex(), "policy"),
+                ("customer_418", "Customer 418", billing_prefix.to_hex(), "customer"),
+                ("audit_unrelated", "Audit Heartbeat", india_prefix.to_hex(), "audit"),
+            ],
+        )?;
 
-        let policy_v1 = Self::make_fact(
+        let policy_v1 = Self::make_world_fact(
             &hmac_salt,
             "fact_policy_cap_v1",
             "policy_india_credit",
@@ -891,7 +770,7 @@ impl Scenario for ActionScenario {
             BASE_TS,
             BASE_TS,
         );
-        let balance_v1 = Self::make_fact(
+        let balance_v1 = Self::make_world_fact(
             &hmac_salt,
             "fact_c418_bal_v1",
             "customer_418",
@@ -903,7 +782,7 @@ impl Scenario for ActionScenario {
             BASE_TS,
             BASE_TS,
         );
-        let audit_fact = Self::make_fact(
+        let audit_fact = Self::make_world_fact(
             &hmac_salt,
             "fact_audit_heartbeat",
             "audit_unrelated",

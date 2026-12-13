@@ -6,7 +6,7 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 
 use ed25519_dalek::SigningKey;
-use geometerdb_core::acl::{evaluate_acl, AclTarget, Operation, PrincipalContext, Sensitivity};
+use geometerdb_core::acl::{evaluate_acl_ref, AclTargetRef, Operation, PrincipalContext, Sensitivity};
 use geometerdb_core::epistemic::EpistemicPlane;
 use geometerdb_core::ppr::{run_ppr, CsrGraph, PprConfig};
 use geometerdb_core::receipt::{
@@ -16,7 +16,7 @@ use geometerdb_core::receipt::{
 use geometerdb_core::snapshot::hmac_subject_digest;
 use geometerdb_core::taxonomy::PrefixCode;
 use geometerdb_index::MultiTenantIndex;
-use geometerdb_sql::{FactQueryFilter, GeometerSqlStore, StoredEdge};
+use geometerdb_sql::{FactQueryFilter, GeometerSqlStore, StoreError, StoredEdge};
 use parking_lot::Mutex;
 use uuid::Uuid;
 
@@ -31,7 +31,8 @@ pub const ERASURE_PROBE_RESIDUAL_PAYLOAD_COUNT_ZERO: &str = "residual_payload_co
 ///
 /// - **Stage 1 (< 10 ms synchronous barrier):** Destroys `K_subject` in `subject_keys` and marks
 ///   `subject_id` erased in [`geometerdb_index::ErasedSubjects`].
-/// - **Stage 2:** Purges SQL records (facts, edges, experience, episodes), purges BM25 postings
+/// - **Stage 2:** Snapshots `subject_entity_ids` before purging SQL records (facts, edges,
+///   experience, episodes, task proposals, quarantine, prepared actions), purges BM25 postings
 ///   and documents via [`MultiTenantIndex::purge_subject`], runs the 3-path zero-recall probe
 ///   (`SQL`, `BM25`, `PPR`), and emits a hash-chained, Ed25519-signed zero-PII [`ErasureReceipt`].
 #[allow(clippy::too_many_arguments)]
@@ -50,14 +51,15 @@ pub fn forget_subject(
     sealed_attestation_digest: Option<String>,
 ) -> Result<ErasureReceipt, QueryError> {
     let tenant_id = principal.effective.tenant_id.clone();
-    let dec = evaluate_acl(
+    let root = PrefixCode::root();
+    let dec = evaluate_acl_ref(
         principal,
-        &AclTarget {
-            tenant_id: tenant_id.clone(),
-            branch_prefix: Some(PrefixCode::root()),
+        &AclTargetRef {
+            tenant_id: &tenant_id,
+            branch_prefix: Some(&root),
             sensitivity: Sensitivity::RestrictedPii,
             plane: EpistemicPlane::World,
-            subject_id: Some(subject_id.to_string()),
+            subject_id: Some(subject_id),
             operation: Operation::ForgetSubject,
         },
     );
@@ -73,6 +75,10 @@ pub fn forget_subject(
         .destroy_subject_key(&tenant_id, subject_id, now)?
         .unwrap_or(0);
     index.erased_subjects().mark_erased(&tenant_id, subject_id);
+
+    // Snapshot subject-owned entity IDs BEFORE Stage-2 SQL purge so the post-purge PPR probe
+    // actually verifies zero graph reachability for those entities!
+    let subject_entity_ids = snapshot_subject_entity_ids(sql, &tenant_id, subject_id, now)?;
 
     // ---- Stage 2: SQL purge + in-memory BM25 purge ----
     let _purged_sql = sql.purge_subject_records(&tenant_id, subject_id)?;
@@ -98,12 +104,12 @@ pub fn forget_subject(
         )));
     }
 
-    // ---- 3-path zero-recall probe (SQL + 7-table residuals, BM25, PPR) ----
-    let probe_sql_hits = probe_sql_subject_hits(sql, &tenant_id, subject_id, now)?
-        .saturating_add(residuals.total());
+    // ---- 3-path zero-recall probe (SQL 7-table COUNT(*), BM25 metadata scan, post-purge PPR) ----
+    let probe_sql_hits = probe_sql_subject_hits(sql, &tenant_id, subject_id)?;
     let probe_bm25_hits = probe_bm25_subject_hits(index, &tenant_id, subject_id);
     let probe_vector_hits = 0u64;
-    let probe_ppr_hits = probe_ppr_subject_hits(sql, index, &tenant_id, subject_id, now)?;
+    let probe_ppr_hits =
+        probe_ppr_subject_hits(sql, index, &tenant_id, &subject_entity_ids, now)?;
 
     // ---- Build & sign zero-PII ErasureReceipt chained in audit_chain ----
     let subject_digest_hmac = hmac_subject_digest(tenant_hmac_salt, subject_id);
@@ -145,65 +151,19 @@ pub fn forget_subject(
     Ok(receipt)
 }
 
-fn probe_sql_subject_hits(
+/// Snapshot entity IDs belonging exclusively to `subject_id` BEFORE Stage-2 SQL purge.
+///
+/// - Any entity carrying live facts for `subject_id` (and no live facts for another subject or
+///   global policy) is owned by `subject_id`.
+/// - Any entity referenced solely by `subject_id`'s associative edges is included only if it does
+///   not also belong to non-subject/other-subject live facts or edges (so shared policy/hub nodes
+///   are not misclassified as subject-private entities).
+pub fn snapshot_subject_entity_ids(
     sql: &dyn GeometerSqlStore,
     tenant_id: &str,
     subject_id: &str,
     as_of: i64,
-) -> Result<u64, QueryError> {
-    let mut hits = 0u64;
-    let facts = sql.query_facts(
-        tenant_id,
-        &FactQueryFilter {
-            as_of,
-            recorded_as_of: None,
-            planes: None,
-            min_authority: None,
-            entity_id: None,
-            predicate: None,
-            subject_id: Some(subject_id.to_string()),
-            branch_prefix_hex: None,
-            limit: None,
-        },
-    )?;
-    hits += facts.iter().filter(|f| !f.erased).count() as u64;
-
-    let episodes = sql.list_episodes(tenant_id)?;
-    hits += episodes
-        .iter()
-        .filter(|e| !e.erased && e.subject_ids.iter().any(|s| s == subject_id))
-        .count() as u64;
-
-    let experiences = sql.list_experience(tenant_id, None, 10_000)?;
-    hits += experiences
-        .iter()
-        .filter(|e| !e.erased && e.subject_id.as_deref() == Some(subject_id))
-        .count() as u64;
-
-    let edges = sql.list_edges(tenant_id, as_of, None)?;
-    hits += edges
-        .iter()
-        .filter(|e| !e.erased && e.subject_id.as_deref() == Some(subject_id))
-        .count() as u64;
-
-    Ok(hits)
-}
-
-fn probe_bm25_subject_hits(index: &MultiTenantIndex, tenant_id: &str, subject_id: &str) -> u64 {
-    let hits = index.query_bm25_filtered(tenant_id, subject_id, 100, |meta| {
-        meta.subject_id.as_deref() == Some(subject_id)
-    });
-    hits.len() as u64
-}
-
-fn probe_ppr_subject_hits(
-    sql: &dyn GeometerSqlStore,
-    index: &MultiTenantIndex,
-    tenant_id: &str,
-    subject_id: &str,
-    as_of: i64,
-) -> Result<u64, QueryError> {
-    let erased = index.erased_subjects().erased_for_tenant(tenant_id);
+) -> Result<HashSet<String>, StoreError> {
     let subject_facts = sql.query_facts(
         tenant_id,
         &FactQueryFilter {
@@ -213,21 +173,90 @@ fn probe_ppr_subject_hits(
     )?;
     let edges = sql.list_edges(tenant_id, as_of, None)?;
 
-    let mut subject_entities: HashSet<String> = HashSet::new();
+    let mut fact_entities: HashSet<String> = HashSet::new();
     for f in &subject_facts {
         if !f.erased {
-            subject_entities.insert(f.entity_id.clone());
+            fact_entities.insert(f.entity_id.clone());
         }
     }
+
+    let mut edge_only_entities: HashSet<String> = HashSet::new();
+    let mut shared_edge_entities: HashSet<&str> = HashSet::new();
     for e in &edges {
-        if !e.erased && e.subject_id.as_deref() == Some(subject_id) {
-            subject_entities.insert(e.src_entity_id.clone());
-            subject_entities.insert(e.dst_entity_id.clone());
+        if e.erased {
+            continue;
+        }
+        if e.subject_id.as_deref() == Some(subject_id) {
+            if !fact_entities.contains(&e.src_entity_id) {
+                edge_only_entities.insert(e.src_entity_id.clone());
+            }
+            if !fact_entities.contains(&e.dst_entity_id) {
+                edge_only_entities.insert(e.dst_entity_id.clone());
+            }
+        } else {
+            shared_edge_entities.insert(e.src_entity_id.as_str());
+            shared_edge_entities.insert(e.dst_entity_id.as_str());
         }
     }
-    if subject_entities.is_empty() {
+
+    if fact_entities.is_empty() && edge_only_entities.is_empty() {
+        return Ok(HashSet::new());
+    }
+
+    // Exclude entities that carry live facts belonging to other subjects or global policies.
+    let live_facts = sql.query_facts(tenant_id, &FactQueryFilter::live(as_of))?;
+    let mut shared_fact_entities: HashSet<&str> = HashSet::new();
+    for f in &live_facts {
+        if !f.erased && f.subject_id.as_deref() != Some(subject_id) {
+            shared_fact_entities.insert(f.entity_id.as_str());
+        }
+    }
+
+    fact_entities.retain(|eid| !shared_fact_entities.contains(eid.as_str()));
+    edge_only_entities.retain(|eid| {
+        !shared_fact_entities.contains(eid.as_str())
+            && !shared_edge_entities.contains(eid.as_str())
+    });
+
+    fact_entities.extend(edge_only_entities);
+    Ok(fact_entities)
+}
+
+/// Indexed SQL `COUNT(*)` residual payload probe across all 7 subject-bearing tables (no row cap).
+pub fn probe_sql_subject_hits(
+    sql: &dyn GeometerSqlStore,
+    tenant_id: &str,
+    subject_id: &str,
+) -> Result<u64, StoreError> {
+    Ok(sql
+        .count_subject_residual_payloads(tenant_id, subject_id)?
+        .total())
+}
+
+/// Direct BM25 metadata scan verifying zero live indexed documents remain for `(tenant_id, subject_id)`.
+pub fn probe_bm25_subject_hits(
+    index: &MultiTenantIndex,
+    tenant_id: &str,
+    subject_id: &str,
+) -> u64 {
+    index.count_bm25_docs_for_subject(tenant_id, subject_id)
+}
+
+/// Post-purge PPR zero-recall probe verifying that none of the pre-purge `subject_entity_ids`
+/// receive positive PPR mass over the surviving active associative graph.
+pub fn probe_ppr_subject_hits(
+    sql: &dyn GeometerSqlStore,
+    index: &MultiTenantIndex,
+    tenant_id: &str,
+    subject_entity_ids: &HashSet<String>,
+    as_of: i64,
+) -> Result<u64, StoreError> {
+    if subject_entity_ids.is_empty() {
         return Ok(0);
     }
+
+    let erased = index.erased_subjects().erased_for_tenant(tenant_id);
+    let edges = sql.list_edges(tenant_id, as_of, None)?;
 
     let active_edges: Vec<&StoredEdge> = edges
         .iter()
@@ -236,12 +265,12 @@ fn probe_ppr_subject_hits(
                 && !e
                     .subject_id
                     .as_deref()
-                    .is_some_and(|s| erased.contains(s) || s == subject_id)
+                    .is_some_and(|s| erased.contains(s))
         })
         .collect();
 
     if active_edges.is_empty() {
-        return Ok(subject_entities.len() as u64);
+        return Ok(0);
     }
 
     let mut node_set: BTreeSet<String> = BTreeSet::new();
@@ -272,7 +301,7 @@ fn probe_ppr_subject_hits(
     let ppr_leaks = res
         .scores
         .iter()
-        .filter(|s| subject_entities.contains(&s.node_id))
+        .filter(|s| s.score > 0.0 && subject_entity_ids.contains(&s.node_id))
         .count() as u64;
     Ok(ppr_leaks)
 }

@@ -7,13 +7,13 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use ed25519_dalek::SigningKey;
 use geometerdb_core::acl::{
-    evaluate_acl, AclTarget, GrantEffect, Operation, PrincipalContext, Sensitivity,
+    evaluate_acl_ref, AclTargetRef, GrantEffect, Operation, PrincipalContext, Sensitivity,
 };
 use geometerdb_core::authority::AuthorityTier;
 use geometerdb_core::bitemporal::{is_visible, TemporalQuery};
 use geometerdb_core::epistemic::EpistemicPlane;
 use geometerdb_core::guard::{
-    filter_read_candidate, ReadCandidate, ReadDisposition, ReadGuardRequest,
+    filter_read_candidate_ref, ReadCandidateRef, ReadDisposition, ReadGuardRequest,
 };
 use geometerdb_core::incremental_snapshot::SnapshotAccumulator;
 use geometerdb_core::jcs::to_jcs_bytes;
@@ -443,7 +443,7 @@ pub(crate) fn compute_snapshot_root_from_facts(
 ///
 /// Returns `Ok(None)` when unscoped, `Ok(Some(subject))` when scoped to a single subject,
 /// or `Err(())` when caller and delegated scopes conflict (fail-closed -> empty result).
-fn resolve_effective_subject_scope(
+pub fn resolve_effective_subject_scope(
     principal: &PrincipalContext,
     req_subject_id: Option<&str>,
 ) -> Result<Option<String>, ()> {
@@ -462,7 +462,7 @@ fn resolve_effective_subject_scope(
 /// the principal's `Allow` branch grants for `Operation::ReadFact` with the optional request branch.
 ///
 /// Returns `None` when the intersection is empty (fail-closed: zero facts can be authorized).
-fn compute_scoped_branch_ranges(
+pub fn compute_scoped_branch_ranges(
     principal: &PrincipalContext,
     branch_filter: Option<&(PrefixCode, usize)>,
 ) -> Option<(Vec<(String, String)>, bool)> {
@@ -561,11 +561,11 @@ fn is_entity_record_authorized(
     if !branch_matches(branch_filter, max_depth_delta, ent_prefix.as_ref()) {
         return false;
     }
-    evaluate_acl(
+    evaluate_acl_ref(
         principal,
-        &AclTarget {
-            tenant_id: tenant_id.to_string(),
-            branch_prefix: ent_prefix,
+        &AclTargetRef {
+            tenant_id,
+            branch_prefix: ent_prefix.as_ref(),
             sensitivity: Sensitivity::Public,
             plane: probe_plane,
             subject_id: None,
@@ -723,18 +723,18 @@ pub fn recall(
                 continue;
             }
 
-            let cand = ReadCandidate {
-                fact_id: fact.fact_id.clone(),
-                tenant_id: fact.tenant_id.clone(),
+            let cand = ReadCandidateRef {
+                fact_id: &fact.fact_id,
+                tenant_id: &fact.tenant_id,
                 plane: fact.plane,
                 authority: fact.authority_tier,
-                branch_prefix: cand_prefix,
+                branch_prefix: cand_prefix.as_ref(),
                 sensitivity: fact.sensitivity,
-                subject_id: fact.subject_id.clone(),
+                subject_id: fact.subject_id.as_deref(),
                 window: fact.bitemporal_window(),
             };
 
-            match filter_read_candidate(&read_guard_req, &cand) {
+            match filter_read_candidate_ref(&read_guard_req, &cand) {
                 ReadDisposition::AllowVerified => {
                     entities_with_eligible_facts.insert(fact.entity_id.clone());
                     verified_facts.insert(fact.fact_id.clone(), fact.clone());
@@ -871,18 +871,18 @@ pub fn recall(
                 ) {
                     continue;
                 }
-                let edge_cand = ReadCandidate {
-                    fact_id: edge.edge_id.clone(),
-                    tenant_id: edge.tenant_id.clone(),
+                let edge_cand = ReadCandidateRef {
+                    fact_id: &edge.edge_id,
+                    tenant_id: &edge.tenant_id,
                     plane: edge.plane,
                     authority: edge.authority_tier,
-                    branch_prefix: edge_prefix,
+                    branch_prefix: edge_prefix.as_ref(),
                     sensitivity: edge.sensitivity,
-                    subject_id: edge.subject_id.clone(),
+                    subject_id: edge.subject_id.as_deref(),
                     window: edge.bitemporal_window(),
                 };
                 if matches!(
-                    filter_read_candidate(&read_guard_req, &edge_cand),
+                    filter_read_candidate_ref(&read_guard_req, &edge_cand),
                     ReadDisposition::Exclude { .. }
                 ) {
                     continue;
@@ -1054,18 +1054,18 @@ pub fn recall_full_scan_reference(
                 continue;
             }
 
-            let cand = ReadCandidate {
-                fact_id: fact.fact_id.clone(),
-                tenant_id: fact.tenant_id.clone(),
+            let cand = ReadCandidateRef {
+                fact_id: &fact.fact_id,
+                tenant_id: &fact.tenant_id,
                 plane: fact.plane,
                 authority: fact.authority_tier,
-                branch_prefix: cand_prefix,
+                branch_prefix: cand_prefix.as_ref(),
                 sensitivity: fact.sensitivity,
-                subject_id: fact.subject_id.clone(),
+                subject_id: fact.subject_id.as_deref(),
                 window: fact.bitemporal_window(),
             };
 
-            match filter_read_candidate(&read_guard_req, &cand) {
+            match filter_read_candidate_ref(&read_guard_req, &cand) {
                 ReadDisposition::AllowVerified => {
                     entities_with_eligible_facts.insert(fact.entity_id.clone());
                     verified_facts.insert(fact.fact_id.clone(), fact.clone());
@@ -1169,18 +1169,18 @@ pub fn recall_full_scan_reference(
         ) {
             continue;
         }
-        let edge_cand = ReadCandidate {
-            fact_id: edge.edge_id.clone(),
-            tenant_id: edge.tenant_id.clone(),
+        let edge_cand = ReadCandidateRef {
+            fact_id: &edge.edge_id,
+            tenant_id: &edge.tenant_id,
             plane: edge.plane,
             authority: edge.authority_tier,
-            branch_prefix: edge_prefix,
+            branch_prefix: edge_prefix.as_ref(),
             sensitivity: edge.sensitivity,
-            subject_id: edge.subject_id.clone(),
+            subject_id: edge.subject_id.as_deref(),
             window: edge.bitemporal_window(),
         };
         if matches!(
-            filter_read_candidate(&read_guard_req, &edge_cand),
+            filter_read_candidate_ref(&read_guard_req, &edge_cand),
             ReadDisposition::Exclude { .. }
         ) {
             continue;

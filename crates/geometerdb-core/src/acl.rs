@@ -381,6 +381,31 @@ pub struct AclTarget {
     pub operation: Operation,
 }
 
+/// Zero-allocation borrowed access control evaluation target for hot-path read/write loops.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AclTargetRef<'a> {
+    pub tenant_id: &'a str,
+    pub branch_prefix: Option<&'a PrefixCode>,
+    pub sensitivity: Sensitivity,
+    pub plane: EpistemicPlane,
+    pub subject_id: Option<&'a str>,
+    pub operation: Operation,
+}
+
+impl AclTarget {
+    /// Borrow this owned target as an [`AclTargetRef`] without allocating.
+    pub fn as_ref(&self) -> AclTargetRef<'_> {
+        AclTargetRef {
+            tenant_id: &self.tenant_id,
+            branch_prefix: self.branch_prefix.as_ref(),
+            sensitivity: self.sensitivity,
+            plane: self.plane,
+            subject_id: self.subject_id.as_deref(),
+            operation: self.operation,
+        }
+    }
+}
+
 /// Deterministic access control decision with rule/branch provenance.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AclDecision {
@@ -423,11 +448,20 @@ impl AclDecision {
     }
 }
 
-/// Pure deterministic ACL evaluator enforcing:
+#[inline]
+fn branch_grant_precedes(cand: &BranchGrant, current: &BranchGrant) -> bool {
+    cand.prefix
+        .depth()
+        .cmp(&current.prefix.depth())
+        .then_with(|| current.rule_id.cmp(&cand.rule_id))
+        .is_gt()
+}
+
+/// Zero-allocation borrowed ACL evaluator enforcing:
 /// **Explicit Deny at any ancestor or node > Explicit/Inherited Allow > Default Deny (fail closed)**,
 /// tenant isolation, subject_scope enforcement, epistemic plane restriction, sensitivity ceiling,
 /// and role-operation capability.
-pub fn evaluate_acl(ctx: &PrincipalContext, target: &AclTarget) -> AclDecision {
+pub fn evaluate_acl_ref(ctx: &PrincipalContext, target: &AclTargetRef<'_>) -> AclDecision {
     let eff = &ctx.effective;
 
     if eff.tenant_mismatch || eff.tenant_id != target.tenant_id {
@@ -487,7 +521,8 @@ pub fn evaluate_acl(ctx: &PrincipalContext, target: &AclTarget) -> AclDecision {
         );
     }
 
-    if let (Some(ref allowed_sub), Some(ref target_sub)) = (&eff.subject_scope, &target.subject_id)
+    if let (Some(allowed_sub), Some(target_sub)) =
+        (eff.subject_scope.as_deref(), target.subject_id)
     {
         if allowed_sub != target_sub {
             return AclDecision::deny(
@@ -503,27 +538,42 @@ pub fn evaluate_acl(ctx: &PrincipalContext, target: &AclTarget) -> AclDecision {
     }
 
     let root = PrefixCode::root();
-    let target_prefix = target.branch_prefix.as_ref().unwrap_or(&root);
+    let target_prefix = target.branch_prefix.unwrap_or(&root);
 
-    // Precedence 1: Explicit Deny at ANY ancestor or exact node beats every Allow.
-    let mut matching_denies: Vec<&BranchGrant> = eff
-        .branch_grants
-        .iter()
-        .filter(|g| {
-            g.effect == GrantEffect::Deny
-                && g.prefix.is_ancestor_of(target_prefix)
-                && (g.operations.is_empty() || g.operations.contains(&target.operation))
-        })
-        .collect();
+    // Single allocation-free scan over branch_grants preserving exact deterministic precedence:
+    // Precedence 1: Explicit Deny at ANY ancestor or exact node beats every Allow (deepest, then rule_id ASC).
+    // Precedence 2: Explicit/Inherited Allow covering operation & sensitivity (deepest, then rule_id ASC).
+    let mut best_deny: Option<&BranchGrant> = None;
+    let mut best_any_allow: Option<&BranchGrant> = None;
+    let mut best_sens_allow: Option<&BranchGrant> = None;
 
-    if !matching_denies.is_empty() {
-        matching_denies.sort_by(|a, b| {
-            b.prefix
-                .depth()
-                .cmp(&a.prefix.depth())
-                .then_with(|| a.rule_id.cmp(&b.rule_id))
-        });
-        let deny_rule = matching_denies[0];
+    for g in &eff.branch_grants {
+        if !g.prefix.is_ancestor_of(target_prefix) {
+            continue;
+        }
+        if !g.operations.is_empty() && !g.operations.contains(&target.operation) {
+            continue;
+        }
+        match g.effect {
+            GrantEffect::Deny => {
+                if best_deny.map_or(true, |cur| branch_grant_precedes(g, cur)) {
+                    best_deny = Some(g);
+                }
+            }
+            GrantEffect::Allow => {
+                if best_any_allow.map_or(true, |cur| branch_grant_precedes(g, cur)) {
+                    best_any_allow = Some(g);
+                }
+                if target.sensitivity <= g.max_sensitivity
+                    && best_sens_allow.map_or(true, |cur| branch_grant_precedes(g, cur))
+                {
+                    best_sens_allow = Some(g);
+                }
+            }
+        }
+    }
+
+    if let Some(deny_rule) = best_deny {
         return AclDecision::deny(
             "explicit_branch_deny",
             Some(deny_rule.rule_id.clone()),
@@ -537,42 +587,7 @@ pub fn evaluate_acl(ctx: &PrincipalContext, target: &AclTarget) -> AclDecision {
         );
     }
 
-    // Precedence 2: Explicit / Inherited Allow covering operation & sensitivity.
-    let mut matching_allows: Vec<&BranchGrant> = eff
-        .branch_grants
-        .iter()
-        .filter(|g| {
-            g.effect == GrantEffect::Allow
-                && g.prefix.is_ancestor_of(target_prefix)
-                && (g.operations.is_empty() || g.operations.contains(&target.operation))
-        })
-        .collect();
-
-    if matching_allows.is_empty() {
-        return AclDecision::deny(
-            "default_deny_no_branch_grant",
-            None,
-            None,
-            format!(
-                "no allow grant covers target branch prefix 0x{} for {:?}",
-                target_prefix.to_hex(),
-                target.operation
-            ),
-        );
-    }
-
-    matching_allows.sort_by(|a, b| {
-        b.prefix
-            .depth()
-            .cmp(&a.prefix.depth())
-            .then_with(|| a.rule_id.cmp(&b.rule_id))
-    });
-
-    if let Some(allow_rule) = matching_allows
-        .iter()
-        .copied()
-        .find(|g| target.sensitivity <= g.max_sensitivity)
-    {
+    if let Some(allow_rule) = best_sens_allow {
         return AclDecision::allow(
             "branch_allow",
             Some(allow_rule.rule_id.clone()),
@@ -587,7 +602,19 @@ pub fn evaluate_acl(ctx: &PrincipalContext, target: &AclTarget) -> AclDecision {
         );
     }
 
-    let best = matching_allows[0];
+    let Some(best) = best_any_allow else {
+        return AclDecision::deny(
+            "default_deny_no_branch_grant",
+            None,
+            None,
+            format!(
+                "no allow grant covers target branch prefix 0x{} for {:?}",
+                target_prefix.to_hex(),
+                target.operation
+            ),
+        );
+    };
+
     AclDecision::deny(
         "branch_sensitivity_denied",
         Some(best.rule_id.clone()),
@@ -597,6 +624,14 @@ pub fn evaluate_acl(ctx: &PrincipalContext, target: &AclTarget) -> AclDecision {
             best.rule_id, best.branch_label, best.max_sensitivity, target.sensitivity
         ),
     )
+}
+
+/// Pure deterministic ACL evaluator enforcing:
+/// **Explicit Deny at any ancestor or node > Explicit/Inherited Allow > Default Deny (fail closed)**,
+/// tenant isolation, subject_scope enforcement, epistemic plane restriction, sensitivity ceiling,
+/// and role-operation capability.
+pub fn evaluate_acl(ctx: &PrincipalContext, target: &AclTarget) -> AclDecision {
+    evaluate_acl_ref(ctx, &target.as_ref())
 }
 
 /// Deterministic `acl explain` returning the exact decision plus principal/delegation/prefix trace.

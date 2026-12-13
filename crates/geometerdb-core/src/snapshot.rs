@@ -93,19 +93,21 @@ pub fn compute_memory_snapshot_id(
     }
 
     while level.len() > 1 {
-        let mut next_level = Vec::with_capacity(level.len().div_ceil(2));
-        let mut i = 0usize;
-        while i < level.len() {
-            let left = level[i];
-            let right = if i + 1 < level.len() {
-                level[i + 1]
+        let len = level.len();
+        let mut write_idx = 0usize;
+        let mut read_idx = 0usize;
+        while read_idx < len {
+            let left = level[read_idx];
+            let right = if read_idx + 1 < len {
+                level[read_idx + 1]
             } else {
-                level[i]
+                left
             };
-            next_level.push(merkle_node(&left, &right));
-            i += 2;
+            level[write_idx] = merkle_node(&left, &right);
+            write_idx += 1;
+            read_idx += 2;
         }
-        level = next_level;
+        level.truncate(write_idx);
     }
 
     hex::encode(level[0])

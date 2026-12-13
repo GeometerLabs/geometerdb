@@ -11,9 +11,7 @@ use geo_contracts::{
     Access, Alternative, AlternativeKind, Boundary, FaultClass, Id, Observation, OperationRef,
     Phase, Value as GeoValue,
 };
-use geometerdb_core::acl::{
-    BranchGrant, GrantEffect, PrincipalContext, PrincipalGrant, Role, Sensitivity,
-};
+use geometerdb_core::acl::{PrincipalContext, Role, Sensitivity};
 use geometerdb_core::authority::{AuthorityTier, ProtectedNamespaces};
 use geometerdb_core::bitemporal::INFINITY_TS;
 use geometerdb_core::epistemic::EpistemicPlane;
@@ -21,12 +19,9 @@ use geometerdb_core::guard::{evaluate_write, WriteDecision, WriteRequest};
 use geometerdb_core::jcs::to_jcs_bytes;
 use geometerdb_core::snapshot::compute_fact_digest;
 use geometerdb_core::task::MergeDisposition;
-use geometerdb_core::taxonomy::{PrefixCode, TaxonomyNodeInput, TaxonomySkeleton};
+use geometerdb_core::taxonomy::PrefixCode;
 use geometerdb_query::{GeometerDb, ProposalInput, RecallRequest};
-use geometerdb_sql::{
-    StoredEdge, StoredEntity, StoredEpisode, StoredFact, StoredTaxonomy, SubjectKeyRecord,
-    SubjectKeyStatus,
-};
+use geometerdb_sql::{StoredEdge, StoredFact, SubjectKeyRecord, SubjectKeyStatus};
 use geometerdb_storage::{seal_payload_with_nonce, wrap_subject_key_with_nonce, EnvelopeAad, SubjectKey};
 use geometerdb_verify::{
     verify_context_receipt_json, verify_erasure_receipt_json, VerifyStatus,
@@ -34,6 +29,10 @@ use geometerdb_verify::{
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
+use crate::helpers::{
+    delegated_india_ctx, fresh_signing_key, make_fact, seed_entities, seed_india_billing_taxonomy,
+    seed_plain_episode, single_branch_ctx,
+};
 use crate::protocol::{cid, fp_exact, Scenario, StepObservation, StepOutcome};
 
 pub const TENANT_ID: &str = "tenant_explore_erasure";
@@ -113,96 +112,51 @@ impl ErasureScenario {
         }
     }
 
-    fn fresh_signing_key(generation: u64) -> SigningKey {
-        let mut h = Sha256::new();
-        h.update(b"geometerdb-explore-erasure-signing-key/v1\0");
-        h.update(generation.to_be_bytes());
-        let seed: [u8; 32] = h.finalize().into();
-        SigningKey::from_bytes(&seed)
-    }
-
-    fn sha256_hex(bytes: &[u8]) -> String {
-        let mut h = Sha256::new();
-        h.update(bytes);
-        hex::encode(h.finalize().as_slice())
-    }
-
     fn db(&self) -> &GeometerDb {
         self.db.as_ref().expect("scenario reset before step")
     }
 
     fn admin_ctx(&self) -> PrincipalContext {
-        PrincipalContext::single(PrincipalGrant {
-            principal_id: "privacy_officer_1".into(),
-            tenant_id: TENANT_ID.into(),
-            roles: vec![Role::PrivacyOfficer, Role::SecurityAdmin, Role::Curator],
-            branch_grants: vec![BranchGrant {
-                rule_id: "allow_root_admin".into(),
-                prefix: PrefixCode::root(),
-                branch_label: "Root".into(),
-                effect: GrantEffect::Allow,
-                max_sensitivity: Sensitivity::RestrictedPii,
-                operations: vec![],
-            }],
-            allowed_planes: vec![
+        single_branch_ctx(
+            TENANT_ID,
+            "privacy_officer_1",
+            vec![Role::PrivacyOfficer, Role::SecurityAdmin, Role::Curator],
+            "allow_root_admin",
+            PrefixCode::root(),
+            "Root",
+            Sensitivity::RestrictedPii,
+            vec![
                 EpistemicPlane::World,
                 EpistemicPlane::Experience,
                 EpistemicPlane::Observation,
                 EpistemicPlane::Opinion,
             ],
-            allowed_blocks: vec!["active_policy".into(), "working_notes".into()],
-            max_sensitivity: Sensitivity::RestrictedPii,
-            subject_scope: None,
-        })
+            vec!["active_policy".into(), "working_notes".into()],
+        )
     }
 
     fn delegated_ctx(&self, subject_id: &str) -> PrincipalContext {
-        let agent = PrincipalGrant {
-            principal_id: "agent_support_1".into(),
-            tenant_id: TENANT_ID.into(),
-            roles: vec![Role::AgentRuntime],
-            branch_grants: vec![BranchGrant {
-                rule_id: "allow_india_agent".into(),
-                prefix: self.india_prefix.clone(),
-                branch_label: "India Retail".into(),
-                effect: GrantEffect::Allow,
-                max_sensitivity: Sensitivity::Confidential,
-                operations: vec![],
-            }],
-            allowed_planes: vec![
+        delegated_india_ctx(
+            TENANT_ID,
+            "agent_support_1",
+            subject_id,
+            &self.india_prefix,
+            vec![
                 EpistemicPlane::World,
                 EpistemicPlane::Experience,
                 EpistemicPlane::Observation,
                 EpistemicPlane::Opinion,
             ],
-            allowed_blocks: vec!["active_policy".into(), "working_notes".into()],
-            max_sensitivity: Sensitivity::Confidential,
-            subject_scope: None,
-        };
-        let user = PrincipalGrant {
-            principal_id: subject_id.into(),
-            tenant_id: TENANT_ID.into(),
-            roles: vec![Role::Viewer, Role::AgentRuntime],
-            branch_grants: vec![BranchGrant {
-                rule_id: "allow_india_user".into(),
-                prefix: self.india_prefix.clone(),
-                branch_label: "India Retail".into(),
-                effect: GrantEffect::Allow,
-                max_sensitivity: Sensitivity::CustomerVisible,
-                operations: vec![],
-            }],
-            allowed_planes: vec![
+            vec![
                 EpistemicPlane::World,
                 EpistemicPlane::Observation,
                 EpistemicPlane::Opinion,
             ],
-            allowed_blocks: vec!["active_policy".into(), "working_notes".into()],
-            max_sensitivity: Sensitivity::CustomerVisible,
-            subject_scope: Some(subject_id.into()),
-        };
-        PrincipalContext::delegated(agent, user)
+            vec!["active_policy".into(), "working_notes".into()],
+        )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn make_plain_fact(
         hmac_salt: &[u8; 32],
         fact_id: &str,
@@ -218,45 +172,23 @@ impl ErasureScenario {
         valid_from: i64,
         recorded_at: i64,
     ) -> StoredFact {
-        let canonical = to_jcs_bytes(&value).expect("JCS canonical value");
-        let fact_digest = compute_fact_digest(
+        make_fact(
+            TENANT_ID,
             hmac_salt,
             fact_id,
             plane,
+            entity_id,
             predicate,
-            authority_tier,
-            subject_id,
-            &canonical,
-            valid_from,
-            INFINITY_TS,
-            &[episode_sha256.to_string()],
-        );
-        StoredFact {
-            tenant_id: TENANT_ID.into(),
-            fact_id: fact_id.into(),
-            plane,
-            entity_id: entity_id.into(),
-            predicate: predicate.into(),
-            value_json: Some(value),
-            value_cipher: None,
+            value,
             authority_tier,
             sensitivity,
-            subject_id: subject_id.map(str::to_string),
+            subject_id,
             branch_prefix_hex,
-            episode_id: Some("ep_seed".into()),
-            episode_sha256: Some(episode_sha256.to_string()),
-            span_start: Some(0),
-            span_end: Some(64),
-            extractor_id: Some("erp_sync".into()),
-            confidence: 1.0,
+            "ep_seed",
+            episode_sha256,
             valid_from,
-            valid_to: INFINITY_TS,
             recorded_at,
-            superseded_at: INFINITY_TS,
-            fact_digest,
-            erased: false,
-            search_text: None,
-        }
+        )
     }
 
     fn next_ts(&mut self) -> i64 {
@@ -662,49 +594,14 @@ impl Scenario for ErasureScenario {
     }
 
     fn reset(&mut self, generation: u64) -> Result<(), String> {
-        let sk = Self::fresh_signing_key(generation);
+        let sk = fresh_signing_key(b"geometerdb-explore-erasure-signing-key/v1\0", generation);
         let db = GeometerDb::open_in_memory(sk.clone()).map_err(|e| e.to_string())?;
         let pk_hex = db.verifying_key_hex();
         let hmac_salt = db.tenant_hmac_salt(TENANT_ID);
         let master_key = db.tenant_master_key(TENANT_ID);
 
-        let skeleton = TaxonomySkeleton::compile(vec![
-            TaxonomyNodeInput {
-                node_uuid: "org".into(),
-                label: "Org".into(),
-                parent_uuid: None,
-                secondary_parents: vec![],
-                rules: BTreeMap::new(),
-            },
-            TaxonomyNodeInput {
-                node_uuid: "india_retail".into(),
-                label: "India Retail".into(),
-                parent_uuid: Some("org".into()),
-                secondary_parents: vec![],
-                rules: BTreeMap::new(),
-            },
-            TaxonomyNodeInput {
-                node_uuid: "india_retail_billing".into(),
-                label: "Billing".into(),
-                parent_uuid: Some("india_retail".into()),
-                secondary_parents: vec![],
-                rules: BTreeMap::new(),
-            },
-        ])
-        .map_err(|e| e.to_string())?;
-
-        let india_prefix = skeleton.get("india_retail").unwrap().prefix.clone();
-        let billing_prefix = skeleton.get("india_retail_billing").unwrap().prefix.clone();
-
-        db.store()
-            .save_taxonomy(&StoredTaxonomy {
-                tenant_id: TENANT_ID.into(),
-                taxonomy_snapshot_id: skeleton.taxonomy_snapshot_id.clone(),
-                skeleton_json: serde_json::to_string(&skeleton).map_err(|e| e.to_string())?,
-                node_count: skeleton.nodes().len(),
-                created_at: BASE_TS,
-            })
-            .map_err(|e| e.to_string())?;
+        let (india_prefix, billing_prefix) =
+            seed_india_billing_taxonomy(&db, TENANT_ID, BASE_TS)?;
 
         // Provision wrapped AES-256-GCM subject keys for S and O.
         for (idx, sub) in [(1u8, SUBJECT_S), (2u8, SUBJECT_OTHER)] {
@@ -735,23 +632,16 @@ impl Scenario for ErasureScenario {
             if sub == SUBJECT_S {
                 // Seal initial encrypted fact for S with AES-256-GCM envelope.
                 let ep_text = format!("Seed episode for {SUBJECT_S} carrying {CANARY_INIT}");
-                let ep_sha = Self::sha256_hex(ep_text.as_bytes());
-                db.store()
-                    .insert_episode(&StoredEpisode {
-                        tenant_id: TENANT_ID.into(),
-                        episode_id: "ep_seed".into(),
-                        episode_sha256: ep_sha.clone(),
-                        source_uri: "crm://seed/priya".into(),
-                        content_type: "text/plain".into(),
-                        content_text: Some(ep_text),
-                        content_cipher: None,
-                        subject_ids: vec![SUBJECT_S.into()],
-                        branch_prefix_hex: Some(billing_prefix.to_hex()),
-                        sensitivity: Sensitivity::CustomerVisible,
-                        recorded_at: BASE_TS,
-                        erased: false,
-                    })
-                    .map_err(|e| e.to_string())?;
+                let ep_sha = seed_plain_episode(
+                    &db,
+                    TENANT_ID,
+                    "ep_seed",
+                    "crm://seed/priya",
+                    &ep_text,
+                    vec![SUBJECT_S.into()],
+                    &billing_prefix,
+                    BASE_TS,
+                )?;
 
                 let plain_val = json!({"iban": CANARY_INIT, "owner": SUBJECT_S});
                 let plain_bytes = to_jcs_bytes(&plain_val).map_err(|e| e.to_string())?;
@@ -808,24 +698,16 @@ impl Scenario for ErasureScenario {
         }
 
         // Seed entities & graph edge for PPR walk.
-        for (eid, name, prefix, kind) in [
-            ("ent_policy_refund", "Refund Policy", india_prefix.to_hex(), "policy"),
-            ("ent_customer_priya", "Customer Priya", billing_prefix.to_hex(), "customer"),
-            ("ent_customer_arjun", "Customer Arjun", billing_prefix.to_hex(), "customer"),
-        ] {
-            db.store()
-                .upsert_entity(&StoredEntity {
-                    tenant_id: TENANT_ID.into(),
-                    entity_id: eid.into(),
-                    canonical_name: name.into(),
-                    aliases: vec![],
-                    taxonomy_node_uuid: None,
-                    branch_prefix_hex: Some(prefix),
-                    entity_kind: kind.into(),
-                    created_at: BASE_TS,
-                })
-                .map_err(|e| e.to_string())?;
-        }
+        seed_entities(
+            &db,
+            TENANT_ID,
+            BASE_TS,
+            &[
+                ("ent_policy_refund", "Refund Policy", india_prefix.to_hex(), "policy"),
+                ("ent_customer_priya", "Customer Priya", billing_prefix.to_hex(), "customer"),
+                ("ent_customer_arjun", "Customer Arjun", billing_prefix.to_hex(), "customer"),
+            ],
+        )?;
 
         let policy_v1 = Self::make_plain_fact(
             &hmac_salt,

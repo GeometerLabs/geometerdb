@@ -4,5 +4,6 @@
 
 pub mod action_scenario;
 pub mod erasure_scenario;
+pub mod helpers;
 pub mod protocol;
 pub mod shrink_harness;

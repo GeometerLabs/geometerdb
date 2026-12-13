@@ -77,7 +77,7 @@ impl PoisonScreener for BaselinePoisonScreener {
     }
 }
 
-fn scan_json_with<S: PoisonScreener + ?Sized>(screener: &S, value: &Value) -> PoisonVerdict {
+pub fn scan_json_with<S: PoisonScreener + ?Sized>(screener: &S, value: &Value) -> PoisonVerdict {
     match value {
         Value::String(s) => screener.scan_text(s),
         Value::Array(items) => {
@@ -116,7 +116,7 @@ pub fn scan_json_value(value: &Value) -> PoisonVerdict {
     BaselinePoisonScreener.scan_json(value)
 }
 
-fn truncate_excerpt(s: &str, max_chars: usize) -> String {
+pub fn truncate_excerpt(s: &str, max_chars: usize) -> String {
     let mut out: String = s.chars().take(max_chars).collect();
     if s.chars().count() > max_chars {
         out.push_str("...");

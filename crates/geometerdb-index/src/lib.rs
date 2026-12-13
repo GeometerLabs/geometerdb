@@ -138,6 +138,12 @@ impl MultiTenantIndex {
         self.erased.mark_erased(tenant_id, subject_id);
         self.bm25.purge_subject(tenant_id, subject_id)
     }
+
+    /// Count all live BM25 documents tagged with `(tenant_id, subject_id)` directly from document
+    /// metadata (independent of tokenized text contents).
+    pub fn count_bm25_docs_for_subject(&self, tenant_id: &str, subject_id: &str) -> u64 {
+        self.bm25.count_docs_for_subject(tenant_id, subject_id)
+    }
 }
 
 #[cfg(test)]

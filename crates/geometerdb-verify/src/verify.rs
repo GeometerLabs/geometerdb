@@ -21,6 +21,17 @@ const VALID_PLANES: &[&str] = &["world", "experience", "observation", "opinion"]
 const MAX_AUTHORITY_TIER: u8 = 4;
 const MAX_IDENTIFIER_LEN: usize = 256;
 
+/// Serialize a [`VerificationResult`] into compact JSON with an infallible error fallback
+/// (shared across WASM and edge entry points).
+pub fn format_verification_result_json(result: &VerificationResult) -> String {
+    serde_json::to_string(result).unwrap_or_else(|_| {
+        format!(
+            r#"{{"status":"{}","kind":"unknown","receipt_id":null,"checked_claims":[],"failures":["serialization error"],"untested_boundaries":[]}}"#,
+            VerifyStatus::Error.as_str()
+        )
+    })
+}
+
 /// Pluggable privacy-mode validation policy allowing downstream verifier profiles
 /// to enforce stricter privacy-mode invariants without duplicating signature,
 /// schema, Merkle, erasure, or hash-chain verification logic.

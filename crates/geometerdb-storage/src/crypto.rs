@@ -27,6 +27,10 @@ use zeroize::{Zeroize, ZeroizeOnDrop};
 /// Envelope format version (v1).
 pub const ENVELOPE_VERSION: u8 = 1;
 
+/// Minimum canonical serialized byte length of a [`SubjectCiphertext`] envelope:
+/// 1-byte version + 8-byte epoch + 12-byte AES-GCM nonce + 16-byte GCM authentication tag.
+pub const MIN_ENVELOPE_BYTES: usize = 1 + 8 + 12 + 16;
+
 /// HKDF info label for deriving a per-subject data encryption key.
 pub const SUBJECT_KEY_INFO: &[u8] = b"geometer-memory subject-key v1\0";
 
@@ -189,8 +193,7 @@ impl SubjectCiphertext {
 
     /// Parse from compact binary serialization produced by [`Self::to_bytes`].
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, CryptoError> {
-        // Minimum: 1 (version) + 8 (epoch) + 12 (nonce) + 16 (GCM tag) = 37 bytes.
-        if bytes.len() < 1 + 8 + 12 + 16 {
+        if bytes.len() < MIN_ENVELOPE_BYTES {
             return Err(CryptoError::MalformedCiphertext(format!(
                 "ciphertext envelope too short: {} bytes",
                 bytes.len()
