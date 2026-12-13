@@ -1,4 +1,4 @@
-.PHONY: test gates purity isolation layers licences words boundary bench-scoped pilot
+.PHONY: test gates purity isolation layers licences words boundary bench-scoped pilot explore
 
 CARGO_JOBS ?= 4
 
@@ -30,3 +30,6 @@ bench-scoped:
 
 pilot:
 	cargo test -j $(CARGO_JOBS) -p geometerdb-cli --test billing_credit_pilot -- --nocapture
+
+explore:
+	cargo test --manifest-path explore-tests/Cargo.toml -j $(CARGO_JOBS) -- --nocapture

@@ -21,6 +21,85 @@ const VALID_PLANES: &[&str] = &["world", "experience", "observation", "opinion"]
 const MAX_AUTHORITY_TIER: u8 = 4;
 const MAX_IDENTIFIER_LEN: usize = 256;
 
+/// Pluggable privacy-mode validation policy allowing downstream verifier profiles
+/// to enforce stricter privacy-mode invariants without duplicating signature,
+/// schema, Merkle, erasure, or hash-chain verification logic.
+pub trait PrivacyModePolicy {
+    /// Validate privacy-mode fields on receipts (`ContextReceipt`, `ErasureReceipt`).
+    fn check_receipt_privacy(
+        &self,
+        privacy_mode: &str,
+        privacy_note: Option<&str>,
+        sealed_attestation_digest: Option<&str>,
+        checked_claims: &mut Vec<String>,
+        failures: &mut Vec<String>,
+        untested_boundaries: &mut Vec<String>,
+    );
+
+    /// Validate `privacy_mode` on an `ActionReceipt`.
+    fn check_action_privacy(
+        &self,
+        privacy_mode: &str,
+        checked_claims: &mut Vec<String>,
+        failures: &mut Vec<String>,
+        untested_boundaries: &mut Vec<String>,
+    );
+}
+
+/// Default open-source GeometerDB privacy-mode policy: accepts any non-empty
+/// lowercase ASCII slug and validates optional SHA-256 `sealed_attestation_digest` values.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct OpenPrivacyModePolicy;
+
+impl PrivacyModePolicy for OpenPrivacyModePolicy {
+    fn check_receipt_privacy(
+        &self,
+        privacy_mode: &str,
+        _privacy_note: Option<&str>,
+        sealed_attestation_digest: Option<&str>,
+        checked_claims: &mut Vec<String>,
+        failures: &mut Vec<String>,
+        untested_boundaries: &mut Vec<String>,
+    ) {
+        if is_valid_privacy_mode_slug(privacy_mode) {
+            checked_claims.push(format!("privacy_mode_valid({privacy_mode})"));
+        } else {
+            failures.push(format!(
+                "invalid privacy_mode '{privacy_mode}' (expected non-empty lowercase ASCII slug)"
+            ));
+        }
+
+        if let Some(digest) = sealed_attestation_digest {
+            if is_sha256_hex(digest) {
+                checked_claims.push("sealed_attestation_digest_valid_sha256_hex".to_string());
+                untested_boundaries
+                    .push("external_attestation_evidence_not_checked_offline".to_string());
+            } else {
+                failures.push(
+                    "sealed_attestation_digest must be a valid 64-char lowercase hex SHA-256"
+                        .to_string(),
+                );
+            }
+        }
+    }
+
+    fn check_action_privacy(
+        &self,
+        privacy_mode: &str,
+        checked_claims: &mut Vec<String>,
+        failures: &mut Vec<String>,
+        _untested_boundaries: &mut Vec<String>,
+    ) {
+        if is_valid_privacy_mode_slug(privacy_mode) {
+            checked_claims.push(format!("privacy_mode_valid({privacy_mode})"));
+        } else {
+            failures.push(format!(
+                "invalid privacy_mode '{privacy_mode}' (expected non-empty lowercase ASCII slug)"
+            ));
+        }
+    }
+}
+
 /// Construct the domain-separated signing preimage for any serializable payload:
 /// `b"geometer-memory-attest/1\0" || to_jcs_bytes(serde_json::to_value(payload)?)`.
 pub fn signing_preimage<T: Serialize>(payload: &T) -> Result<Vec<u8>, JcsError> {
@@ -54,6 +133,15 @@ pub fn verify_context_receipt_json(
     json_str: &str,
     expected_pubkey_hex: Option<&str>,
 ) -> VerificationResult {
+    verify_context_receipt_json_with_policy(json_str, expected_pubkey_hex, &OpenPrivacyModePolicy)
+}
+
+/// Verify an Ed25519-signed `ContextReceipt` JSON document offline under a custom [`PrivacyModePolicy`].
+pub fn verify_context_receipt_json_with_policy(
+    json_str: &str,
+    expected_pubkey_hex: Option<&str>,
+    policy: &dyn PrivacyModePolicy,
+) -> VerificationResult {
     let value: Value = match serde_json::from_str(json_str) {
         Ok(v) => v,
         Err(err) => {
@@ -64,7 +152,7 @@ pub fn verify_context_receipt_json(
             );
         }
     };
-    verify_context_receipt_value(&value, expected_pubkey_hex)
+    verify_context_receipt_value(&value, expected_pubkey_hex, policy)
 }
 
 /// Verify a typed Ed25519-signed `ActionReceipt` offline, optionally cross-checking
@@ -82,6 +170,21 @@ pub fn verify_action_receipt_with_pubkey(
     receipt: &ActionReceipt,
     expected_context_receipt: Option<&ContextReceipt>,
     expected_pubkey_hex: Option<&str>,
+) -> VerificationReport {
+    verify_action_receipt_with_pubkey_and_policy(
+        receipt,
+        expected_context_receipt,
+        expected_pubkey_hex,
+        &OpenPrivacyModePolicy,
+    )
+}
+
+/// Verify a typed Ed25519-signed `ActionReceipt` offline under a custom [`PrivacyModePolicy`].
+pub fn verify_action_receipt_with_pubkey_and_policy(
+    receipt: &ActionReceipt,
+    expected_context_receipt: Option<&ContextReceipt>,
+    expected_pubkey_hex: Option<&str>,
+    policy: &dyn PrivacyModePolicy,
 ) -> VerificationReport {
     let raw_payload = match serde_json::to_value(&receipt.payload) {
         Ok(v) => v,
@@ -114,6 +217,7 @@ pub fn verify_action_receipt_with_pubkey(
         paired_context,
         expected_pubkey_hex,
         Vec::new(),
+        policy,
     )
 }
 
@@ -125,12 +229,37 @@ pub fn verify_action_receipt_json(
     verify_action_receipt_with_context_json(json_str, None, expected_pubkey_hex)
 }
 
+/// Verify an Ed25519-signed `ActionReceipt` JSON document offline under a custom [`PrivacyModePolicy`].
+pub fn verify_action_receipt_json_with_policy(
+    json_str: &str,
+    expected_pubkey_hex: Option<&str>,
+    policy: &dyn PrivacyModePolicy,
+) -> VerificationReport {
+    verify_action_receipt_with_context_json_with_policy(json_str, None, expected_pubkey_hex, policy)
+}
+
 /// Verify an Ed25519-signed `ActionReceipt` JSON document offline, optionally
 /// cross-checking against a paired `ContextReceipt` JSON document.
 pub fn verify_action_receipt_with_context_json(
     action_json_str: &str,
     context_json_str: Option<&str>,
     expected_pubkey_hex: Option<&str>,
+) -> VerificationReport {
+    verify_action_receipt_with_context_json_with_policy(
+        action_json_str,
+        context_json_str,
+        expected_pubkey_hex,
+        &OpenPrivacyModePolicy,
+    )
+}
+
+/// Verify an Ed25519-signed `ActionReceipt` JSON document offline, optionally
+/// cross-checking against a paired `ContextReceipt` JSON document under a custom [`PrivacyModePolicy`].
+pub fn verify_action_receipt_with_context_json_with_policy(
+    action_json_str: &str,
+    context_json_str: Option<&str>,
+    expected_pubkey_hex: Option<&str>,
+    policy: &dyn PrivacyModePolicy,
 ) -> VerificationReport {
     let action_value: Value = match serde_json::from_str(action_json_str) {
         Ok(v) => v,
@@ -166,7 +295,7 @@ pub fn verify_action_receipt_with_context_json(
                     );
                 }
             };
-            let ctx_res = verify_context_receipt_value(&ctx_val, expected_pubkey_hex);
+            let ctx_res = verify_context_receipt_value(&ctx_val, expected_pubkey_hex, policy);
             if !ctx_res.status.is_verified() {
                 for f in ctx_res.failures {
                     extra_failures.push(format!("paired_context_receipt: {f}"));
@@ -190,7 +319,13 @@ pub fn verify_action_receipt_with_context_json(
     let paired_ref = paired_owned
         .as_ref()
         .map(|(ctx, hash)| (ctx, hash.clone()));
-    verify_action_receipt_value(&action_value, paired_ref, expected_pubkey_hex, extra_failures)
+    verify_action_receipt_value(
+        &action_value,
+        paired_ref,
+        expected_pubkey_hex,
+        extra_failures,
+        policy,
+    )
 }
 
 /// Verify an Ed25519-signed `SnapshotManifest` JSON document offline,
@@ -218,6 +353,15 @@ pub fn verify_erasure_receipt_json(
     json_str: &str,
     expected_pubkey_hex: Option<&str>,
 ) -> VerificationResult {
+    verify_erasure_receipt_json_with_policy(json_str, expected_pubkey_hex, &OpenPrivacyModePolicy)
+}
+
+/// Verify an Ed25519-signed `ErasureReceipt` JSON document offline under a custom [`PrivacyModePolicy`].
+pub fn verify_erasure_receipt_json_with_policy(
+    json_str: &str,
+    expected_pubkey_hex: Option<&str>,
+    policy: &dyn PrivacyModePolicy,
+) -> VerificationResult {
     let value: Value = match serde_json::from_str(json_str) {
         Ok(v) => v,
         Err(err) => {
@@ -228,7 +372,7 @@ pub fn verify_erasure_receipt_json(
             );
         }
     };
-    verify_erasure_receipt_value(&value, expected_pubkey_hex)
+    verify_erasure_receipt_value(&value, expected_pubkey_hex, policy)
 }
 
 /// Verify an Ed25519-signed `TermsAcceptanceReceipt` JSON document offline.
@@ -257,13 +401,22 @@ pub fn verify_chain_json(
     json_array_str: &str,
     expected_pubkey_hex: Option<&str>,
 ) -> VerificationResult {
+    verify_chain_json_with_policy(json_array_str, expected_pubkey_hex, &OpenPrivacyModePolicy)
+}
+
+/// Verify a JSON array of chained receipts offline under a custom [`PrivacyModePolicy`].
+pub fn verify_chain_json_with_policy(
+    json_array_str: &str,
+    expected_pubkey_hex: Option<&str>,
+    policy: &dyn PrivacyModePolicy,
+) -> VerificationResult {
     let value: Value = match serde_json::from_str(json_array_str) {
         Ok(v) => v,
         Err(err) => {
             return error_result(KIND_RECEIPT_CHAIN, None, format!("malformed JSON: {err}"));
         }
     };
-    verify_chain_value(&value, expected_pubkey_hex)
+    verify_chain_value(&value, expected_pubkey_hex, policy)
 }
 
 /// Auto-dispatch verification based on JSON structure:
@@ -273,18 +426,31 @@ pub fn verify_any_json(
     json_str: &str,
     expected_pubkey_hex: Option<&str>,
 ) -> VerificationResult {
+    verify_any_json_with_policy(json_str, expected_pubkey_hex, &OpenPrivacyModePolicy)
+}
+
+/// Auto-dispatch verification under a custom [`PrivacyModePolicy`].
+pub fn verify_any_json_with_policy(
+    json_str: &str,
+    expected_pubkey_hex: Option<&str>,
+    policy: &dyn PrivacyModePolicy,
+) -> VerificationResult {
     let value: Value = match serde_json::from_str(json_str) {
         Ok(v) => v,
         Err(err) => {
             return error_result("unknown", None, format!("malformed JSON: {err}"));
         }
     };
-    verify_any_value(&value, expected_pubkey_hex)
+    verify_any_value(&value, expected_pubkey_hex, policy)
 }
 
-fn verify_any_value(value: &Value, expected_pubkey_hex: Option<&str>) -> VerificationResult {
+fn verify_any_value(
+    value: &Value,
+    expected_pubkey_hex: Option<&str>,
+    policy: &dyn PrivacyModePolicy,
+) -> VerificationResult {
     match value {
-        Value::Array(_) => verify_chain_value(value, expected_pubkey_hex),
+        Value::Array(_) => verify_chain_value(value, expected_pubkey_hex, policy),
         Value::Object(_) => {
             let kind = value
                 .get("payload")
@@ -292,16 +458,20 @@ fn verify_any_value(value: &Value, expected_pubkey_hex: Option<&str>) -> Verific
                 .and_then(Value::as_str);
             match kind {
                 Some(KIND_CONTEXT_RECEIPT) => {
-                    verify_context_receipt_value(value, expected_pubkey_hex)
+                    verify_context_receipt_value(value, expected_pubkey_hex, policy)
                 }
-                Some(KIND_ACTION_RECEIPT) => {
-                    verify_action_receipt_value(value, None, expected_pubkey_hex, Vec::new())
-                }
+                Some(KIND_ACTION_RECEIPT) => verify_action_receipt_value(
+                    value,
+                    None,
+                    expected_pubkey_hex,
+                    Vec::new(),
+                    policy,
+                ),
                 Some(KIND_SNAPSHOT_MANIFEST) => {
                     verify_snapshot_manifest_value(value, expected_pubkey_hex)
                 }
                 Some(KIND_ERASURE_RECEIPT) => {
-                    verify_erasure_receipt_value(value, expected_pubkey_hex)
+                    verify_erasure_receipt_value(value, expected_pubkey_hex, policy)
                 }
                 Some(KIND_TERMS_ACCEPTANCE) => {
                     verify_terms_acceptance_receipt_value(value, expected_pubkey_hex)
@@ -332,6 +502,7 @@ fn verify_any_value(value: &Value, expected_pubkey_hex: Option<&str>) -> Verific
 fn verify_context_receipt_value(
     value: &Value,
     expected_pubkey_hex: Option<&str>,
+    policy: &dyn PrivacyModePolicy,
 ) -> VerificationResult {
     let raw_payload = match value.get("payload") {
         Some(p) if p.is_object() => p,
@@ -468,6 +639,7 @@ fn verify_context_receipt_value(
 
     // 5. Privacy mode invariants
     check_privacy_mode_fields(
+        policy,
         &p.privacy_mode,
         p.privacy_note.as_deref(),
         p.sealed_attestation_digest.as_deref(),
@@ -502,6 +674,7 @@ fn verify_action_receipt_value(
     paired_context: Option<(&ContextReceipt, String)>,
     expected_pubkey_hex: Option<&str>,
     extra_failures: Vec<String>,
+    policy: &dyn PrivacyModePolicy,
 ) -> VerificationReport {
     let raw_payload = match value.get("payload") {
         Some(p) if p.is_object() => p,
@@ -531,6 +704,7 @@ fn verify_action_receipt_value(
         paired_context,
         expected_pubkey_hex,
         extra_failures,
+        policy,
     )
 }
 
@@ -540,6 +714,7 @@ fn verify_action_receipt_core(
     paired_context: Option<(&ContextReceipt, String)>,
     expected_pubkey_hex: Option<&str>,
     extra_failures: Vec<String>,
+    policy: &dyn PrivacyModePolicy,
 ) -> VerificationReport {
     let p = &receipt.payload;
     let mut checked_claims = Vec::new();
@@ -761,15 +936,13 @@ fn verify_action_receipt_core(
         ));
     }
 
-    // 6. Privacy mode check (accepts any non-empty lowercase ASCII slug)
-    if is_valid_privacy_mode_slug(&p.privacy_mode) {
-        checked_claims.push(format!("privacy_mode_valid({})", p.privacy_mode));
-    } else {
-        failures.push(format!(
-            "invalid privacy_mode '{}' (expected non-empty lowercase ASCII slug)",
-            p.privacy_mode
-        ));
-    }
+    // 6. Privacy mode check
+    policy.check_action_privacy(
+        &p.privacy_mode,
+        &mut checked_claims,
+        &mut failures,
+        &mut untested_boundaries,
+    );
 
     // 7. Paired ContextReceipt cross-check (if supplied)
     if let Some((expected_ctx, expected_hash)) = paired_context {
@@ -1057,6 +1230,7 @@ fn verify_snapshot_manifest_value(
 fn verify_erasure_receipt_value(
     value: &Value,
     expected_pubkey_hex: Option<&str>,
+    policy: &dyn PrivacyModePolicy,
 ) -> VerificationResult {
     let raw_payload = match value.get("payload") {
         Some(p) if p.is_object() => p,
@@ -1161,6 +1335,7 @@ fn verify_erasure_receipt_value(
 
     // 5. Privacy mode invariants
     check_privacy_mode_fields(
+        policy,
         &p.privacy_mode,
         p.privacy_note.as_deref(),
         p.sealed_attestation_digest.as_deref(),
@@ -1280,7 +1455,11 @@ fn verify_terms_acceptance_receipt_value(
     )
 }
 
-fn verify_chain_value(value: &Value, expected_pubkey_hex: Option<&str>) -> VerificationResult {
+fn verify_chain_value(
+    value: &Value,
+    expected_pubkey_hex: Option<&str>,
+    policy: &dyn PrivacyModePolicy,
+) -> VerificationResult {
     let items = match value.as_array() {
         Some(arr) => arr,
         None => {
@@ -1315,11 +1494,19 @@ fn verify_chain_value(value: &Value, expected_pubkey_hex: Option<&str>) -> Verif
             .and_then(Value::as_str);
 
         let item_res = match kind {
-            Some(KIND_CONTEXT_RECEIPT) => verify_context_receipt_value(item, expected_pubkey_hex),
-            Some(KIND_ACTION_RECEIPT) => {
-                verify_action_receipt_value(item, None, expected_pubkey_hex, Vec::new())
+            Some(KIND_CONTEXT_RECEIPT) => {
+                verify_context_receipt_value(item, expected_pubkey_hex, policy)
             }
-            Some(KIND_ERASURE_RECEIPT) => verify_erasure_receipt_value(item, expected_pubkey_hex),
+            Some(KIND_ACTION_RECEIPT) => verify_action_receipt_value(
+                item,
+                None,
+                expected_pubkey_hex,
+                Vec::new(),
+                policy,
+            ),
+            Some(KIND_ERASURE_RECEIPT) => {
+                verify_erasure_receipt_value(item, expected_pubkey_hex, policy)
+            }
             Some(KIND_TERMS_ACCEPTANCE) => {
                 verify_terms_acceptance_receipt_value(item, expected_pubkey_hex)
             }
@@ -1573,6 +1760,7 @@ fn is_valid_privacy_mode_slug(mode: &str) -> bool {
 }
 
 fn check_privacy_mode_fields(
+    policy: &dyn PrivacyModePolicy,
     privacy_mode: &str,
     privacy_note: Option<&str>,
     sealed_attestation_digest: Option<&str>,
@@ -1580,26 +1768,14 @@ fn check_privacy_mode_fields(
     failures: &mut Vec<String>,
     untested_boundaries: &mut Vec<String>,
 ) {
-    if is_valid_privacy_mode_slug(privacy_mode) {
-        checked_claims.push(format!("privacy_mode_valid({privacy_mode})"));
-    } else {
-        failures.push(format!(
-            "invalid privacy_mode '{privacy_mode}' (expected non-empty lowercase ASCII slug)"
-        ));
-    }
-
-    if let Some(digest) = sealed_attestation_digest {
-        if is_sha256_hex(digest) {
-            checked_claims.push("sealed_attestation_digest_valid_sha256_hex".to_string());
-            untested_boundaries
-                .push("external_attestation_evidence_not_checked_offline".to_string());
-        } else {
-            failures.push(
-                "sealed_attestation_digest must be a valid 64-char lowercase hex SHA-256"
-                    .to_string(),
-            );
-        }
-    }
+    policy.check_receipt_privacy(
+        privacy_mode,
+        privacy_note,
+        sealed_attestation_digest,
+        checked_claims,
+        failures,
+        untested_boundaries,
+    );
 
     if let Some(note) = privacy_note {
         check_no_raw_pii("privacy_note", note, failures);
@@ -1621,7 +1797,8 @@ fn check_sha256_field(
     }
 }
 
-fn is_sha256_hex(s: &str) -> bool {
+/// Return `true` iff `s` is a 64-character lowercase hexadecimal SHA-256 digest.
+pub fn is_sha256_hex(s: &str) -> bool {
     s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 

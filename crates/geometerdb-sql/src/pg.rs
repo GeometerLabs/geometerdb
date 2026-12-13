@@ -2503,7 +2503,8 @@ impl PostgresStore {
         let changed = tx
             .execute(
                 "UPDATE task_proposals
-                 SET disposition = $1, reason_code = $2
+                 SET disposition = $1,
+                     reason_code = CASE WHEN erased THEN 'erased' ELSE $2 END
                  WHERE tenant_id = $3 AND proposal_id = $4",
                 &[&disp_str, &reason_code, &tenant_id, &proposal_id],
             )
@@ -2583,7 +2584,10 @@ impl PostgresStore {
             let disp_str = merge_disposition_as_str(item.disposition);
             tx.execute(
                 "UPDATE task_proposals
-                 SET disposition = $1, reason_code = $2, created_fact_id = $3, quarantine_id = $4
+                 SET disposition = $1,
+                     reason_code = CASE WHEN erased THEN 'erased' ELSE $2 END,
+                     created_fact_id = CASE WHEN erased THEN NULL ELSE $3 END,
+                     quarantine_id = CASE WHEN erased THEN NULL ELSE $4 END
                  WHERE tenant_id = $5 AND task_id = $6 AND proposal_id = $7",
                 &[
                     &disp_str,

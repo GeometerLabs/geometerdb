@@ -306,7 +306,8 @@ pub fn merge_task(
                 operation: required_op,
             },
         );
-        let principal_still_authorized = acl_dec.allowed
+        let principal_still_authorized = !prop.erased
+            && acl_dec.allowed
             && !prop
                 .subject_id
                 .as_deref()

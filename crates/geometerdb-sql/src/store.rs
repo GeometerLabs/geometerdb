@@ -2574,7 +2574,8 @@ impl GeometerSqlStore for SqliteStore {
         let conn = self.conn.lock();
         let changed = conn.execute(
             "UPDATE task_proposals
-             SET disposition = ?1, reason_code = ?2
+             SET disposition = ?1,
+                 reason_code = CASE WHEN erased = 1 THEN 'erased' ELSE ?2 END
              WHERE tenant_id = ?3 AND proposal_id = ?4",
             params![
                 merge_disposition_as_str(disposition),
@@ -2654,7 +2655,10 @@ impl GeometerSqlStore for SqliteStore {
 
             tx.execute(
                 "UPDATE task_proposals
-                 SET disposition = ?1, reason_code = ?2, created_fact_id = ?3, quarantine_id = ?4
+                 SET disposition = ?1,
+                     reason_code = CASE WHEN erased = 1 THEN 'erased' ELSE ?2 END,
+                     created_fact_id = CASE WHEN erased = 1 THEN NULL ELSE ?3 END,
+                     quarantine_id = CASE WHEN erased = 1 THEN NULL ELSE ?4 END
                  WHERE tenant_id = ?5 AND task_id = ?6 AND proposal_id = ?7",
                 params![
                     merge_disposition_as_str(item.disposition),

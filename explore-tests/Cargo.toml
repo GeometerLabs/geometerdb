@@ -1,0 +1,35 @@
+# Purpose: Standalone verification workspace running native Rust `geo-search` DPOR / SleepSets
+#          concurrency & erasure exploration and `geo-replay` witness minimization against real
+#          in-memory SQLite `GeometerDb` instances.
+# Architectural layer: Standalone dev/test workspace excluded from the shipped Apache-2.0
+#                      `geometerdb` workspace so `make licences`, `make layers`, `make isolation`,
+#                      `make purity`, and `make boundary` remain strictly green.
+
+[workspace]
+
+[package]
+name = "geometerdb-explore-tests"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+publish = false
+description = "Controlled concurrency, erasure, and action-lifecycle exploration suite for GeometerDB using geo-search and geo-replay."
+
+[dependencies]
+geometerdb-core = { path = "../crates/geometerdb-core" }
+geometerdb-verify = { path = "../crates/geometerdb-verify", default-features = false }
+geometerdb-storage = { path = "../crates/geometerdb-storage" }
+geometerdb-sql = { path = "../crates/geometerdb-sql" }
+geometerdb-index = { path = "../crates/geometerdb-index" }
+geometerdb-query = { path = "../crates/geometerdb-query" }
+
+geo-contracts = { path = "../../monorepo/crates/geo-contracts" }
+geo-search = { path = "../../monorepo/crates/geo-search" }
+geo-replay = { path = "../../monorepo/crates/geo-replay" }
+geo-workloads = { path = "../../monorepo/crates/geo-workloads" }
+
+ed25519-dalek = { version = "=2.2.0", default-features = false, features = ["std"] }
+hex = "=0.4.3"
+serde = { version = "=1.0.229", features = ["derive"] }
+serde_json = "=1.0.154"
+sha2 = { version = "=0.11.1", default-features = false }

@@ -4,6 +4,7 @@
 
 [workspace]
 resolver = "2"
+exclude = ["explore-tests"]
 members = [
   "crates/geometerdb-core",
   "crates/geometerdb-verify",

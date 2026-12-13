@@ -1,5 +1,6 @@
 # Build artifacts
 /target
+/explore-tests/target
 **/*.rs.bk
 *.pdb
 
