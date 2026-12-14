@@ -537,12 +537,33 @@ dependencies = [
 ]
 
 [[package]]
+name = "geometerdb"
+version = "0.1.0"
+dependencies = [
+ "ed25519-dalek",
+ "geometerdb-core",
+ "geometerdb-index",
+ "geometerdb-query",
+ "geometerdb-sql",
+ "geometerdb-storage",
+ "geometerdb-verify",
+ "getrandom 0.4.3",
+ "hex",
+ "serde",
+ "serde_json",
+ "sha2 0.11.1",
+ "tempfile",
+ "uuid",
+]
+
+[[package]]
 name = "geometerdb-cli"
 version = "0.1.0"
 dependencies = [
  "chrono",
  "clap",
  "ed25519-dalek",
+ "geometerdb",
  "geometerdb-core",
  "geometerdb-index",
  "geometerdb-query",
@@ -555,6 +576,7 @@ dependencies = [
  "serde_json",
  "sha2 0.11.1",
  "tempfile",
+ "tokio",
  "uuid",
 ]
 

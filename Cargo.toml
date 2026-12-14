@@ -12,6 +12,7 @@ members = [
   "crates/geometerdb-sql",
   "crates/geometerdb-index",
   "crates/geometerdb-query",
+  "crates/geometerdb",
   "crates/geometerdb-cli",
 ]
 
@@ -30,6 +31,7 @@ geometerdb-storage = { path = "crates/geometerdb-storage" }
 geometerdb-sql = { path = "crates/geometerdb-sql" }
 geometerdb-index = { path = "crates/geometerdb-index" }
 geometerdb-query = { path = "crates/geometerdb-query" }
+geometerdb = { path = "crates/geometerdb" }
 
 # Pure-Rust crypto & encoding (zero OpenSSL / C crypto)
 ed25519-dalek = { version = "=2.2.0", default-features = false, features = ["std", "zeroize"] }

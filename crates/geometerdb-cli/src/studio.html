@@ -1,0 +1,1034 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>GeometerDB Studio</title>
+  <style>
+    :root {
+      color-scheme: light dark;
+      --bg: #f6f7f9;
+      --surface: #ffffff;
+      --surface-alt: #f0f2f5;
+      --border: #d8dee6;
+      --text: #141920;
+      --muted: #5a6575;
+      --accent: #1d4ed8;
+      --accent-hover: #1e40af;
+      --green-bg: #dcfce7;
+      --green-fg: #166534;
+      --red-bg: #fee2e2;
+      --red-fg: #991b1b;
+      --amber-bg: #fef3c7;
+      --amber-fg: #92400e;
+      --blue-bg: #dbeafe;
+      --blue-fg: #1e40af;
+      --gray-bg: #e5e7eb;
+      --gray-fg: #374151;
+      --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace;
+      --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+    }
+
+    @media (prefers-color-scheme: dark) {
+      :root:not([data-theme="light"]) {
+        --bg: #0d1117;
+        --surface: #161b22;
+        --surface-alt: #1f2630;
+        --border: #30363d;
+        --text: #e6edf3;
+        --muted: #8b949e;
+        --accent: #58a6ff;
+        --accent-hover: #79b8ff;
+        --green-bg: #123624;
+        --green-fg: #7ee787;
+        --red-bg: #3c1618;
+        --red-fg: #ff7b72;
+        --amber-bg: #3b290b;
+        --amber-fg: #f2cc60;
+        --blue-bg: #132c4c;
+        --blue-fg: #79c0ff;
+        --gray-bg: #262c36;
+        --gray-fg: #c9d1d9;
+      }
+    }
+
+    :root[data-theme="dark"] {
+      --bg: #0d1117;
+      --surface: #161b22;
+      --surface-alt: #1f2630;
+      --border: #30363d;
+      --text: #e6edf3;
+      --muted: #8b949e;
+      --accent: #58a6ff;
+      --accent-hover: #79b8ff;
+      --green-bg: #123624;
+      --green-fg: #7ee787;
+      --red-bg: #3c1618;
+      --red-fg: #ff7b72;
+      --amber-bg: #3b290b;
+      --amber-fg: #f2cc60;
+      --blue-bg: #132c4c;
+      --blue-fg: #79c0ff;
+      --gray-bg: #262c36;
+      --gray-fg: #c9d1d9;
+    }
+
+    * { box-sizing: border-box; }
+
+    body {
+      margin: 0;
+      font-family: var(--sans);
+      background: var(--bg);
+      color: var(--text);
+      font-size: 14px;
+      line-height: 1.5;
+    }
+
+    header {
+      background: var(--surface);
+      border-bottom: 1px solid var(--border);
+      padding: 14px 24px;
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      position: sticky;
+      top: 0;
+      z-index: 20;
+    }
+
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      flex-wrap: wrap;
+    }
+
+    .brand h1 {
+      margin: 0;
+      font-size: 17px;
+      font-weight: 650;
+      letter-spacing: -0.01em;
+    }
+
+    .stats {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+
+    .badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      padding: 2px 9px;
+      border-radius: 999px;
+      font-size: 12px;
+      font-weight: 550;
+      background: var(--surface-alt);
+      border: 1px solid var(--border);
+      color: var(--text);
+    }
+
+    .badge.mono { font-family: var(--mono); font-size: 11.5px; }
+    .pill {
+      display: inline-block;
+      padding: 2px 8px;
+      border-radius: 999px;
+      font-size: 11.5px;
+      font-weight: 600;
+      white-space: nowrap;
+    }
+    .pill-green { background: var(--green-bg); color: var(--green-fg); }
+    .pill-red { background: var(--red-bg); color: var(--red-fg); }
+    .pill-amber { background: var(--amber-bg); color: var(--amber-fg); }
+    .pill-blue { background: var(--blue-bg); color: var(--blue-fg); }
+    .pill-gray { background: var(--gray-bg); color: var(--gray-fg); }
+
+    .actions {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+
+    button {
+      font-family: inherit;
+      font-size: 13px;
+      font-weight: 550;
+      padding: 6px 12px;
+      border-radius: 6px;
+      border: 1px solid var(--border);
+      background: var(--surface);
+      color: var(--text);
+      cursor: pointer;
+    }
+    button:hover { background: var(--surface-alt); }
+    button:disabled { opacity: 0.55; cursor: not-allowed; }
+    button.primary {
+      background: var(--accent);
+      color: #ffffff;
+      border-color: var(--accent);
+    }
+    button.primary:hover { background: var(--accent-hover); }
+    button.danger {
+      background: var(--red-bg);
+      color: var(--red-fg);
+      border-color: transparent;
+    }
+    button.success {
+      background: var(--green-bg);
+      color: var(--green-fg);
+      border-color: transparent;
+    }
+
+    .tabs {
+      display: flex;
+      gap: 4px;
+      padding: 0 24px;
+      background: var(--surface);
+      border-bottom: 1px solid var(--border);
+      overflow-x: auto;
+    }
+
+    .tab-btn {
+      border: none;
+      border-bottom: 2px solid transparent;
+      border-radius: 0;
+      background: transparent;
+      padding: 11px 16px;
+      color: var(--muted);
+      font-weight: 600;
+    }
+    .tab-btn:hover { background: transparent; color: var(--text); }
+    .tab-btn.active {
+      color: var(--accent);
+      border-bottom-color: var(--accent);
+    }
+
+    main {
+      max-width: 1320px;
+      margin: 0 auto;
+      padding: 20px 24px 48px;
+    }
+
+    .tab-panel { display: none; }
+    .tab-panel.active { display: block; }
+
+    .toast {
+      margin-bottom: 14px;
+      padding: 10px 14px;
+      border-radius: 6px;
+      border: 1px solid var(--border);
+      background: var(--surface);
+      font-size: 13px;
+      display: none;
+    }
+    .toast.show { display: block; }
+    .toast.ok { border-color: var(--green-fg); background: var(--green-bg); color: var(--green-fg); }
+    .toast.err { border-color: var(--red-fg); background: var(--red-bg); color: var(--red-fg); }
+
+    .grid-2 {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 16px;
+      margin-bottom: 16px;
+    }
+    @media (max-width: 960px) {
+      .grid-2 { grid-template-columns: 1fr; }
+    }
+
+    .card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 16px;
+      margin-bottom: 16px;
+    }
+
+    .card-header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      margin-bottom: 12px;
+      flex-wrap: wrap;
+    }
+
+    .card h2 {
+      margin: 0;
+      font-size: 15px;
+      font-weight: 650;
+    }
+
+    .muted { color: var(--muted); font-size: 12.5px; }
+
+    .form-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(170px, 1fr));
+      gap: 10px;
+      margin-bottom: 10px;
+    }
+
+    label {
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+      font-size: 12px;
+      font-weight: 600;
+      color: var(--muted);
+    }
+
+    input[type="text"], input[type="number"], select, textarea {
+      font-family: inherit;
+      font-size: 13px;
+      padding: 7px 9px;
+      border-radius: 6px;
+      border: 1px solid var(--border);
+      background: var(--bg);
+      color: var(--text);
+      width: 100%;
+    }
+    textarea {
+      font-family: var(--mono);
+      font-size: 12px;
+      resize: vertical;
+    }
+
+    .table-wrap {
+      overflow-x: auto;
+      border: 1px solid var(--border);
+      border-radius: 6px;
+    }
+
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 13px;
+    }
+
+    th, td {
+      text-align: left;
+      padding: 9px 11px;
+      border-bottom: 1px solid var(--border);
+      vertical-align: top;
+    }
+
+    th {
+      background: var(--surface-alt);
+      font-weight: 650;
+      font-size: 12px;
+      color: var(--muted);
+      white-space: nowrap;
+    }
+
+    tr:last-child td { border-bottom: none; }
+    tbody tr.clickable { cursor: pointer; }
+    tbody tr.clickable:hover { background: var(--surface-alt); }
+    tbody tr.selected { background: var(--blue-bg); }
+
+    code, pre {
+      font-family: var(--mono);
+      font-size: 12px;
+    }
+
+    pre {
+      margin: 8px 0 0;
+      padding: 12px;
+      border-radius: 6px;
+      background: var(--surface-alt);
+      border: 1px solid var(--border);
+      overflow-x: auto;
+      max-height: 360px;
+    }
+
+    .timeline {
+      list-style: none;
+      margin: 10px 0 0;
+      padding: 0;
+      border-left: 2px solid var(--border);
+      margin-left: 6px;
+    }
+    .timeline li {
+      position: relative;
+      padding: 6px 0 6px 16px;
+      font-size: 13px;
+    }
+    .timeline li::before {
+      content: "";
+      position: absolute;
+      left: -6px;
+      top: 12px;
+      width: 10px;
+      height: 10px;
+      border-radius: 50%;
+      background: var(--accent);
+      border: 2px solid var(--surface);
+    }
+
+    .verify-banner {
+      padding: 12px 14px;
+      border-radius: 6px;
+      font-weight: 650;
+      margin-bottom: 12px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      flex-wrap: wrap;
+    }
+    .verify-banner.pass { background: var(--green-bg); color: var(--green-fg); }
+    .verify-banner.fail { background: var(--red-bg); color: var(--red-fg); }
+
+    .check-list {
+      list-style: none;
+      padding: 0;
+      margin: 6px 0 12px;
+    }
+    .check-list li {
+      padding: 5px 8px;
+      border-bottom: 1px solid var(--border);
+      font-size: 12.5px;
+      font-family: var(--mono);
+    }
+    .check-list li:last-child { border-bottom: none; }
+
+    .empty {
+      padding: 20px;
+      text-align: center;
+      color: var(--muted);
+      font-size: 13px;
+    }
+  </style>
+</head>
+<body>
+  <header>
+    <div class="brand">
+      <h1>GeometerDB Studio</h1>
+      <span id="hdr-backend" class="badge mono">backend: ...</span>
+      <span id="hdr-tenant" class="badge mono">tenant: ...</span>
+      <div class="stats">
+        <span id="hdr-facts" class="badge">Facts: 0</span>
+        <span id="hdr-actions" class="badge">Actions: 0</span>
+        <span id="hdr-quarantine" class="badge">Quarantine: 0</span>
+      </div>
+    </div>
+    <div class="actions">
+      <button id="btn-seed" class="primary">Seed Demo Scenario</button>
+      <button id="btn-refresh">Refresh</button>
+      <button id="btn-theme" title="Toggle light or dark theme">Theme</button>
+    </div>
+  </header>
+
+  <nav class="tabs" role="tablist">
+    <button class="tab-btn active" data-tab="facts">Facts &amp; Ask</button>
+    <button class="tab-btn" data-tab="actions">Actions &amp; Timeline</button>
+    <button class="tab-btn" data-tab="quarantine">Quarantine</button>
+    <button class="tab-btn" data-tab="verify">Verify Receipt</button>
+  </nav>
+
+  <main>
+    <div id="toast" class="toast" role="status"></div>
+
+    <!-- TAB 1: FACTS & ASK -->
+    <section id="tab-facts" class="tab-panel active">
+      <div class="grid-2">
+        <div class="card">
+          <div class="card-header">
+            <h2>+ Put Fact</h2>
+            <span class="muted">Direct trusted write (official world fact or working note)</span>
+          </div>
+          <form id="form-put-fact">
+            <div class="form-grid">
+              <label>Entity
+                <input type="text" id="pf-entity" placeholder="policy_india_credit" required />
+              </label>
+              <label>Predicate
+                <input type="text" id="pf-predicate" placeholder="policy.max_credit_inr" required />
+              </label>
+              <label>Value (JSON or text)
+                <input type="text" id="pf-value" placeholder='{"max_credit_inr": 5000}' required />
+              </label>
+              <label>Tier
+                <select id="pf-official">
+                  <option value="true" selected>Official (World)</option>
+                  <option value="false">Note (Opinion)</option>
+                </select>
+              </label>
+              <label>Branch
+                <input type="text" id="pf-branch" placeholder="india_retail" />
+              </label>
+              <label>Customer (optional)
+                <input type="text" id="pf-customer" placeholder="cust_418" />
+              </label>
+              <label>Source (optional)
+                <input type="text" id="pf-source" placeholder="Policy memo #42" />
+              </label>
+              <label>Search text (optional)
+                <input type="text" id="pf-search" placeholder="credit limit policy" />
+              </label>
+            </div>
+            <button type="submit" class="primary">Save Fact</button>
+          </form>
+        </div>
+
+        <div class="card">
+          <div class="card-header">
+            <h2>Ask as Agent</h2>
+            <span class="muted">Scoped recall returning authorized facts + signed ContextReceipt</span>
+          </div>
+          <form id="form-ask">
+            <div class="form-grid">
+              <label>Agent
+                <input type="text" id="ask-agent" value="support_bot" placeholder="support_bot" />
+              </label>
+              <label>Question
+                <input type="text" id="ask-question" value="credit limit cust_418" required />
+              </label>
+              <label>Customer (optional)
+                <input type="text" id="ask-customer" placeholder="cust_418" />
+              </label>
+              <label>Branch (optional)
+                <input type="text" id="ask-branch" placeholder="india_retail" />
+              </label>
+              <label>Top K
+                <input type="number" id="ask-topk" value="10" min="1" max="100" />
+              </label>
+            </div>
+            <div class="actions">
+              <button type="submit" class="primary">Run Scoped Ask</button>
+              <button type="button" id="btn-ask-to-verify" disabled>Send Receipt to Verifier</button>
+            </div>
+          </form>
+          <div id="ask-output" style="margin-top: 12px;"></div>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-header">
+          <h2>Active Facts</h2>
+          <span id="facts-count-label" class="muted">Loading...</span>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Tier</th>
+                <th>Entity</th>
+                <th>Predicate</th>
+                <th>Value</th>
+                <th>Customer</th>
+                <th>Branch</th>
+                <th>Fact ID</th>
+              </tr>
+            </thead>
+            <tbody id="facts-tbody">
+              <tr><td colspan="7" class="empty">Loading facts...</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <!-- TAB 2: ACTIONS & TIMELINE -->
+    <section id="tab-actions" class="tab-panel">
+      <div class="card">
+        <div class="card-header">
+          <h2>Action Receipts</h2>
+          <span class="muted">Click any row to reconstruct its plain-English audit timeline</span>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Outcome</th>
+                <th>Receipt ID</th>
+                <th>Action</th>
+                <th>Agent</th>
+                <th>Customer</th>
+                <th>External Ref / Reason</th>
+                <th>Committed At</th>
+              </tr>
+            </thead>
+            <tbody id="actions-tbody">
+              <tr><td colspan="7" class="empty">Loading actions...</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+
+      <div id="action-detail-card" class="card" style="display: none;">
+        <div class="card-header">
+          <div>
+            <h2 id="detail-title">Action Timeline</h2>
+            <div id="detail-meta" class="muted"></div>
+          </div>
+          <button id="btn-send-verifier" class="primary">Send to Verifier</button>
+        </div>
+        <ul id="detail-timeline" class="timeline"></ul>
+        <details style="margin-top: 14px;">
+          <summary style="cursor: pointer; font-weight: 600;">Raw Signed ActionReceipt JSON</summary>
+          <pre id="detail-receipt-json"></pre>
+        </details>
+      </div>
+    </section>
+
+    <!-- TAB 3: QUARANTINE -->
+    <section id="tab-quarantine" class="tab-panel">
+      <div class="card">
+        <div class="card-header">
+          <h2>Quarantined Proposals</h2>
+          <span class="muted">Agent writes touching official world facts or flagged by screening wait here for review</span>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Status</th>
+                <th>Quarantine ID</th>
+                <th>Guard Code</th>
+                <th>Proposed Fact</th>
+                <th>Customer / Extractor</th>
+                <th>Review Action</th>
+              </tr>
+            </thead>
+            <tbody id="quarantine-tbody">
+              <tr><td colspan="6" class="empty">Loading quarantine queue...</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <!-- TAB 4: VERIFY RECEIPT -->
+    <section id="tab-verify" class="tab-panel">
+      <div class="card">
+        <div class="card-header">
+          <h2>Offline Cryptographic Receipt Verifier</h2>
+          <div class="actions">
+            <button type="button" id="btn-load-latest">Load Latest Action Receipt</button>
+            <button type="button" id="btn-fill-pubkey">Use DB Pubkey</button>
+          </div>
+        </div>
+        <div class="form-grid" style="grid-template-columns: 1fr;">
+          <label>Receipt JSON (ContextReceipt, ActionReceipt, ErasureReceipt, SnapshotManifest, or Chain)
+            <textarea id="verify-json" rows="12" placeholder='Paste a signed geometer-memory-attest/1 receipt JSON document here...'></textarea>
+          </label>
+          <label>Expected Ed25519 Signer Public Key Hex (optional — leave blank for self-consistent envelope check)
+            <input type="text" id="verify-pubkey" placeholder="64-char lowercase hex public key" />
+          </label>
+        </div>
+        <button id="btn-run-verify" class="primary">Verify Offline</button>
+
+        <div id="verify-output" style="margin-top: 16px;"></div>
+      </div>
+    </section>
+  </main>
+
+  <script>
+    const state = {
+      pubkey: "",
+      selectedReceipt: null,
+      lastAskReceipt: null,
+      actions: [],
+    };
+
+    function esc(v) {
+      return String(v ?? "")
+        .replace(/&/g, "&amp;")
+        .replace(/</g, "&lt;")
+        .replace(/>/g, "&gt;")
+        .replace(/"/g, "&quot;")
+        .replace(/'/g, "&#39;");
+    }
+
+    function fmtTs(ms) {
+      if (!ms || Number.isNaN(Number(ms))) return "-";
+      try { return new Date(Number(ms)).toISOString().replace("T", " ").replace(".000Z", "Z"); }
+      catch { return String(ms); }
+    }
+
+    function showToast(msg, kind = "ok") {
+      const el = document.getElementById("toast");
+      el.textContent = msg;
+      el.className = "toast show " + kind;
+      clearTimeout(showToast._t);
+      showToast._t = setTimeout(() => { el.className = "toast"; }, 6000);
+    }
+
+    async function api(method, path, body) {
+      const opts = { method, headers: { "Accept": "application/json" } };
+      if (body !== undefined) {
+        opts.headers["Content-Type"] = "application/json";
+        opts.body = JSON.stringify(body);
+      }
+      const res = await fetch(path, opts);
+      const text = await res.text();
+      let data = {};
+      if (text) {
+        try { data = JSON.parse(text); } catch { data = { raw: text }; }
+      }
+      if (!res.ok) {
+        throw new Error(data.error || ("HTTP " + res.status));
+      }
+      return data;
+    }
+
+    function switchTab(name) {
+      document.querySelectorAll(".tab-btn").forEach(b => {
+        b.classList.toggle("active", b.dataset.tab === name);
+      });
+      document.querySelectorAll(".tab-panel").forEach(p => {
+        p.classList.toggle("active", p.id === "tab-" + name);
+      });
+    }
+
+    document.querySelectorAll(".tab-btn").forEach(btn => {
+      btn.addEventListener("click", () => switchTab(btn.dataset.tab));
+    });
+
+    document.getElementById("btn-theme").addEventListener("click", () => {
+      const root = document.documentElement;
+      const cur = root.getAttribute("data-theme");
+      if (cur === "dark") root.setAttribute("data-theme", "light");
+      else if (cur === "light") root.setAttribute("data-theme", "dark");
+      else {
+        const dark = window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches;
+        root.setAttribute("data-theme", dark ? "light" : "dark");
+      }
+    });
+
+    function outcomePill(outcome) {
+      const s = String(outcome || "");
+      if (s === "committed") return '<span class="pill pill-green">Committed</span>';
+      if (s === "committed_unconditional_warning") return '<span class="pill pill-amber">Committed (Warning)</span>';
+      if (s === "awaiting_reconciliation") return '<span class="pill pill-amber">Awaiting Reconciliation</span>';
+      return '<span class="pill pill-red">Blocked (' + esc(s) + ')</span>';
+    }
+
+    function quarantineStatusPill(status) {
+      const s = String(status || "");
+      if (s === "pending") return '<span class="pill pill-amber">Pending</span>';
+      if (s === "approved") return '<span class="pill pill-green">Approved</span>';
+      return '<span class="pill pill-gray">Rejected</span>';
+    }
+
+    async function refreshHeader() {
+      const [health, status] = await Promise.all([
+        api("GET", "/v1/health"),
+        api("GET", "/v1/status"),
+      ]);
+      state.pubkey = status.verifying_key_hex || health.verifying_key_hex || "";
+      document.getElementById("hdr-backend").textContent = "backend: " + (health.backend || "sqlite");
+      document.getElementById("hdr-tenant").textContent = "tenant: " + (status.tenant || health.tenant || "default");
+      document.getElementById("hdr-facts").textContent = "Facts: " + (status.active_facts ?? 0);
+      document.getElementById("hdr-actions").textContent = "Actions: " + (status.action_commits ?? 0);
+      document.getElementById("hdr-quarantine").textContent = "Quarantine: " + (status.pending_quarantine ?? 0);
+    }
+
+    async function loadFacts() {
+      const data = await api("GET", "/v1/facts?limit=200");
+      const facts = data.facts || [];
+      document.getElementById("facts-count-label").textContent = facts.length + " active fact(s)";
+      const tbody = document.getElementById("facts-tbody");
+      if (!facts.length) {
+        tbody.innerHTML = '<tr><td colspan="7" class="empty">No active facts yet. Click "Seed Demo Scenario" or add a fact above.</td></tr>';
+        return;
+      }
+      tbody.innerHTML = facts.map(f => {
+        const tier = f.official
+          ? '<span class="pill pill-blue">Official</span>'
+          : '<span class="pill pill-gray">Note</span>';
+        return "<tr>"
+          + "<td>" + tier + "</td>"
+          + "<td><code>" + esc(f.entity) + "</code></td>"
+          + "<td><code>" + esc(f.predicate) + "</code></td>"
+          + "<td><code>" + esc(JSON.stringify(f.value)) + "</code></td>"
+          + "<td>" + (f.customer ? "<code>" + esc(f.customer) + "</code>" : '<span class="muted">-</span>') + "</td>"
+          + "<td>" + (f.branch ? "<code>" + esc(f.branch) + "</code>" : '<span class="muted">-</span>') + "</td>"
+          + "<td><code class=\"muted\">" + esc(f.fact_id) + "</code></td>"
+          + "</tr>";
+      }).join("");
+    }
+
+    async function loadActions() {
+      const data = await api("GET", "/v1/actions?limit=100");
+      const actions = data.actions || [];
+      state.actions = actions;
+      const tbody = document.getElementById("actions-tbody");
+      if (!actions.length) {
+        tbody.innerHTML = '<tr><td colspan="7" class="empty">No action receipts recorded yet. Click "Seed Demo Scenario" to generate sample actions.</td></tr>';
+        return;
+      }
+      tbody.innerHTML = actions.map(a => {
+        const refOrReason = a.external_commit_ref || a.abort_reason || "-";
+        return '<tr class="clickable" data-receipt-id="' + esc(a.receipt_id) + '">'
+          + "<td>" + outcomePill(a.outcome) + "</td>"
+          + "<td><code>" + esc(a.receipt_id) + "</code></td>"
+          + "<td><code>" + esc(a.action_kind) + "</code></td>"
+          + "<td><code>" + esc(a.principal_id) + "</code></td>"
+          + "<td>" + (a.delegated_subject_id ? "<code>" + esc(a.delegated_subject_id) + "</code>" : '<span class="muted">-</span>') + "</td>"
+          + "<td>" + esc(refOrReason) + "</td>"
+          + "<td>" + esc(fmtTs(a.committed_at_ms)) + "</td>"
+          + "</tr>";
+      }).join("");
+
+      tbody.querySelectorAll("tr.clickable").forEach(row => {
+        row.addEventListener("click", () => {
+          tbody.querySelectorAll("tr").forEach(r => r.classList.remove("selected"));
+          row.classList.add("selected");
+          inspectAction(row.dataset.receiptId);
+        });
+      });
+    }
+
+    async function inspectAction(receiptId) {
+      try {
+        const data = await api("GET", "/v1/actions/" + encodeURIComponent(receiptId));
+        const exp = data.explanation || data;
+        state.selectedReceipt = exp.action_receipt;
+        const card = document.getElementById("action-detail-card");
+        card.style.display = "block";
+        document.getElementById("detail-title").textContent = "Timeline: " + receiptId;
+        document.getElementById("detail-meta").innerHTML =
+          outcomePill(exp.outcome)
+          + " &middot; Preconditions: <strong>" + esc(exp.precondition_count) + "</strong>"
+          + " &middot; ACL changed: <strong>" + (exp.acl_changed_between_read_and_commit ? "YES" : "no") + "</strong>";
+        const tl = document.getElementById("detail-timeline");
+        const lines = exp.plain_english_timeline || [];
+        tl.innerHTML = lines.length
+          ? lines.map(line => "<li>" + esc(line) + "</li>").join("")
+          : "<li>No timeline entries recorded.</li>";
+        document.getElementById("detail-receipt-json").textContent =
+          JSON.stringify(exp.action_receipt, null, 2);
+      } catch (err) {
+        showToast("Failed to load action timeline: " + err.message, "err");
+      }
+    }
+
+    async function loadQuarantine() {
+      const data = await api("GET", "/v1/quarantine");
+      const items = data.items || [];
+      const tbody = document.getElementById("quarantine-tbody");
+      if (!items.length) {
+        tbody.innerHTML = '<tr><td colspan="6" class="empty">Quarantine queue is empty.</td></tr>';
+        return;
+      }
+      tbody.innerHTML = items.map(item => {
+        const pf = item.proposed_fact_json || {};
+        const target = pf.entity_id && pf.predicate
+          ? "<code>" + esc(pf.entity_id) + ":" + esc(pf.predicate) + "</code> = <code>" + esc(JSON.stringify(pf.value)) + "</code>"
+          : "<code>" + esc(JSON.stringify(pf)) + "</code>";
+        const who = [item.subject_id ? "cust:" + item.subject_id : null, item.extractor_id ? "agent:" + item.extractor_id : null]
+          .filter(Boolean).join(" / ") || "-";
+        const actionCell = item.status === "pending"
+          ? '<div class="actions">'
+            + '<button class="success btn-q-approve" data-id="' + esc(item.quarantine_id) + '">Approve</button>'
+            + '<button class="danger btn-q-reject" data-id="' + esc(item.quarantine_id) + '">Reject</button>'
+            + "</div>"
+          : '<span class="muted">' + esc(item.decision_note || item.decided_by || "resolved") + "</span>";
+        return "<tr>"
+          + "<td>" + quarantineStatusPill(item.status) + "</td>"
+          + "<td><code>" + esc(item.quarantine_id) + "</code></td>"
+          + "<td><code>" + esc(item.guard_code) + "</code></td>"
+          + "<td>" + target + "</td>"
+          + "<td><code>" + esc(who) + "</code></td>"
+          + "<td>" + actionCell + "</td>"
+          + "</tr>";
+      }).join("");
+
+      tbody.querySelectorAll(".btn-q-approve").forEach(btn => {
+        btn.addEventListener("click", () => resolveQuarantineItem(btn.dataset.id, true));
+      });
+      tbody.querySelectorAll(".btn-q-reject").forEach(btn => {
+        btn.addEventListener("click", () => resolveQuarantineItem(btn.dataset.id, false));
+      });
+    }
+
+    async function resolveQuarantineItem(id, approve) {
+      try {
+        await api("POST", "/v1/quarantine/" + encodeURIComponent(id) + "/resolve", {
+          approve,
+          note: approve ? "Approved in GeometerDB Studio" : "Rejected in GeometerDB Studio",
+        });
+        showToast((approve ? "Approved " : "Rejected ") + id, "ok");
+        await refreshAll();
+      } catch (err) {
+        showToast("Quarantine action failed: " + err.message, "err");
+      }
+    }
+
+    async function refreshAll() {
+      try {
+        await Promise.all([refreshHeader(), loadFacts(), loadActions(), loadQuarantine()]);
+      } catch (err) {
+        showToast("Refresh failed: " + err.message, "err");
+      }
+    }
+
+    document.getElementById("btn-refresh").addEventListener("click", refreshAll);
+
+    document.getElementById("btn-seed").addEventListener("click", async () => {
+      const btn = document.getElementById("btn-seed");
+      btn.disabled = true;
+      try {
+        const res = await api("POST", "/v1/demo/seed", {});
+        showToast(res.summary || "Demo scenario seeded.", "ok");
+        await refreshAll();
+      } catch (err) {
+        showToast("Seed failed: " + err.message, "err");
+      } finally {
+        btn.disabled = false;
+      }
+    });
+
+    document.getElementById("form-put-fact").addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const rawVal = document.getElementById("pf-value").value;
+      let parsedVal = rawVal;
+      try { parsedVal = JSON.parse(rawVal); } catch {}
+      const payload = {
+        entity: document.getElementById("pf-entity").value.trim(),
+        predicate: document.getElementById("pf-predicate").value.trim(),
+        value: parsedVal,
+        official: document.getElementById("pf-official").value === "true",
+      };
+      const branch = document.getElementById("pf-branch").value.trim();
+      const customer = document.getElementById("pf-customer").value.trim();
+      const source = document.getElementById("pf-source").value.trim();
+      const search = document.getElementById("pf-search").value.trim();
+      if (branch) payload.branch = branch;
+      if (customer) payload.customer = customer;
+      if (source) payload.source = source;
+      if (search) payload.search_text = search;
+
+      try {
+        const res = await api("POST", "/v1/facts", payload);
+        showToast("Saved fact " + (res.fact ? res.fact.fact_id : ""), "ok");
+        e.target.reset();
+        await refreshAll();
+      } catch (err) {
+        showToast("Put fact failed: " + err.message, "err");
+      }
+    });
+
+    document.getElementById("form-ask").addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const payload = {
+        question: document.getElementById("ask-question").value.trim(),
+        top_k: Number(document.getElementById("ask-topk").value) || 10,
+      };
+      const agent = document.getElementById("ask-agent").value.trim();
+      const customer = document.getElementById("ask-customer").value.trim();
+      const branch = document.getElementById("ask-branch").value.trim();
+      if (agent) payload.agent = agent;
+      if (customer) payload.customer = customer;
+      if (branch) payload.branch = branch;
+
+      const out = document.getElementById("ask-output");
+      try {
+        const res = await api("POST", "/v1/ask", payload);
+        state.lastAskReceipt = res.receipt || null;
+        document.getElementById("btn-ask-to-verify").disabled = !state.lastAskReceipt;
+        const facts = res.facts || [];
+        const rows = facts.length
+          ? facts.map(f => "<li><code>" + esc(f.entity) + ":" + esc(f.predicate) + "</code> = <code>" + esc(JSON.stringify(f.value)) + "</code></li>").join("")
+          : '<li class="muted">No authorized facts matched this scope.</li>';
+        out.innerHTML =
+          "<div><strong>Returned " + facts.length + " authorized fact(s)</strong></div>"
+          + '<ul style="margin:6px 0 10px 18px;padding:0;">' + rows + "</ul>"
+          + "<details><summary style=\"cursor:pointer;font-weight:600;\">Signed ContextReceipt JSON</summary>"
+          + "<pre>" + esc(JSON.stringify(res.receipt, null, 2)) + "</pre></details>";
+      } catch (err) {
+        out.innerHTML = '<div class="pill pill-red">Error: ' + esc(err.message) + "</div>";
+      }
+    });
+
+    document.getElementById("btn-ask-to-verify").addEventListener("click", () => {
+      if (!state.lastAskReceipt) return;
+      document.getElementById("verify-json").value = JSON.stringify(state.lastAskReceipt, null, 2);
+      switchTab("verify");
+    });
+
+    document.getElementById("btn-send-verifier").addEventListener("click", () => {
+      if (!state.selectedReceipt) return;
+      document.getElementById("verify-json").value = JSON.stringify(state.selectedReceipt, null, 2);
+      switchTab("verify");
+    });
+
+    document.getElementById("btn-fill-pubkey").addEventListener("click", () => {
+      if (state.pubkey) {
+        document.getElementById("verify-pubkey").value = state.pubkey;
+      } else {
+        showToast("No database public key loaded yet.", "err");
+      }
+    });
+
+    document.getElementById("btn-load-latest").addEventListener("click", async () => {
+      try {
+        const data = await api("GET", "/v1/actions?limit=1");
+        const list = data.actions || [];
+        if (!list.length) {
+          showToast("No action receipts in database yet. Seed the demo first.", "err");
+          return;
+        }
+        const rawEnvelope = list[0].envelope_json;
+        const parsed = typeof rawEnvelope === "string" ? JSON.parse(rawEnvelope) : rawEnvelope;
+        document.getElementById("verify-json").value = JSON.stringify(parsed, null, 2);
+        showToast("Loaded latest ActionReceipt (" + list[0].receipt_id + ")", "ok");
+      } catch (err) {
+        showToast("Failed to load latest receipt: " + err.message, "err");
+      }
+    });
+
+    document.getElementById("btn-run-verify").addEventListener("click", async () => {
+      const raw = document.getElementById("verify-json").value.trim();
+      const pubkey = document.getElementById("verify-pubkey").value.trim();
+      const out = document.getElementById("verify-output");
+      if (!raw) {
+        showToast("Paste a receipt JSON document first.", "err");
+        return;
+      }
+      let receiptPayload = raw;
+      try { receiptPayload = JSON.parse(raw); } catch {}
+      const body = { receipt: receiptPayload };
+      if (pubkey) body.pubkey = pubkey;
+
+      try {
+        const res = await api("POST", "/v1/verify", body);
+        const ok = res.status === "ok";
+        const checks = res.checks || [];
+        const boundaries = res.boundaries || [];
+        const checkHtml = checks.length
+          ? '<ul class="check-list">' + checks.map(c => {
+              const pass = c.passed !== false;
+              const pill = pass
+                ? '<span class="pill pill-green">PASS</span>'
+                : '<span class="pill pill-red">FAIL</span>';
+              return "<li>" + pill + " " + esc(c.claim || JSON.stringify(c)) + "</li>";
+            }).join("") + "</ul>"
+          : '<div class="muted">No checks returned.</div>';
+        const boundaryHtml = boundaries.length
+          ? '<ul class="check-list">' + boundaries.map(b =>
+              '<li><span class="pill pill-gray">BOUNDARY</span> ' + esc(typeof b === "string" ? b : JSON.stringify(b)) + "</li>"
+            ).join("") + "</ul>"
+          : '<div class="muted">None listed.</div>';
+
+        out.innerHTML =
+          '<div class="verify-banner ' + (ok ? "pass" : "fail") + '">'
+          + "<span>" + (ok ? "PASS — Cryptographic Verification Succeeded" : "FAIL — Verification Rejected (" + esc(res.raw_status || res.status) + ")") + "</span>"
+          + '<span class="mono">' + esc(res.kind || "") + (res.receipt_id ? " &middot; " + esc(res.receipt_id) : "") + "</span>"
+          + "</div>"
+          + "<strong>Checks (" + checks.length + ")</strong>" + checkHtml
+          + "<strong>Untested Boundaries (" + boundaries.length + ")</strong>" + boundaryHtml;
+      } catch (err) {
+        out.innerHTML = '<div class="verify-banner fail">Verification request error: ' + esc(err.message) + "</div>";
+      }
+    });
+
+    refreshAll();
+  </script>
+</body>
+</html>

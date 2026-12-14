@@ -15,6 +15,7 @@ name = "geometerdb"
 path = "src/main.rs"
 
 [dependencies]
+geometerdb = { workspace = true }
 geometerdb-core = { workspace = true }
 geometerdb-verify = { workspace = true }
 geometerdb-storage = { workspace = true }
@@ -31,4 +32,5 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 sha2 = { workspace = true }
 tempfile = { workspace = true }
+tokio = { workspace = true }
 uuid = { workspace = true }

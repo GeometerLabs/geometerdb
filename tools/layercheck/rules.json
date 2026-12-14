@@ -119,6 +119,24 @@
         "clap"
       ]
     },
+    "geometerdb": {
+      "description": "Unified ergonomic top-level Rust facade crate wrapping geometerdb-core/verify/storage/sql/index/query (no CLI/server)",
+      "allow_internal": [
+        "geometerdb-core",
+        "geometerdb-verify",
+        "geometerdb-storage",
+        "geometerdb-sql",
+        "geometerdb-index",
+        "geometerdb-query"
+      ],
+      "deny_crates": [
+        "axum",
+        "tonic",
+        "tower",
+        "tower-http",
+        "clap"
+      ]
+    },
     "geometerdb-cli": {
       "description": "Top-level geometerdb binary: may depend on any internal crate",
       "allow_internal": ["*"],

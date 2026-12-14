@@ -6,6 +6,9 @@
 
 mod bench_scoped;
 mod demo;
+mod mcp;
+mod serve;
+mod showcase;
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -232,6 +235,167 @@ enum Commands {
     Bench {
         #[command(subcommand)]
         sub: BenchCommands,
+    },
+    /// Run a self-contained 4-act live walkthrough (safe action, stale policy block, prompt-injection quarantine, erasure).
+    Demo {
+        /// Optional SQLite database path to persist the walkthrough state (defaults to in-memory).
+        #[arg(long)]
+        db: Option<PathBuf>,
+    },
+    /// Start the local HTTP API server and embedded GeometerDB Studio web inspector.
+    Serve {
+        /// Path to the local SQLite WAL database file (ignored when `--postgres-url` is set).
+        #[arg(long, default_value = "./geometer.db")]
+        db: PathBuf,
+        /// Host address to bind the HTTP server on.
+        #[arg(long, default_value = "127.0.0.1")]
+        host: String,
+        /// TCP port to bind the HTTP server on.
+        #[arg(long, default_value_t = 7432)]
+        port: u16,
+        /// Active tenant identifier.
+        #[arg(long, default_value = "default")]
+        tenant: String,
+        /// Seed the interactive showcase scenario on startup so Studio opens populated.
+        #[arg(long, default_value_t = false)]
+        demo: bool,
+    },
+    /// Run a local stdio MCP (Model Context Protocol) JSON-RPC 2.0 server for coding & AI agents.
+    Mcp {
+        /// Path to the local SQLite WAL database file (ignored when `--postgres-url` is set).
+        #[arg(long, default_value = "./geometer.db")]
+        db: PathBuf,
+        /// Active tenant identifier.
+        #[arg(long, default_value = "default")]
+        tenant: String,
+        /// Seed the interactive showcase scenario on startup.
+        #[arg(long, default_value_t = false)]
+        demo: bool,
+    },
+    /// Write an official fact (or working note with `--note`) directly into GeometerDB.
+    Put {
+        #[arg(long, default_value = "./geometer.db")]
+        db: PathBuf,
+        #[arg(long, default_value = "default")]
+        tenant: String,
+        /// Target entity ID (e.g. `policy_india_credit` or `cust_418`).
+        entity: String,
+        /// Predicate name (e.g. `policy.max_credit_inr`).
+        predicate: String,
+        /// Value parsed as JSON, falling back to a plain JSON string.
+        value: String,
+        /// Save as a working note (`Opinion`) instead of an official world fact.
+        #[arg(long, default_value_t = false)]
+        note: bool,
+        /// Customer / data-subject identifier for delegation and erasure.
+        #[arg(long = "customer", alias = "for")]
+        customer: Option<String>,
+        /// Taxonomy branch ID (auto-created under `org` if missing).
+        #[arg(long)]
+        branch: Option<String>,
+        /// Source provenance citation text.
+        #[arg(long)]
+        source: Option<String>,
+        /// Extra lexical search keywords for BM25 recall.
+        #[arg(long = "search-text")]
+        search_text: Option<String>,
+        /// Optional validity expiration timestamp (Unix milliseconds).
+        #[arg(long = "valid-until")]
+        valid_until: Option<i64>,
+    },
+    /// Grant an agent scoped branch, customer, or administrative access.
+    Allow {
+        #[arg(long, default_value = "./geometer.db")]
+        db: PathBuf,
+        #[arg(long, default_value = "default")]
+        tenant: String,
+        /// Agent or principal identifier (e.g. `support_bot`).
+        agent: String,
+        /// Taxonomy branch ID to grant access to (repeatable; defaults to `org`).
+        #[arg(long = "branch")]
+        branches: Vec<String>,
+        /// Restrict access strictly to a single customer / data-subject ID.
+        #[arg(long = "for", alias = "customer")]
+        customer: Option<String>,
+        /// Grant administrative roles (policy admin, privacy officer, curator).
+        #[arg(long, default_value_t = false)]
+        admin: bool,
+    },
+    /// Revoke all active ACL grants for an agent (bumping `acl_revision`).
+    Revoke {
+        #[arg(long, default_value = "./geometer.db")]
+        db: PathBuf,
+        #[arg(long, default_value = "default")]
+        tenant: String,
+        /// Agent or principal identifier to revoke.
+        agent: String,
+    },
+    /// Run a scoped recall query and return authorized facts with a signed ContextReceipt.
+    Ask {
+        #[arg(long, default_value = "./geometer.db")]
+        db: PathBuf,
+        #[arg(long, default_value = "default")]
+        tenant: String,
+        /// Natural-language or keyword question.
+        question: String,
+        /// Execute under a specific agent's stored ACL grants.
+        #[arg(long = "as", alias = "agent")]
+        agent: Option<String>,
+        /// Scope recall strictly to a customer / data-subject ID.
+        #[arg(long = "for", alias = "customer")]
+        customer: Option<String>,
+        /// Restrict recall to a taxonomy branch.
+        #[arg(long)]
+        branch: Option<String>,
+        /// Maximum number of authorized facts to return.
+        #[arg(long = "top-k", default_value_t = 10)]
+        top_k: usize,
+        /// Emit machine-readable JSON output.
+        #[arg(long, default_value_t = false)]
+        json: bool,
+    },
+    /// Submit a guarded, source-cited agent write proposal (merged or quarantined).
+    Propose {
+        #[arg(long, default_value = "./geometer.db")]
+        db: PathBuf,
+        #[arg(long, default_value = "default")]
+        tenant: String,
+        /// Proposing agent identifier.
+        #[arg(long = "as", alias = "agent")]
+        agent: String,
+        /// Target entity identifier.
+        entity: String,
+        /// Target predicate name.
+        predicate: String,
+        /// Proposed value parsed as JSON, falling back to a plain JSON string.
+        value: String,
+        /// Source provenance citation text.
+        #[arg(long)]
+        source: Option<String>,
+        /// Customer / data-subject identifier.
+        #[arg(long = "for", alias = "customer")]
+        customer: Option<String>,
+        /// Taxonomy branch identifier.
+        #[arg(long)]
+        branch: Option<String>,
+        /// Request official `World` plane promotion (always quarantined for human review).
+        #[arg(long, default_value_t = false)]
+        official: bool,
+    },
+    /// Cryptographically erase a customer across all 7 tables and emit a signed ErasureReceipt.
+    Forget {
+        #[arg(long, default_value = "./geometer.db")]
+        db: PathBuf,
+        #[arg(long, default_value = "default")]
+        tenant: String,
+        /// Customer / data-subject identifier to erase.
+        customer: String,
+        /// Erasure request reference or reason.
+        #[arg(long, default_value = "user-request")]
+        reason: String,
+        /// Optional path to write the signed ErasureReceipt JSON.
+        #[arg(long)]
+        out: Option<PathBuf>,
     },
 }
 
@@ -535,6 +699,112 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
                 json,
             } => cmd_bench_scoped_read(pg_url, scales, base_facts, iterations, json),
         },
+        Commands::Demo { db } => {
+            showcase::run_demo(db.as_deref(), pg_url)?;
+            Ok(ExitCode::SUCCESS)
+        }
+        Commands::Serve {
+            db,
+            host,
+            port,
+            tenant,
+            demo,
+        } => cmd_serve(&db, pg_url, &host, port, &tenant, demo),
+        Commands::Mcp { db, tenant, demo } => cmd_mcp(&db, pg_url, &tenant, demo),
+        Commands::Put {
+            db,
+            tenant,
+            entity,
+            predicate,
+            value,
+            note,
+            customer,
+            branch,
+            source,
+            search_text,
+            valid_until,
+        } => cmd_put(
+            &db,
+            pg_url,
+            &tenant,
+            &entity,
+            &predicate,
+            &value,
+            note,
+            customer.as_deref(),
+            branch.as_deref(),
+            source.as_deref(),
+            search_text.as_deref(),
+            valid_until,
+        ),
+        Commands::Allow {
+            db,
+            tenant,
+            agent,
+            branches,
+            customer,
+            admin,
+        } => cmd_allow(
+            &db,
+            pg_url,
+            &tenant,
+            &agent,
+            branches,
+            customer.as_deref(),
+            admin,
+        ),
+        Commands::Revoke { db, tenant, agent } => cmd_revoke(&db, pg_url, &tenant, &agent),
+        Commands::Ask {
+            db,
+            tenant,
+            question,
+            agent,
+            customer,
+            branch,
+            top_k,
+            json,
+        } => cmd_ask(
+            &db,
+            pg_url,
+            &tenant,
+            &question,
+            agent.as_deref(),
+            customer.as_deref(),
+            branch.as_deref(),
+            top_k,
+            json,
+        ),
+        Commands::Propose {
+            db,
+            tenant,
+            agent,
+            entity,
+            predicate,
+            value,
+            source,
+            customer,
+            branch,
+            official,
+        } => cmd_propose(
+            &db,
+            pg_url,
+            &tenant,
+            &agent,
+            &entity,
+            &predicate,
+            &value,
+            source.as_deref(),
+            customer.as_deref(),
+            branch.as_deref(),
+            official,
+        ),
+        Commands::Forget {
+            db,
+            tenant,
+            customer,
+            reason,
+            out,
+        } => cmd_forget(&db, pg_url, &tenant, &customer, &reason, out.as_deref()),
     }
 }
 
@@ -1666,6 +1936,330 @@ fn cmd_bench_scoped_read(
     }
 
     if report.all_parity_checks_passed {
+        Ok(ExitCode::SUCCESS)
+    } else {
+        Ok(ExitCode::FAILURE)
+    }
+}
+
+fn open_facade_db(
+    db_path: &Path,
+    postgres_url: Option<&str>,
+    tenant: &str,
+) -> Result<(geometerdb::GeometerDb, String), String> {
+    let (base, backend) = match postgres_url {
+        Some(url) => (
+            geometerdb::GeometerDb::open_postgres(url).map_err(format_query_error)?,
+            "postgres".to_string(),
+        ),
+        None => (
+            geometerdb::GeometerDb::open(db_path).map_err(format_query_error)?,
+            "sqlite".to_string(),
+        ),
+    };
+    let scoped = if tenant == base.tenant_id() {
+        base
+    } else {
+        base.tenant(tenant).map_err(format_query_error)?
+    };
+    Ok((scoped, backend))
+}
+
+fn parse_json_or_string(raw: &str) -> Value {
+    serde_json::from_str(raw).unwrap_or_else(|_| Value::String(raw.to_string()))
+}
+
+fn cmd_serve(
+    db_path: &Path,
+    postgres_url: Option<&str>,
+    host: &str,
+    port: u16,
+    tenant: &str,
+    seed_demo: bool,
+) -> Result<ExitCode, String> {
+    let (db, backend) = open_facade_db(db_path, postgres_url, tenant)?;
+    if seed_demo {
+        let summary = showcase::seed_interactive_showcase(&db)?;
+        println!("{summary}");
+    }
+    serve::run_server(db, backend, host, port)?;
+    Ok(ExitCode::SUCCESS)
+}
+
+fn cmd_mcp(
+    db_path: &Path,
+    postgres_url: Option<&str>,
+    tenant: &str,
+    seed_demo: bool,
+) -> Result<ExitCode, String> {
+    let (db, _) = open_facade_db(db_path, postgres_url, tenant)?;
+    if seed_demo {
+        let summary = showcase::seed_interactive_showcase(&db)?;
+        eprintln!("{summary}");
+    }
+    mcp::run_mcp_stdio(db)?;
+    Ok(ExitCode::SUCCESS)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn cmd_put(
+    db_path: &Path,
+    postgres_url: Option<&str>,
+    tenant: &str,
+    entity: &str,
+    predicate: &str,
+    raw_value: &str,
+    note: bool,
+    customer: Option<&str>,
+    branch: Option<&str>,
+    source: Option<&str>,
+    search_text: Option<&str>,
+    valid_until: Option<i64>,
+) -> Result<ExitCode, String> {
+    let (db, _) = open_facade_db(db_path, postgres_url, tenant)?;
+    let value = parse_json_or_string(raw_value);
+    let mut builder = db.put_fact(entity, predicate, value);
+    if note {
+        builder = builder.note();
+    } else {
+        builder = builder.official();
+    }
+    if let Some(c) = customer {
+        builder = builder.for_customer(c);
+    }
+    if let Some(b) = branch {
+        builder = builder.in_branch(b);
+    }
+    if let Some(s) = source {
+        builder = builder.source(s);
+    }
+    if let Some(st) = search_text {
+        builder = builder.search_text(st);
+    }
+    if let Some(vu) = valid_until {
+        builder = builder.valid_until(vu);
+    }
+
+    let fact = builder.save().map_err(format_query_error)?;
+    println!("SAVED FACT");
+    println!("  Fact ID:    {}", fact.fact_id);
+    println!("  Tier:       {}", if fact.official { "Official (World)" } else { "Note (Opinion)" });
+    println!("  Target:     {}:{}", fact.entity, fact.predicate);
+    println!("  Value:      {}", fact.value);
+    if let Some(ref b) = fact.branch {
+        println!("  Branch:     {b}");
+    }
+    if let Some(ref c) = fact.customer {
+        println!("  Customer:   {c}");
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn cmd_allow(
+    db_path: &Path,
+    postgres_url: Option<&str>,
+    tenant: &str,
+    agent: &str,
+    branches: Vec<String>,
+    customer: Option<&str>,
+    admin: bool,
+) -> Result<ExitCode, String> {
+    let (db, _) = open_facade_db(db_path, postgres_url, tenant)?;
+    let mut builder = db.allow(agent);
+    for b in &branches {
+        builder = builder.in_branch(b.as_str());
+    }
+    if let Some(c) = customer {
+        builder = builder.for_customer(c);
+    }
+    if admin {
+        builder = builder.admin();
+    }
+    let rev = builder.save().map_err(format_query_error)?;
+
+    println!("GRANTED ACL");
+    println!("  Agent:         {agent}");
+    println!(
+        "  Branches:      {}",
+        if branches.is_empty() {
+            "org".to_string()
+        } else {
+            branches.join(", ")
+        }
+    );
+    if let Some(c) = customer {
+        println!("  Customer:      {c}");
+    }
+    println!("  Admin:         {admin}");
+    println!("  ACL Revision:  {rev}");
+    Ok(ExitCode::SUCCESS)
+}
+
+fn cmd_revoke(
+    db_path: &Path,
+    postgres_url: Option<&str>,
+    tenant: &str,
+    agent: &str,
+) -> Result<ExitCode, String> {
+    let (db, _) = open_facade_db(db_path, postgres_url, tenant)?;
+    let rev = db.revoke(agent).map_err(format_query_error)?;
+    println!("REVOKED ACL");
+    println!("  Agent:         {agent}");
+    println!("  ACL Revision:  {rev}");
+    Ok(ExitCode::SUCCESS)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn cmd_ask(
+    db_path: &Path,
+    postgres_url: Option<&str>,
+    tenant: &str,
+    question: &str,
+    agent: Option<&str>,
+    customer: Option<&str>,
+    branch: Option<&str>,
+    top_k: usize,
+    as_json: bool,
+) -> Result<ExitCode, String> {
+    let (db, _) = open_facade_db(db_path, postgres_url, tenant)?;
+    let mut builder = db.ask(question).top_k(top_k.max(1));
+    if let Some(a) = agent {
+        builder = builder.as_agent(a);
+    }
+    if let Some(c) = customer {
+        builder = builder.for_customer(c);
+    }
+    if let Some(b) = branch {
+        builder = builder.in_branch(b);
+    }
+    let res = builder.run().map_err(format_query_error)?;
+
+    if as_json {
+        let out = serde_json::to_string_pretty(&res)
+            .map_err(|e| format!("Failed to serialize AskResult JSON: {e}"))?;
+        println!("{out}");
+        return Ok(ExitCode::SUCCESS);
+    }
+
+    println!("ASK RESULT");
+    println!("  Question:    \"{question}\"");
+    if let Some(a) = agent {
+        println!("  Agent:       {a}");
+    }
+    if let Some(c) = customer {
+        println!("  Customer:    {c}");
+    }
+    if let Some(b) = branch {
+        println!("  Branch:      {b}");
+    }
+    println!("  Receipt ID:  {}", res.receipt.payload.receipt_id);
+    println!("  Facts ({}):", res.facts.len());
+    if res.facts.is_empty() {
+        println!("    (no authorized facts matched this scope)");
+    } else {
+        for (i, f) in res.facts.iter().enumerate() {
+            println!(
+                "    {}. [{}] {}:{} = {} ({})",
+                i + 1,
+                if f.official { "Official" } else { "Note" },
+                f.entity,
+                f.predicate,
+                f.value,
+                f.fact_id
+            );
+        }
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn cmd_propose(
+    db_path: &Path,
+    postgres_url: Option<&str>,
+    tenant: &str,
+    agent: &str,
+    entity: &str,
+    predicate: &str,
+    raw_value: &str,
+    source: Option<&str>,
+    customer: Option<&str>,
+    branch: Option<&str>,
+    official: bool,
+) -> Result<ExitCode, String> {
+    let (db, _) = open_facade_db(db_path, postgres_url, tenant)?;
+    let value = parse_json_or_string(raw_value);
+    let mut builder = db.propose(agent, entity, predicate, value);
+    if let Some(s) = source {
+        builder = builder.from_source(s);
+    }
+    if let Some(c) = customer {
+        builder = builder.for_customer(c);
+    }
+    if let Some(b) = branch {
+        builder = builder.in_branch(b);
+    }
+    if official {
+        builder = builder.as_official();
+    }
+    let res = builder.submit_and_merge().map_err(format_query_error)?;
+
+    println!("PROPOSAL RESULT");
+    println!("  Task ID:       {}", res.task_id);
+    println!("  Proposal ID:   {}", res.proposal_id);
+    println!("  Disposition:   {}", res.disposition.as_str());
+    println!("  Reason:        {}", res.reason_code);
+    if let Some(ref fid) = res.fact_id {
+        println!("  Fact ID:       {fid}");
+    }
+    if let Some(ref qid) = res.quarantine_id {
+        println!("  Quarantine ID: {qid}");
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn cmd_forget(
+    db_path: &Path,
+    postgres_url: Option<&str>,
+    tenant: &str,
+    customer: &str,
+    reason: &str,
+    out_path: Option<&Path>,
+) -> Result<ExitCode, String> {
+    let (db, _) = open_facade_db(db_path, postgres_url, tenant)?;
+    let receipt = db.forget(customer, reason).map_err(format_query_error)?;
+    let json_pretty = serde_json::to_string_pretty(&receipt)
+        .map_err(|e| format!("Failed to serialize ErasureReceipt JSON: {e}"))?;
+    let report =
+        geometerdb::GeometerDb::verify_receipt_json(&json_pretty, Some(&db.verifying_key_hex()));
+
+    println!("CUSTOMER ERASURE COMPLETE");
+    println!("  Customer:          {customer}");
+    println!("  Reason Ref:        {reason}");
+    println!("  Receipt ID:        {}", receipt.payload.receipt_id);
+    println!(
+        "  Residual Probes:   sql={}, bm25={}, vector={}, ppr={}",
+        receipt.payload.probe_sql_hits,
+        receipt.payload.probe_bm25_hits,
+        receipt.payload.probe_vector_hits,
+        receipt.payload.probe_ppr_hits
+    );
+    println!(
+        "  Offline Verify:    {} ({})",
+        if report.status.is_verified() {
+            "VERIFIED"
+        } else {
+            "FAILED"
+        },
+        report.status.as_str()
+    );
+
+    if let Some(path) = out_path {
+        std::fs::write(path, &json_pretty)
+            .map_err(|e| format!("Could not write ErasureReceipt to '{}': {e}", path.display()))?;
+        println!("  Saved Receipt To:  {}", path.display());
+    }
+
+    if report.status.is_verified() && receipt.payload.all_probes_zero() {
         Ok(ExitCode::SUCCESS)
     } else {
         Ok(ExitCode::FAILURE)

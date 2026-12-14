@@ -1,0 +1,30 @@
+# Purpose: Unified ergonomic top-level Rust facade crate for GeometerDB.
+# Architectural layer: crates/geometerdb (wraps core/verify/storage/sql/index/query; zero CLI/server crates; enforces tools/layercheck/rules.json).
+
+[package]
+name = "geometerdb"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+description = "Unified ergonomic Rust facade for GeometerDB: bitemporal facts, branch ACLs, signed context recall, action preconditions, quarantined proposals, and cryptographic erasure."
+
+[dependencies]
+geometerdb-core = { workspace = true }
+geometerdb-verify = { workspace = true }
+geometerdb-storage = { workspace = true }
+geometerdb-sql = { workspace = true }
+geometerdb-index = { workspace = true }
+geometerdb-query = { workspace = true }
+
+ed25519-dalek = { workspace = true }
+getrandom = { workspace = true }
+hex = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+uuid = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }
