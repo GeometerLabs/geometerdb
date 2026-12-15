@@ -1,96 +1,143 @@
-name: Release Binaries
+name: Release GeometerDB
 
 on:
   push:
-    tags:
-      - "v*"
+    tags: ["v*"]
   workflow_dispatch:
-    inputs:
-      tag:
-        description: "Optional Git tag name to publish (leave empty for build-only dry run)"
-        required: false
-        type: string
 
 permissions:
-  contents: write
+  contents: read
 
 env:
+  RUST_VERSION: "1.96.1"
   CARGO_TERM_COLOR: always
 
 jobs:
   build:
-    name: Build (${{ matrix.target }})
+    name: Build and smoke-test ${{ matrix.target }}
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
         include:
           - target: x86_64-unknown-linux-gnu
-            os: ubuntu-latest
+            os: ubuntu-22.04
           - target: aarch64-apple-darwin
-            os: macos-14
+            os: macos-15
           - target: x86_64-apple-darwin
-            os: macos-14
+            os: macos-15-intel
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@v6
         with:
-          targets: ${{ matrix.target }}
-
-      - name: Cache Cargo artifacts
-        uses: Swatinem/rust-cache@v2
-        with:
-          key: release-${{ matrix.target }}
-
-      - name: Build geometerdb release binary
-        run: cargo build --release --locked --target ${{ matrix.target }} -p geometerdb-cli --bin geometerdb
-
-      - name: Package release archive
+          persist-credentials: false
+      - name: Build and exercise the packaged binary
+        env:
+          TARGET: ${{ matrix.target }}
         shell: bash
         run: |
           set -euo pipefail
-          STAGE="dist/geometerdb-${{ matrix.target }}"
-          mkdir -p "${STAGE}"
-          cp "target/${{ matrix.target }}/release/geometerdb" "${STAGE}/geometerdb"
-          cp LICENSE README.md "${STAGE}/"
-          chmod +x "${STAGE}/geometerdb"
-          tar -C dist -czf "dist/geometerdb-${{ matrix.target }}.tar.gz" "geometerdb-${{ matrix.target }}"
-
-      - name: Upload target archive
-        uses: actions/upload-artifact@v4
+          rustup toolchain install "$RUST_VERSION" --profile minimal --no-self-update
+          cargo "+$RUST_VERSION" build --release --locked --target "$TARGET" -p geometerdb-cli --bin geometerdb
+          stage="dist/geometerdb-$TARGET"
+          mkdir -p "$stage"
+          cp "target/$TARGET/release/geometerdb" LICENSE README.md "$stage/"
+          "$stage/geometerdb" demo
+          "$stage/geometerdb" test --template support
+          tar -C dist -czf "$stage.tar.gz" "geometerdb-$TARGET"
+      - uses: actions/upload-artifact@v4
         with:
           name: geometerdb-${{ matrix.target }}
           path: dist/geometerdb-${{ matrix.target }}.tar.gz
           if-no-files-found: error
 
-  release:
-    name: Publish GitHub Release
+  packages:
     needs: build
-    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    uses: ./.github/workflows/packages.yml
+
+  assets:
+    needs: [build, packages]
+    runs-on: ubuntu-24.04
     steps:
-      - name: Download release archives
-        uses: actions/download-artifact@v4
+      - uses: actions/checkout@v6
         with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: geometerdb-*
           path: release-assets
           merge-multiple: true
+      - name: Generate and validate Homebrew formula and checksums
+        env:
+          TAG: ${{ github.event_name == 'push' && github.ref_name || 'v0.0.0-preview' }}
+        run: |
+          set -euo pipefail
+          test -n "$(find release-assets -maxdepth 1 -name '*.whl' -print -quit)"
+          test -n "$(find release-assets -maxdepth 1 -name '*.tgz' -print -quit)"
+          python3 scripts/release-assets.py release-assets --tag "$TAG" --repository "$GITHUB_REPOSITORY"
+          cd release-assets
+          ruby -c geometerdb.rb
+          sha256sum --check SHA256SUMS.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-assets
+          path: |
+            release-assets/*.tar.gz
+            release-assets/*.whl
+            release-assets/*.tgz
+            release-assets/geometerdb.rb
+            release-assets/SHA256SUMS.txt
+          if-no-files-found: error
 
-      - name: Generate SHA-256 checksums
-        shell: bash
+  container:
+    needs: assets
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Exercise the non-root runtime
+        run: |
+          set -euo pipefail
+          docker build --label "org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
+            --label "org.opencontainers.image.revision=$GITHUB_SHA" -t geometerdb:smoke .
+          docker run --rm --network none geometerdb:smoke demo
+          docker run --rm --network none geometerdb:smoke test --template support
+          docker run --rm --network none geometerdb:smoke init --template support
+      - name: Publish the tagged image to GHCR
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+        env:
+          TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          image="ghcr.io/${GITHUB_REPOSITORY,,}:$GITHUB_REF_NAME"
+          echo "$TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          docker tag geometerdb:smoke "$image"
+          docker push "$image"
+
+  release:
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    needs: [assets, container]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-assets
+          path: release-assets
+      - name: Publish verified assets for the triggering tag
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
           cd release-assets
-          sha256sum geometerdb-*.tar.gz > SHA256SUMS.txt
-          cat SHA256SUMS.txt
-
-      - name: Publish GitHub Release assets
-        if: startsWith(github.ref, 'refs/tags/v') || inputs.tag != ''
-        uses: softprops/action-gh-release@v2
-        with:
-          tag_name: ${{ inputs.tag != '' && inputs.tag || github.ref_name }}
-          generate_release_notes: true
-          files: |
-            release-assets/geometerdb-*.tar.gz
-            release-assets/SHA256SUMS.txt
+          sha256sum --check SHA256SUMS.txt
+          flags=()
+          if [[ "$GITHUB_REF_NAME" == *-* ]]; then flags+=(--prerelease); fi
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" \
+            --verify-tag --generate-notes "${flags[@]}" ./*

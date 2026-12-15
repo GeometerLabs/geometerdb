@@ -1,4 +1,4 @@
-// Purpose: Billing Credit Demo Seeder (`billing-credit`), deterministic local signing-key
+// Purpose: Billing Credit Demo Seeder (`billing-credit`), local signing-key
 //          management, and SQL-backed PrincipalContext reconstruction for the `geometerdb` CLI.
 // Architectural layer: crates/geometerdb-cli (demo & local developer ergonomics).
 
@@ -25,10 +25,7 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
 /// Default tenant seeded by `geometerdb init --demo billing-credit`.
-pub const DEMO_TENANT_ID: &str = "tenant_acme_retail";
-
-/// Local Ed25519 signing-key filename stored beside the SQLite database file.
-pub const SIGNING_KEY_FILE: &str = "geometerdb.key";
+pub const DEMO_TENANT_ID: &str = geometerdb::DEFAULT_TENANT_ID;
 
 /// Deterministic valid_from / recorded_at baseline (Unix milliseconds: 2023-11-14T22:13:20Z)
 /// so live queries at current wall-clock time always see the seeded baseline facts.
@@ -42,78 +39,12 @@ pub fn now_unix_ms() -> i64 {
         .unwrap_or(DEMO_SEED_TS_MS + 1_000)
 }
 
-/// Resolve the sibling signing key path (`<db_dir>/geometerdb.key`) for a SQLite DB file.
-pub fn key_path_for_db(db_path: &Path) -> PathBuf {
-    let dir = db_path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    dir.join(SIGNING_KEY_FILE)
-}
-
-/// Load the 32-byte hex Ed25519 signing seed from `<db_dir>/geometerdb.key`, or deterministically
-/// initialize it on first run so subsequent CLI commands sign and verify with the same key.
+/// The daily and advanced commands must always use the same key.
 pub fn load_or_create_signing_key(db_path: &Path) -> Result<(SigningKey, PathBuf, bool), String> {
-    let key_path = key_path_for_db(db_path);
-    if key_path.exists() {
-        let raw = std::fs::read_to_string(&key_path).map_err(|e| {
-            format!(
-                "Could not read signing key file '{}': {e}. Check file permissions or re-run `geometerdb init`.",
-                key_path.display()
-            )
-        })?;
-        let trimmed = raw.trim();
-        let bytes = hex::decode(trimmed).map_err(|e| {
-            format!(
-                "Signing key file '{}' does not contain valid hex: {e}. Expected 64 lowercase hex characters (32-byte Ed25519 seed).",
-                key_path.display()
-            )
-        })?;
-        if bytes.len() != 32 {
-            return Err(format!(
-                "Signing key file '{}' has {} bytes, expected exactly 32 bytes (64 hex chars).",
-                key_path.display(),
-                bytes.len()
-            ));
-        }
-        let mut seed = [0u8; 32];
-        seed.copy_from_slice(&bytes);
-        return Ok((SigningKey::from_bytes(&seed), key_path, false));
-    }
-
-    if let Some(parent) = key_path.parent() {
-        if !parent.as_os_str().is_empty() {
-            std::fs::create_dir_all(parent).map_err(|e| {
-                format!(
-                    "Could not create directory '{}' for signing key: {e}",
-                    parent.display()
-                )
-            })?;
-        }
-    }
-
-    // Deterministic seed derived from canonical domain + database filename so local demos are
-    // reproducible and immediately verifiable across invocations.
-    let db_name = db_path
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or("geometer.db");
-    let mut hasher = Sha256::new();
-    hasher.update(b"geometerdb-local-signing-seed/v1\0");
-    hasher.update(db_name.as_bytes());
-    let digest = hasher.finalize();
-    let mut seed = [0u8; 32];
-    seed.copy_from_slice(digest.as_slice());
-
-    let hex_seed = hex::encode(seed);
-    std::fs::write(&key_path, format!("{hex_seed}\n")).map_err(|e| {
-        format!(
-            "Could not write signing key file '{}': {e}",
-            key_path.display()
-        )
-    })?;
-
-    Ok((SigningKey::from_bytes(&seed), key_path, true))
+    let path = geometerdb::db::key_path_for_db(db_path);
+    let created = !path.exists();
+    let key = geometerdb::db::load_or_create_signing_key(db_path).map_err(|e| e.to_string())?;
+    Ok((key, path, created))
 }
 
 /// Summary returned after seeding the `billing-credit` demo database.
@@ -149,7 +80,7 @@ pub fn build_billing_credit_taxonomy() -> Result<TaxonomySkeleton, String> {
             secondary_parents: vec![],
             rules: BTreeMap::from([
                 ("region".into(), json!("IN")),
-                ("max_credit_inr".into(), json!(5000)),
+                ("max_credit_usd".into(), json!(5000)),
             ]),
         },
         TaxonomyNodeInput {
@@ -245,7 +176,7 @@ pub fn make_stored_fact(
     }
 }
 
-/// Seed the `tenant_acme_retail` Billing Credit Adjustment demo into `db`.
+/// Seed the default tenant Billing Credit Adjustment demo into `db`.
 pub fn seed_billing_credit_demo(db: &GeometerDb) -> Result<DemoSeedSummary, String> {
     let tenant = DEMO_TENANT_ID;
     let ts = DEMO_SEED_TS_MS;
@@ -286,7 +217,7 @@ pub fn seed_billing_credit_demo(db: &GeometerDb) -> Result<DemoSeedSummary, Stri
         .map_err(|e| format!("Failed to persist demo taxonomy: {e}"))?;
 
     // 2. Source ERP billing sync episode + restricted payroll episode
-    let erp_text = "ERP Billing Sync (2026-Q4): India Retail credit policy policy_india_credit_v1 allows support agents to issue credits up to INR 5,000 per customer per quarter. customer_418 status=active remaining_credit_inr=5000 (etag=c418-bal-v1). customer_419 status=active remaining_credit_inr=10000 (etag=c419-bal-v1).";
+    let erp_text = "ERP Billing Sync (2026-Q4): India Retail credit policy policy_india_credit_v1 allows support agents to issue credits up to USD 5,000 per customer per quarter. customer_418 status=active remaining_credit_usd=5000 (etag=c418-bal-v1). customer_419 status=active remaining_credit_usd=10000 (etag=c419-bal-v1).";
     let erp_sha256 = sha256_text_hex(erp_text);
     db.store()
         .insert_episode(&StoredEpisode {
@@ -386,14 +317,14 @@ pub fn seed_billing_credit_demo(db: &GeometerDb) -> Result<DemoSeedSummary, Stri
                 "fact_policy_credit_cap_v1",
                 EpistemicPlane::World,
                 "policy_india_credit_v1",
-                "policy.max_credit_inr",
+                "policy.max_credit_usd",
                 json!({
                     "policy_id": "policy_india_credit_v1",
                     "branch": "India Retail",
-                    "max_credit_inr": 5000,
-                    "currency": "INR",
+                    "max_credit_usd": 5000,
+                    "currency": "USD",
                     "period": "quarterly",
-                    "summary": "India Retail support agents may issue credits up to ₹5,000 per customer per quarter under policy_india_credit_v1.",
+                    "summary": "India Retail support agents may issue credits up to $5,000 per customer per quarter under policy_india_credit_v1.",
                     "version": "pol-v1"
                 }),
                 AuthorityTier::Supplied,
@@ -405,7 +336,7 @@ pub fn seed_billing_credit_demo(db: &GeometerDb) -> Result<DemoSeedSummary, Stri
                 ts,
                 ts,
             ),
-            "India Retail billing credit policy cap 5000 INR quarter",
+            "India Retail billing credit policy cap 5000 USD quarter",
         ),
         (
             make_stored_fact(
@@ -414,11 +345,11 @@ pub fn seed_billing_credit_demo(db: &GeometerDb) -> Result<DemoSeedSummary, Stri
                 "fact_c418_credit_allowance",
                 EpistemicPlane::World,
                 "customer_418",
-                "billing.remaining_credit_inr",
+                "billing.remaining_credit_usd",
                 json!({
                     "customer_id": "customer_418",
-                    "remaining_credit_inr": 5000,
-                    "currency": "INR",
+                    "remaining_credit_usd": 5000,
+                    "currency": "USD",
                     "quarter": "2026-Q4",
                     "etag": "c418-bal-v1"
                 }),
@@ -431,7 +362,7 @@ pub fn seed_billing_credit_demo(db: &GeometerDb) -> Result<DemoSeedSummary, Stri
                 ts,
                 ts,
             ),
-            "customer_418 remaining quarterly billing credit allowance 5000 INR",
+            "customer_418 remaining quarterly billing credit allowance 5000 USD",
         ),
         (
             make_stored_fact(
@@ -465,11 +396,11 @@ pub fn seed_billing_credit_demo(db: &GeometerDb) -> Result<DemoSeedSummary, Stri
                 "fact_c419_credit_allowance",
                 EpistemicPlane::World,
                 "customer_419",
-                "billing.remaining_credit_inr",
+                "billing.remaining_credit_usd",
                 json!({
                     "customer_id": "customer_419",
-                    "remaining_credit_inr": 10000,
-                    "currency": "INR",
+                    "remaining_credit_usd": 10000,
+                    "currency": "USD",
                     "quarter": "2026-Q4",
                     "etag": "c419-bal-v1"
                 }),
@@ -482,7 +413,7 @@ pub fn seed_billing_credit_demo(db: &GeometerDb) -> Result<DemoSeedSummary, Stri
                 ts,
                 ts,
             ),
-            "customer_419 remaining quarterly billing credit allowance 10000 INR",
+            "customer_419 remaining quarterly billing credit allowance 10000 USD",
         ),
         (
             make_stored_fact(
@@ -491,9 +422,9 @@ pub fn seed_billing_credit_demo(db: &GeometerDb) -> Result<DemoSeedSummary, Stri
                 "fact_payroll_exec_pool",
                 EpistemicPlane::World,
                 "payroll_exec_comp",
-                "payroll.bonus_pool_inr",
+                "payroll.bonus_pool_usd",
                 json!({
-                    "pool_inr": 25_000_000,
+                    "pool_usd": 25_000_000,
                     "branch": "Payroll",
                     "restricted": true
                 }),

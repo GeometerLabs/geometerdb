@@ -32,7 +32,7 @@ GeometerDB enforces a strict permissive-only supply chain via [deny.toml](deny.t
 
 ## Running Tests and Gates Locally
 
-Requires Rust `1.85+` and Python 3.
+Requires Rust `1.89+` and Python 3.
 
 ```bash
 # Run the full workspace test suite (defaults to CARGO_JOBS=4)
@@ -42,7 +42,7 @@ make test
 #   purity, isolation, layers, licences, words, boundary
 make gates
 
-# Run the 6-scenario billing credit pilot integration test
+# Run the 14-scenario billing credit pilot integration test
 make pilot
 
 # Run the reproducible 1x / 10x / 100x scoped-read benchmark (SQLite WAL)
@@ -60,3 +60,11 @@ GEOMETERDB_TEST_POSTGRES_URL=postgres://postgres:postgres@localhost:5432/geomete
 ## Security Issues
 
 If you discover a security vulnerability, please follow [SECURITY.md](SECURITY.md) instead of opening a public issue.
+
+## A first contribution
+
+Add a small policy case to [examples/safety.json](examples/safety.json), a template in
+`starters.rs`, or an adapter that demonstrates a conditional write. Include a passing
+case and one refused case. Use synthetic records and show whether the target actually
+changed. Run `cargo build -p geometerdb-cli && scripts/test-clients.sh` for SDK changes.
+Regenerate ESM with `node scripts/build-sdk.mjs` after editing the TypeScript client.

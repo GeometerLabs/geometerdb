@@ -1,0 +1,25 @@
+[
+  {
+    "name": "A request at the published limit can be prepared",
+    "facts": [{"entity": "desk", "predicate": "refund", "value": {"limit": 5000, "currency": "USD"}}],
+    "args": {"amount": 5000, "currency": "USD"},
+    "rules": [
+      {"arg": "amount", "op": "lte", "entity": "desk", "predicate": "refund", "field": "limit"},
+      {"arg": "currency", "op": "eq", "entity": "desk", "predicate": "refund", "field": "currency"}
+    ],
+    "expect": "prepared"
+  },
+  {
+    "name": "One dollar above the limit is refused",
+    "facts": [{"entity": "desk", "predicate": "refund_limit", "value": 5000}],
+    "args": {"amount": 5001},
+    "rules": [{"arg": "amount", "op": "lte", "entity": "desk", "predicate": "refund_limit"}],
+    "expect": "rule_denied"
+  },
+  {
+    "name": "A missing approval cannot authorize a refund",
+    "args": {"approved": true},
+    "rules": [{"arg": "approved", "op": "eq", "entity": "desk", "predicate": "approval"}],
+    "expect": "missing_evidence"
+  }
+]

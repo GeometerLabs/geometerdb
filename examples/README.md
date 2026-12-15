@@ -1,45 +1,19 @@
-# GeometerDB Examples
+# Try GeometerDB locally
 
-Runnable examples and copy-pasteable integration snippets for guarding AI agent tool calls against stale policy, privilege escalation, and untrusted writes.
+With the CLI on PATH, run these commands from the repository root.
 
-## Start a Local Server
-
-Start the local server (or interactive demo) before running the Python or TypeScript examples:
-
-```bash
-geometerdb serve --db ./agent.db
-```
-
-## Example Index
-
-| File | Description |
-| --- | --- |
-| [`python_agent.py`](python_agent.py) | End-to-end Python support agent: checks a ₹5,000 credit precondition, catches a mid-flight policy cap drop, quarantines a prompt-injection write, and verifies the signed receipt. |
-| [`ts_agent.ts`](ts_agent.ts) | End-to-end TypeScript tool-guard handler covering the same check/commit, stale-cap, quarantine, and receipt-verification flow. |
-| [`agent_tool_guard_recipes.md`](agent_tool_guard_recipes.md) | ~15-line tool-guard wrappers for OpenAI, Anthropic, LangGraph, and the Vercel AI SDK. |
-| [`mcp-config.json`](mcp-config.json) | Copy-pasteable MCP server configuration for Claude Code, Cursor, and Claude Desktop. |
-
-## Run the Examples
-
-```bash
-# Python (stdlib only, Python 3.9+)
+```sh
 python3 examples/python_agent.py
-
-# TypeScript (Node 22+ native type stripping, or Deno / Bun / tsx)
 node --experimental-strip-types examples/ts_agent.ts
+cargo run -p geometerdb --example quickstart
+cargo run -p geometerdb --example stale_policy_guard
+geometerdb test --cases examples/safety.json --html report.html
 ```
 
-## MCP Configuration (Claude Code / Cursor / Claude Desktop)
+The Python 3.9+ and Node 22.13+ examples each launch a temporary private server.
+Use `GEOMETERDB_BIN` for a CLI outside PATH. No payment provider is contacted.
 
-Copy [`mcp-config.json`](mcp-config.json) into your client's MCP settings file:
-
-```json
-{
-  "mcpServers": {
-    "geometerdb": {
-      "command": "geometerdb",
-      "args": ["mcp", "--db", "./agent.db"]
-    }
-  }
-}
-```
+- [Guard an agent tool](agent_tool_guard_recipes.md)
+- [Write a safety test or run the GitHub Action](safety.md)
+- [Local MCP settings](mcp-config.json) start a disposable session with three agent tools.
+- [Sample CSV](customers.csv) and [JSON](policies.json) for `geometerdb import`.

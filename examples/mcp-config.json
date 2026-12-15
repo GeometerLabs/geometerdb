@@ -2,7 +2,7 @@
   "mcpServers": {
     "geometerdb": {
       "command": "geometerdb",
-      "args": ["mcp", "--db", "./agent.db"]
+      "args": ["mcp", "--demo", "--agent", "support_bot"]
     }
   }
 }

@@ -31,3 +31,12 @@ bench/results/
 .idea/
 .vscode/
 *.swp
+
+# Local signing material, SQLite sidecars and SDK packaging
+geometerdb.key
+geometerdb.token
+*.db-wal
+*.db-shm
+*.tgz
+sdk/typescript/bin/geometerdb
+sdk/python/geometerdb_bin/

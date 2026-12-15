@@ -15,6 +15,8 @@ use geometerdb_core::action::{
     PrepareIntentFingerprint, ReconciliationResolution, RequiredEvidence, ValidityScope,
     KIND_ACTION_RECEIPT,
 };
+use geometerdb_core::authority::AuthorityTier;
+use geometerdb_core::rules::Rule;
 use geometerdb_core::bitemporal::INFINITY_TS;
 use geometerdb_core::epistemic::EpistemicPlane;
 use geometerdb_core::receipt::{
@@ -201,6 +203,20 @@ fn format_enforcement_note(mode: ConditionalWriteSupport) -> &'static str {
     }
 }
 
+fn replay_preparation(ctx: &QueryContext<'_>, stored: StoredPreparedAction, options: &PrepareOptions<'_>)
+    -> Result<ActionPrepResponse, QueryError> {
+    if options.reject_replay {
+        return Err(QueryError::Conflict(format!(
+            "action already prepared as '{}'. Check its outcome before retrying the tool",
+            stored.prepared_action_id
+        )));
+    }
+    if ctx.sql.get_acl_revision(&stored.tenant_id)? != stored.acl_revision_prepared {
+        return Err(QueryError::Forbidden("permissions changed since preparation".into()));
+    }
+    build_prep_response_from_stored(ctx, stored)
+}
+
 fn build_prep_response_from_stored(
     ctx: &QueryContext<'_>,
     stored: StoredPreparedAction,
@@ -281,6 +297,27 @@ pub fn prepare_action(
     principal: &PrincipalContext,
     req: &ActionPrepRequest,
 ) -> Result<ActionPrepResponse, QueryError> {
+    prepare_with_options(ctx, principal, req, PrepareOptions::default())
+}
+
+/// Additional checks for a guarded tool. These are distinct from the historical
+/// low-level wire request, which remains usable by existing embedded callers.
+#[derive(Default)]
+pub struct PrepareOptions<'a> {
+    pub rules: &'a [Rule],
+    /// The application asks for "now". A later retry has the same intent even
+    /// though its wall-clock reading changed. Explicit timestamps stay bound.
+    pub use_current_time: bool,
+    /// Guarded execution must never invoke the tool on a replayed preparation.
+    pub reject_replay: bool,
+}
+
+pub(crate) fn prepare_with_options(
+    ctx: &QueryContext<'_>,
+    principal: &PrincipalContext,
+    req: &ActionPrepRequest,
+    options: PrepareOptions<'_>,
+) -> Result<ActionPrepResponse, QueryError> {
     if principal.effective.tenant_mismatch || principal.effective.subject_scope_conflict {
         return Err(QueryError::AclDenied {
             reason_code: "principal_context_invalid".to_string(),
@@ -298,6 +335,23 @@ pub fn prepare_action(
         ));
     }
 
+    // A comparison always uses a live, human-approved or supplied world fact,
+    // even when the caller included a weaker case-time evidence requirement.
+    let mut evidence = req.required_evidence.clone();
+    let mut rules = options.rules.to_vec();
+    rules.sort();
+    rules.dedup();
+    for rule in &rules {
+        let requirement = RequiredEvidence {
+            entity_id: rule.entity.clone(),
+            predicate: rule.predicate.clone(),
+            validity_scope: ValidityScope::ExecutionTime,
+            min_authority: Some(AuthorityTier::HumanApproved),
+        };
+        if !evidence.contains(&requirement) {
+            evidence.push(requirement);
+        }
+    }
     let args_digest = match req.args_json.as_ref() {
         Some(val) => Some(compute_args_digest(val)?),
         None => None,
@@ -306,6 +360,7 @@ pub fn prepare_action(
     let tenant_id = principal.effective.tenant_id.clone();
 
     let mut canonical_target_entity_ids = req.target_entity_ids.clone();
+    canonical_target_entity_ids.extend(rules.iter().map(|r| r.entity.clone()));
     canonical_target_entity_ids.sort();
     canonical_target_entity_ids.dedup();
 
@@ -318,16 +373,25 @@ pub fn prepare_action(
         args_digest: args_digest.clone(),
         source_enforcement_mode: req.source_enforcement_mode,
         ttl_ms: req.ttl_ms,
-        required_evidence: req.required_evidence.clone(),
+        required_evidence: evidence.clone(),
         case_as_of: req.case_as_of,
         recall_query_text: req.recall.query_text.clone(),
         recall_branch_id: req.recall.branch_id.clone(),
-        recall_as_of: req.recall.as_of,
+        recall_as_of: if options.use_current_time { 0 } else { req.recall.as_of },
         recall_recorded_as_of: req.recall.recorded_as_of,
         recall_top_k: req.recall.top_k,
         recall_include_global_policies: req.recall.include_global_policies,
     };
-    let intent_digest = compute_prepare_intent_digest(&fingerprint)?;
+    let fingerprint_digest = compute_prepare_intent_digest(&fingerprint)?;
+    let intent_digest = if rules.is_empty() && !options.use_current_time {
+        fingerprint_digest
+    } else {
+        compute_args_digest(&serde_json::json!({
+            "intent": fingerprint_digest,
+            "current_time": options.use_current_time,
+            "rules": rules,
+        }))?
+    };
 
     let normalized_idempotency_key = req
         .idempotency_key
@@ -359,7 +423,7 @@ pub fn prepare_action(
                     key
                 )));
             }
-            return build_prep_response_from_stored(ctx, existing);
+            return replay_preparation(ctx, existing, &options);
         }
     }
 
@@ -411,14 +475,14 @@ pub fn prepare_action(
     };
 
     let mut authorized_facts: Vec<StoredFact> =
-        Vec::with_capacity(req.required_evidence.len() + recall_resp.facts.len());
+        Vec::with_capacity(evidence.len() + recall_resp.facts.len());
     let mut preconditions: Vec<ActionPrecondition> =
-        Vec::with_capacity(req.required_evidence.len() + recall_resp.facts.len());
+        Vec::with_capacity(evidence.len() + recall_resp.facts.len());
     let mut seen_preconditions: BTreeSet<(String, String, &'static str, String)> = BTreeSet::new();
     let mut seen_fact_ids: HashSet<String> = HashSet::new();
 
     // 1. Fail-closed direct indexed resolution of every declared RequiredEvidence item.
-    for ev in &req.required_evidence {
+    for ev in &evidence {
         if branch_invalid || ev.entity_id.trim().is_empty() || ev.predicate.trim().is_empty() {
             return Err(QueryError::MissingRequiredEvidence(format!(
                 "required evidence missing or unauthorized for ({}:{})",
@@ -518,6 +582,21 @@ pub fn prepare_action(
                 )));
             }
             fact.value_json = decrypted;
+        }
+
+        if ev.validity_scope == ValidityScope::ExecutionTime
+            && ev.min_authority == Some(AuthorityTier::HumanApproved)
+        {
+            for rule in rules.iter().filter(|r| r.entity == ev.entity_id && r.predicate == ev.predicate) {
+                // Evaluate exactly the version we will pin. A failed rule must
+                // never create a prepared action or consume an idempotency key.
+                rule.check(req.args_json.as_ref().unwrap_or(&Value::Null),
+                           fact.value_json.as_ref().unwrap_or(&Value::Null))
+                    .map_err(|reason| QueryError::InvalidArgument(format!(
+                        "RULE_DENIED: {} {:?} {}.{}{} ({reason})", rule.arg, rule.op,
+                        rule.entity, rule.predicate, rule.field.as_ref().map(|s| format!(".{s}")).unwrap_or_default()
+                    )))?;
+            }
         }
 
         let key = (
@@ -653,7 +732,7 @@ pub fn prepare_action(
                 persisted.prepared_action_id
             )));
         }
-        return build_prep_response_from_stored(ctx, persisted);
+        return replay_preparation(ctx, persisted, &options);
     }
 
     let enforcement_note = format_enforcement_note(req.source_enforcement_mode);
@@ -684,6 +763,158 @@ pub fn prepare_action(
         source_enforcement_mode: req.source_enforcement_mode,
         plain_english_summary,
     })
+}
+
+/// Read-only preflight just before dispatch. Only the destination can close
+/// the remaining race by comparing versions atomically with its mutation.
+pub(crate) fn recheck_action(
+    ctx: &QueryContext<'_>,
+    tenant: &str,
+    id: &str,
+    args_digest: Option<String>,
+    at: i64,
+) -> Result<(), QueryError> {
+    let prepared = ctx.sql.get_prepared_action(tenant, id)?
+        .ok_or_else(|| QueryError::NotFound("prepared action not found".into()))?;
+    if prepared.status != PreparedActionStatus::Prepared {
+        return Err(QueryError::Conflict("action is no longer pending".into()));
+    }
+    if prepared.args_digest != args_digest {
+        return Err(QueryError::InvalidArgument("action arguments changed or missing".into()));
+    }
+    if at > prepared.valid_until_ms {
+        return Err(QueryError::Forbidden("action check expired".into()));
+    }
+    let (revision, stale) = validate_preconditions(ctx, &prepared, at)?;
+    if revision != prepared.acl_revision_prepared {
+        return Err(QueryError::Forbidden("permissions changed since preparation".into()));
+    }
+    if let Some(reason) = stale {
+        return Err(QueryError::Forbidden(reason));
+    }
+    Ok(())
+}
+
+fn validate_preconditions(
+    ctx: &QueryContext<'_>,
+    prepared: &StoredPreparedAction,
+    eval_ts: i64,
+) -> Result<(u64, Option<String>), QueryError> {
+    // Parse & cryptographically verify persisted ContextReceipt envelope.
+    let context_envelope_str = prepared.context_envelope_json.as_deref().ok_or_else(|| {
+        QueryError::Forbidden(format!(
+            "prepared action '{}' is missing context_envelope_json",
+            prepared.prepared_action_id
+        ))
+    })?;
+    let context_receipt: ContextReceipt = serde_json::from_str(context_envelope_str)?;
+    let expected_pubkey_hex = hex::encode(ctx.signing_key.verifying_key().to_bytes());
+    let verified_ctx = verify_context_receipt_detailed(&context_receipt, Some(&expected_pubkey_hex));
+    if verified_ctx.status != VerifyStatus::ProvedForModel {
+        return Err(QueryError::Forbidden(format!(
+            "prepared action '{}' context_receipt verification failed: {}",
+            prepared.prepared_action_id, verified_ctx.message
+        )));
+    }
+    if verified_ctx.envelope_hash.as_deref() != Some(prepared.context_receipt_hash.as_str()) {
+        return Err(QueryError::Forbidden(format!(
+            "prepared action '{}' context_receipt_hash mismatch",
+            prepared.prepared_action_id
+        )));
+    }
+    if context_receipt.payload.receipt_id != prepared.context_receipt_id
+        || context_receipt.payload.tenant_id != prepared.tenant_id
+        || context_receipt.payload.principal_id != prepared.principal_id
+        || context_receipt.payload.delegated_subject_id != prepared.delegated_subject_id
+    {
+        return Err(QueryError::Forbidden(format!(
+            "prepared action '{}' context_receipt bindings do not match persisted record",
+            prepared.prepared_action_id
+        )));
+    }
+
+    let erased_subjects = collect_erased_subjects(ctx.sql, ctx.index, &prepared.tenant_id)?;
+    let mut internal_preconditions_ok = true;
+    let mut internal_stale_reasons: Vec<String> = Vec::new();
+
+    if prepared
+        .delegated_subject_id
+        .as_deref()
+        .is_some_and(|s| erased_subjects.contains(s))
+    {
+        internal_preconditions_ok = false;
+        internal_stale_reasons
+            .push("delegated subject was cryptographically erased".to_string());
+    }
+
+    let case_ts = context_receipt.payload.as_of;
+    let exec_ts = eval_ts;
+
+    // Re-check every precondition respecting ValidityScope (CaseTime vs ExecutionTime).
+    for pre in &prepared.preconditions {
+        match pre.validity_scope {
+            ValidityScope::CaseTime => {
+                let probe_ts =
+                    if case_ts >= pre.expected_valid_from && case_ts < pre.expected_valid_to {
+                        case_ts
+                    } else {
+                        pre.expected_valid_from
+                    };
+                let active_opt = ctx.sql.get_active_world_fact(
+                    &prepared.tenant_id,
+                    &pre.entity_id,
+                    &pre.predicate,
+                    probe_ts,
+                )?;
+                check_active_world_precondition(
+                    ctx,
+                    &prepared.tenant_id,
+                    pre,
+                    active_opt.as_ref(),
+                    probe_ts,
+                    &erased_subjects,
+                    &mut internal_preconditions_ok,
+                    &mut internal_stale_reasons,
+                )?;
+            }
+            ValidityScope::ExecutionTime => {
+                if exec_ts < pre.expected_valid_from || exec_ts >= pre.expected_valid_to {
+                    internal_preconditions_ok = false;
+                    internal_stale_reasons.push(format!(
+                        "precondition_expired_at_execution:{}:{} (committed_at_ms outside expected validity window)",
+                        pre.entity_id, pre.predicate
+                    ));
+                    continue;
+                }
+                let active_opt = ctx.sql.get_active_world_fact(
+                    &prepared.tenant_id,
+                    &pre.entity_id,
+                    &pre.predicate,
+                    exec_ts,
+                )?;
+                check_active_world_precondition(
+                    ctx,
+                    &prepared.tenant_id,
+                    pre,
+                    active_opt.as_ref(),
+                    exec_ts,
+                    &erased_subjects,
+                    &mut internal_preconditions_ok,
+                    &mut internal_stale_reasons,
+                )?;
+            }
+        }
+    }
+
+    let acl_revision_committed = ctx.sql.get_acl_revision(&prepared.tenant_id)?;
+    let internal_stale_reason = if internal_stale_reasons.is_empty() {
+        None
+    } else {
+        Some(internal_stale_reasons.join("; "))
+    };
+
+    debug_assert_eq!(internal_preconditions_ok, internal_stale_reason.is_none());
+    Ok((acl_revision_committed, internal_stale_reason))
 }
 
 /// Finalize a durably prepared action: verify caller bindings and the stored `ContextReceipt`
@@ -760,118 +991,9 @@ pub fn commit_action_outcome(
         return build_commit_response_from_audit_entry(entry);
     }
 
-    // Parse & cryptographically verify persisted ContextReceipt envelope.
-    let context_envelope_str = prepared.context_envelope_json.as_deref().ok_or_else(|| {
-        QueryError::Forbidden(format!(
-            "prepared action '{}' is missing context_envelope_json",
-            prepared.prepared_action_id
-        ))
-    })?;
-    let context_receipt: ContextReceipt = serde_json::from_str(context_envelope_str)?;
-    let expected_pubkey_hex = hex::encode(ctx.signing_key.verifying_key().to_bytes());
-    let verified_ctx = verify_context_receipt_detailed(&context_receipt, Some(&expected_pubkey_hex));
-    if verified_ctx.status != VerifyStatus::ProvedForModel {
-        return Err(QueryError::Forbidden(format!(
-            "prepared action '{}' context_receipt verification failed: {}",
-            prepared.prepared_action_id, verified_ctx.message
-        )));
-    }
-    if verified_ctx.envelope_hash.as_deref() != Some(prepared.context_receipt_hash.as_str()) {
-        return Err(QueryError::Forbidden(format!(
-            "prepared action '{}' context_receipt_hash mismatch",
-            prepared.prepared_action_id
-        )));
-    }
-    if context_receipt.payload.receipt_id != prepared.context_receipt_id
-        || context_receipt.payload.tenant_id != prepared.tenant_id
-        || context_receipt.payload.principal_id != prepared.principal_id
-        || context_receipt.payload.delegated_subject_id != prepared.delegated_subject_id
-    {
-        return Err(QueryError::Forbidden(format!(
-            "prepared action '{}' context_receipt bindings do not match persisted record",
-            prepared.prepared_action_id
-        )));
-    }
-
-    let erased_subjects = collect_erased_subjects(ctx.sql, ctx.index, &req.tenant_id)?;
-    let mut internal_preconditions_ok = true;
-    let mut internal_stale_reasons: Vec<String> = Vec::new();
-
-    if prepared
-        .delegated_subject_id
-        .as_deref()
-        .is_some_and(|s| erased_subjects.contains(s))
-    {
-        internal_preconditions_ok = false;
-        internal_stale_reasons
-            .push("delegated subject was cryptographically erased".to_string());
-    }
-
-    let case_ts = context_receipt.payload.as_of;
-    let exec_ts = eval_ts;
-
-    // Re-check every precondition respecting ValidityScope (CaseTime vs ExecutionTime).
-    for pre in &prepared.preconditions {
-        match pre.validity_scope {
-            ValidityScope::CaseTime => {
-                let probe_ts =
-                    if case_ts >= pre.expected_valid_from && case_ts < pre.expected_valid_to {
-                        case_ts
-                    } else {
-                        pre.expected_valid_from
-                    };
-                let active_opt = ctx.sql.get_active_world_fact(
-                    &req.tenant_id,
-                    &pre.entity_id,
-                    &pre.predicate,
-                    probe_ts,
-                )?;
-                check_active_world_precondition(
-                    ctx,
-                    &req.tenant_id,
-                    pre,
-                    active_opt.as_ref(),
-                    probe_ts,
-                    &erased_subjects,
-                    &mut internal_preconditions_ok,
-                    &mut internal_stale_reasons,
-                )?;
-            }
-            ValidityScope::ExecutionTime => {
-                if exec_ts < pre.expected_valid_from || exec_ts >= pre.expected_valid_to {
-                    internal_preconditions_ok = false;
-                    internal_stale_reasons.push(format!(
-                        "precondition_expired_at_execution:{}:{} (committed_at_ms outside expected validity window)",
-                        pre.entity_id, pre.predicate
-                    ));
-                    continue;
-                }
-                let active_opt = ctx.sql.get_active_world_fact(
-                    &req.tenant_id,
-                    &pre.entity_id,
-                    &pre.predicate,
-                    exec_ts,
-                )?;
-                check_active_world_precondition(
-                    ctx,
-                    &req.tenant_id,
-                    pre,
-                    active_opt.as_ref(),
-                    exec_ts,
-                    &erased_subjects,
-                    &mut internal_preconditions_ok,
-                    &mut internal_stale_reasons,
-                )?;
-            }
-        }
-    }
-
-    let acl_revision_committed = ctx.sql.get_acl_revision(&req.tenant_id)?;
-    let internal_stale_reason = if internal_stale_reasons.is_empty() {
-        None
-    } else {
-        Some(internal_stale_reasons.join("; "))
-    };
+    let (acl_revision_committed, internal_stale_reason) =
+        validate_preconditions(ctx, &prepared, eval_ts)?;
+    let internal_preconditions_ok = internal_stale_reason.is_none();
 
     let (outcome, abort_reason, reconciliation_note) = evaluate_action_commit(
         prepared.acl_revision_prepared,

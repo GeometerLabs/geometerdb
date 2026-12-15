@@ -86,6 +86,11 @@ pub trait GeometerSqlStore: Send + Sync {
         filter: &FactQueryFilter,
     ) -> Result<Vec<StoredFact>, StoreError>;
 
+    /// Trusted local inspection only. Includes superseded versions but never erased rows.
+    fn fact_history(&self, _tenant_id: &str, _limit: u32) -> Result<Vec<StoredFact>, StoreError> {
+        Err(StoreError::InvalidData("history unavailable for this backend".into()))
+    }
+
     // 5. Associative Edges
     fn insert_edge(&self, edge: &StoredEdge) -> Result<(), StoreError>;
     fn list_edges(
@@ -770,6 +775,20 @@ impl GeometerSqlStore for SqliteStore {
     ) -> Result<Option<StoredFact>, StoreError> {
         let conn = self.conn.lock();
         get_active_world_fact_with_conn(&conn, tenant_id, entity_id, predicate, as_of)
+    }
+
+    fn fact_history(&self, tenant_id: &str, limit: u32) -> Result<Vec<StoredFact>, StoreError> {
+        let conn = self.conn.lock();
+        let mut stmt = conn.prepare("SELECT tenant_id, fact_id, plane, entity_id, predicate, value_json, value_cipher,
+                    authority_tier, sensitivity, subject_id, branch_prefix_hex,
+                    episode_id, episode_sha256, span_start, span_end, extractor_id,
+                    confidence, valid_from, valid_to, recorded_at, superseded_at,
+                    fact_digest, erased, search_text
+             FROM facts_eavt
+             WHERE tenant_id = ? AND erased = 0
+             ORDER BY recorded_at DESC, fact_id ASC LIMIT ?")?;
+        let rows = stmt.query_map(rusqlite::params![tenant_id, limit], decode_fact_row)?;
+        rows.map(|r| r?).collect()
     }
 
     fn query_facts(

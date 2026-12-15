@@ -474,6 +474,31 @@ impl TaxonomySkeleton {
         })
     }
 
+    /// Append a leaf to an already persisted taxonomy. Recompiling all siblings in
+    /// lexical order would move existing ACL and fact prefixes onto unrelated branches.
+    pub fn append_leaf(&mut self, id: &str, parent: &str) -> Result<(), TaxonomyError> {
+        if self.nodes.contains_key(id) {
+            return Err(TaxonomyError::DuplicateNode(id.into()));
+        }
+        let p = self.get(parent).ok_or_else(|| TaxonomyError::NodeNotFound(parent.into()))?;
+        let count = self.nodes.values().filter(|n| n.parent_uuid.as_deref() == Some(parent)).count();
+        if count > RANGE_4_MAX as usize {
+            return Err(TaxonomyError::InvalidPrefix("too many siblings".into()));
+        }
+        let prefix = p.prefix.push_child(count as u32);
+        if self.prefix_to_uuid.contains_key(&prefix) {
+            return Err(TaxonomyError::InvalidPrefix("occupied child prefix".into()));
+        }
+        let leaf = TaxonomyNode {
+            node_uuid: id.into(), label: id.into(), parent_uuid: Some(parent.into()),
+            secondary_parents: vec![], prefix: prefix.clone(), depth: p.depth + 1, rules: BTreeMap::new(),
+        };
+        self.prefix_to_uuid.insert(prefix, id.into());
+        self.nodes.insert(id.into(), leaf);
+        self.taxonomy_snapshot_id = compute_taxonomy_snapshot_id(&self.nodes);
+        Ok(())
+    }
+
     /// Look up a compiled node by `node_uuid`.
     pub fn get(&self, node_uuid: &str) -> Option<&TaxonomyNode> {
         self.nodes.get(node_uuid)

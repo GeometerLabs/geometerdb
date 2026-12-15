@@ -9,6 +9,9 @@ mod demo;
 mod mcp;
 mod serve;
 mod showcase;
+mod workbench;
+mod starters;
+mod scenarios;
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -66,6 +69,33 @@ enum Commands {
         /// Optional built-in demo dataset to seed (supported: `billing-credit`).
         #[arg(long)]
         demo: Option<String>,
+        /// Choose support, ecommerce, hr or finance for a new local database.
+        #[arg(long, conflicts_with="demo")]
+        template: Option<starters::Template>,
+    },
+    /// Import trusted facts from CSV or JSON. Use --dry-run to validate without writing.
+    Import {
+        file: PathBuf,
+        #[arg(long, default_value="./geometer.db")]
+        db: PathBuf,
+        #[arg(long, default_value="default")]
+        tenant: String,
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Run agent safety scenarios against disposable in-memory databases.
+    Test {
+        #[arg(long, default_value="support")]
+        template: starters::Template,
+        /// Add custom JSON cases.
+        #[arg(long)]
+        cases: Option<PathBuf>,
+        /// Write a machine-readable report.
+        #[arg(long)]
+        out: Option<PathBuf>,
+        /// Write an offline HTML report.
+        #[arg(long)]
+        html: Option<PathBuf>,
     },
     /// Show snapshot root, ACL revision, active fact count, pending reviews, and action commits.
     Status {
@@ -138,7 +168,7 @@ enum Commands {
         #[arg(long, default_value_t = 60_000)]
         ttl_ms: i64,
         /// Downstream conditional-write capability (`enforced_cas`, `advisory_only`, `unknown`).
-        #[arg(long, value_enum, default_value_t = CliEnforcementMode::EnforcedCas)]
+        #[arg(long, value_enum, default_value_t = CliEnforcementMode::AdvisoryOnly)]
         enforcement: CliEnforcementMode,
         /// Optional path to save the full prepared action JSON.
         #[arg(long = "out", alias = "save-prep")]
@@ -237,11 +267,7 @@ enum Commands {
         sub: BenchCommands,
     },
     /// Run a self-contained 4-act live walkthrough (safe action, stale policy block, prompt-injection quarantine, erasure).
-    Demo {
-        /// Optional SQLite database path to persist the walkthrough state (defaults to in-memory).
-        #[arg(long)]
-        db: Option<PathBuf>,
-    },
+    Demo,
     /// Start the local HTTP API server and embedded GeometerDB Studio web inspector.
     Serve {
         /// Path to the local SQLite WAL database file (ignored when `--postgres-url` is set).
@@ -259,6 +285,9 @@ enum Commands {
         /// Seed the interactive showcase scenario on startup so Studio opens populated.
         #[arg(long, default_value_t = false)]
         demo: bool,
+        /// Bind agent calls to this identity.
+        #[arg(long, default_value="support_bot")]
+        agent: String,
     },
     /// Run a local stdio MCP (Model Context Protocol) JSON-RPC 2.0 server for coding & AI agents.
     Mcp {
@@ -271,6 +300,12 @@ enum Commands {
         /// Seed the interactive showcase scenario on startup.
         #[arg(long, default_value_t = false)]
         demo: bool,
+        /// Bind agent calls to this identity.
+        #[arg(long, default_value="support_bot")]
+        agent: String,
+        /// Expose trusted administrative tools. Never give this profile to an untrusted agent.
+        #[arg(long)]
+        admin: bool,
     },
     /// Write an official fact (or working note with `--note`) directly into GeometerDB.
     Put {
@@ -280,7 +315,7 @@ enum Commands {
         tenant: String,
         /// Target entity ID (e.g. `policy_india_credit` or `cust_418`).
         entity: String,
-        /// Predicate name (e.g. `policy.max_credit_inr`).
+        /// Predicate name (e.g. `policy.max_credit_usd`).
         predicate: String,
         /// Value parsed as JSON, falling back to a plain JSON string.
         value: String,
@@ -445,7 +480,7 @@ struct TaskProposeArgs {
     /// Target entity ID (e.g. `customer_418`).
     #[arg(long)]
     entity: String,
-    /// Predicate name (e.g. `support.ticket_note` or `billing.remaining_credit_inr`).
+    /// Predicate name (e.g. `support.ticket_note` or `billing.remaining_credit_usd`).
     #[arg(long)]
     predicate: String,
     /// Value as JSON (falls back to a plain JSON string if not valid JSON).
@@ -563,7 +598,32 @@ fn main() -> ExitCode {
 fn run(cli: Cli) -> Result<ExitCode, String> {
     let pg_url = cli.postgres_url.as_deref();
     match cli.command {
-        Commands::Init { db, demo } => cmd_init(&db, pg_url, demo.as_deref()),
+        Commands::Init { db, demo, template } => {
+            if template.is_some() || demo.is_some() {
+                if pg_url.is_some() || db.exists() {
+                    return Err("Use a new local --db path and unset GEOMETERDB_POSTGRES_URL for sample data. For an isolated walkthrough run geometerdb demo.".into());
+                }
+            }
+            if let Some(template) = template {
+                let (handle, _) = open_facade_db(&db, None, DEMO_TENANT_ID)?;
+                starters::seed(&handle, template)?;
+                println!("Ready. Try geometerdb ask --db {} --agent {} \"{}\" ", db.display(), template.agent(), template.predicate());
+                Ok(ExitCode::SUCCESS)
+            } else {
+                cmd_init(&db, pg_url, demo.as_deref())
+            }
+        }
+        Commands::Import {file, db, tenant, dry_run} => {
+            let rows = starters::read(&file)?;
+            if dry_run {
+                println!("Validated {} facts. No database opened.",rows.len());
+            } else {
+                let (handle, _) = open_facade_db(&db, pg_url, &tenant)?;
+                starters::import(&handle, rows)?;
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        Commands::Test {template, cases, out, html} => scenarios::run(template, cases, out, html),
         Commands::Status { db, tenant } => cmd_status(&db, pg_url, &tenant),
         Commands::Query {
             db,
@@ -699,8 +759,8 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
                 json,
             } => cmd_bench_scoped_read(pg_url, scales, base_facts, iterations, json),
         },
-        Commands::Demo { db } => {
-            showcase::run_demo(db.as_deref(), pg_url)?;
+        Commands::Demo => {
+            showcase::run_demo()?;
             Ok(ExitCode::SUCCESS)
         }
         Commands::Serve {
@@ -708,9 +768,9 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
             host,
             port,
             tenant,
-            demo,
-        } => cmd_serve(&db, pg_url, &host, port, &tenant, demo),
-        Commands::Mcp { db, tenant, demo } => cmd_mcp(&db, pg_url, &tenant, demo),
+            demo, agent,
+        } => cmd_serve(&db, pg_url, &host, port, &tenant, demo, &agent),
+        Commands::Mcp { db, tenant, demo, agent, admin } => cmd_mcp(&db, pg_url, &tenant, demo, &agent, admin),
         Commands::Put {
             db,
             tenant,
@@ -808,11 +868,28 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
     }
 }
 
+// Use the same persistent signer for PostgreSQL across daily and advanced commands.
+fn cli_postgres_key(path: &Path) -> Result<(ed25519_dalek::SigningKey, PathBuf, bool), String> {
+    let name = geometerdb::SIGNING_KEY_ENV_VAR;
+    if let Some(value) = std::env::var_os(name) {
+        let raw = value.to_str().ok_or("Expected a hex signing key")?.trim();
+        let mut seed = [0u8; 32];
+        hex::decode_to_slice(raw, &mut seed).map_err(|_| format!("{name} must contain 64 hex characters"))?;
+        Ok((ed25519_dalek::SigningKey::from_bytes(&seed), PathBuf::from(name), false))
+    } else {
+        load_or_create_signing_key(path)
+    }
+}
+
 fn open_db(
     db_path: &Path,
     postgres_url: Option<&str>,
 ) -> Result<(GeometerDb, PathBuf, bool), String> {
-    let (signing_key, key_path, key_created) = load_or_create_signing_key(db_path)?;
+    let (signing_key, key_path, key_created) = if postgres_url.is_some() {
+        cli_postgres_key(db_path)?
+    } else {
+        load_or_create_signing_key(db_path)?
+    };
     let db = match postgres_url {
         Some(url) => GeometerDb::open_postgres(url, signing_key).map_err(format_query_error)?,
         None => GeometerDb::open_sqlite(db_path, signing_key).map_err(format_query_error)?,
@@ -845,7 +922,7 @@ fn parse_required_evidence(spec: &str) -> Result<RequiredEvidence, String> {
         }
         _ => {
             return Err(format!(
-                "Invalid --require value '{spec}'. Expected `<ENTITY_ID:PREDICATE[:case|exec]>` (e.g. `policy_india_credit_v1:policy.max_credit_inr:exec`)."
+                "Invalid --require value '{spec}'. Expected `<ENTITY_ID:PREDICATE[:case|exec]>` (e.g. `policy_india_credit_v1:policy.max_credit_usd:exec`)."
             ));
         }
     };
@@ -914,10 +991,10 @@ fn cmd_init(
                 println!("\nNext 3 commands to try:");
                 println!("  1. geometerdb status --db {db_arg}");
                 println!(
-                    "  2. geometerdb check-action --db {db_arg} --agent agent_support_1 --for customer_418 --branch india_retail --action billing.issue_credit --target customer_418 --target policy_india_credit_v1 --require policy_india_credit_v1:policy.max_credit_inr --require customer_418:billing.remaining_credit_inr:exec --args-json '{{\"amount_inr\":5000}}' --ask \"Can I issue a 5000 INR credit?\""
+                    "  2. geometerdb check-action --db {db_arg} --agent agent_support_1 --for customer_418 --branch india_retail --action billing.issue_credit --target customer_418 --target policy_india_credit_v1 --require policy_india_credit_v1:policy.max_credit_usd --require customer_418:billing.remaining_credit_usd:exec --args-json '{{\"amount_usd\":5000}}' --ask \"Can I issue a 5000 USD credit?\""
                 );
                 println!(
-                    "  3. geometerdb commit-action --db {db_arg} --id <PREPARED_ACTION_ID> --outcome committed --ref ledger_tx_1001 --args-json '{{\"amount_inr\":5000}}' --out ./action_receipt.json"
+                    "  3. geometerdb commit-action --db {db_arg} --id <PREPARED_ACTION_ID> --outcome committed --ref ledger_tx_1001 --args-json '{{\"amount_usd\":5000}}' --out ./action_receipt.json"
                 );
                 println!("\nThen verify offline:");
                 println!("     geometerdb verify ./action_receipt.json");
@@ -930,7 +1007,7 @@ fn cmd_init(
         }
     } else {
         println!("\nNext 3 commands to try:");
-        println!("  1. geometerdb init --db {db_arg} --demo billing-credit");
+        println!("  1. geometerdb demo");
         println!("  2. geometerdb status --db {db_arg}");
         println!("  3. geometerdb bench scoped-read --scales 1,10,100");
     }
@@ -1949,7 +2026,7 @@ fn open_facade_db(
 ) -> Result<(geometerdb::GeometerDb, String), String> {
     let (base, backend) = match postgres_url {
         Some(url) => (
-            geometerdb::GeometerDb::open_postgres(url).map_err(format_query_error)?,
+            geometerdb::GeometerDb::open_postgres_with_key(url, cli_postgres_key(db_path)?.0).map_err(format_query_error)?,
             "postgres".to_string(),
         ),
         None => (
@@ -1969,35 +2046,31 @@ fn parse_json_or_string(raw: &str) -> Value {
     serde_json::from_str(raw).unwrap_or_else(|_| Value::String(raw.to_string()))
 }
 
+fn session_db(path: &Path, pg: Option<&str>, tenant: &str, demo: bool) -> Result<(geometerdb::GeometerDb,String),String> {
+    if !demo { return open_facade_db(path,pg,tenant); }
+    let db = geometerdb::GeometerDb::in_memory().map_err(format_query_error)?;
+    eprintln!("{}", showcase::seed_interactive_showcase(&db)?);
+    db.allow("support_418").in_branch("india_retail").for_customer("cust_418").save().map_err(format_query_error)?;
+    db.put_fact("finance","margin_target",serde_json::json!(15)).in_branch("finance").save().map_err(format_query_error)?;
+    db.allow("finance_bot").in_branch("finance").save().map_err(format_query_error)?;
+    Ok((db, "sqlite".into()))
+}
+
 fn cmd_serve(
-    db_path: &Path,
-    postgres_url: Option<&str>,
-    host: &str,
-    port: u16,
-    tenant: &str,
-    seed_demo: bool,
+    db_path: &Path, postgres_url: Option<&str>, host: &str, port: u16,
+    tenant: &str, seed_demo: bool, agent: &str,
 ) -> Result<ExitCode, String> {
-    let (db, backend) = open_facade_db(db_path, postgres_url, tenant)?;
-    if seed_demo {
-        let summary = showcase::seed_interactive_showcase(&db)?;
-        println!("{summary}");
-    }
-    serve::run_server(db, backend, host, port)?;
+    let (db, backend) = session_db(db_path, postgres_url, tenant,seed_demo)?;
+    serve::run_server(db, backend, host, port, seed_demo, agent)?;
     Ok(ExitCode::SUCCESS)
 }
 
 fn cmd_mcp(
-    db_path: &Path,
-    postgres_url: Option<&str>,
-    tenant: &str,
-    seed_demo: bool,
+    db_path: &Path, postgres_url: Option<&str>, tenant: &str,
+    seed_demo: bool, agent: &str, admin: bool,
 ) -> Result<ExitCode, String> {
-    let (db, _) = open_facade_db(db_path, postgres_url, tenant)?;
-    if seed_demo {
-        let summary = showcase::seed_interactive_showcase(&db)?;
-        eprintln!("{summary}");
-    }
-    mcp::run_mcp_stdio(db)?;
+    let (db, _) = session_db(db_path, postgres_url, tenant,seed_demo)?;
+    mcp::run_mcp_stdio(db, agent,admin)?;
     Ok(ExitCode::SUCCESS)
 }
 

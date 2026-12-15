@@ -197,27 +197,8 @@ impl GeometerDb {
             ));
         }
 
-        let mut inputs: Vec<TaxonomyNodeInput> = skeleton
-            .nodes()
-            .values()
-            .map(|node| TaxonomyNodeInput {
-                node_uuid: node.node_uuid.clone(),
-                label: node.label.clone(),
-                parent_uuid: node.parent_uuid.clone(),
-                secondary_parents: node.secondary_parents.clone(),
-                rules: node.rules.clone(),
-            })
-            .collect();
-
-        inputs.push(TaxonomyNodeInput {
-            node_uuid: branch_id.to_string(),
-            label: branch_id.to_string(),
-            parent_uuid: Some(parent.to_string()),
-            secondary_parents: Vec::new(),
-            rules: BTreeMap::new(),
-        });
-
-        let compiled = TaxonomySkeleton::compile(inputs)?;
+        let mut compiled = skeleton;
+        compiled.append_leaf(branch_id, parent)?;
         let prefix_hex = compiled
             .get(branch_id)
             .ok_or_else(|| {
@@ -710,7 +691,7 @@ impl GeometerDb {
         Ok(())
     }
 
-    pub(crate) fn load_taxonomy_skeleton_opt(&self) -> Result<Option<TaxonomySkeleton>, QueryError> {
+    pub fn load_taxonomy_skeleton_opt(&self) -> Result<Option<TaxonomySkeleton>, QueryError> {
         let Some(stored) = self.engine.store().get_latest_taxonomy(&self.tenant_id)? else {
             return Ok(None);
         };
@@ -853,7 +834,7 @@ pub(crate) fn sha256_text_hex(text: &str) -> String {
     hex::encode(hasher.finalize().as_slice())
 }
 
-pub(crate) fn resolve_branch_name(
+pub fn resolve_branch_name(
     branch_prefix_hex: Option<&str>,
     skeleton: Option<&TaxonomySkeleton>,
 ) -> Option<String> {
@@ -872,7 +853,7 @@ pub(crate) fn resolve_branch_name(
     }
 }
 
-pub(crate) fn stored_fact_to_fact(fact: StoredFact, skeleton: Option<&TaxonomySkeleton>) -> Fact {
+pub fn stored_fact_to_fact(fact: StoredFact, skeleton: Option<&TaxonomySkeleton>) -> Fact {
     let official =
         fact.plane == EpistemicPlane::World && fact.authority_tier >= AuthorityTier::HumanApproved;
     let branch = resolve_branch_name(fact.branch_prefix_hex.as_deref(), skeleton);
@@ -928,7 +909,7 @@ fn parse_signing_key_hex(trimmed: &str, source_label: &str) -> Result<SigningKey
     Ok(SigningKey::from_bytes(&seed))
 }
 
-fn key_path_for_db(db_path: &Path) -> PathBuf {
+pub fn key_path_for_db(db_path: &Path) -> PathBuf {
     let dir = db_path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -936,21 +917,39 @@ fn key_path_for_db(db_path: &Path) -> PathBuf {
     dir.join(SIGNING_KEY_FILENAME)
 }
 
-fn load_or_create_signing_key(db_path: &Path) -> Result<SigningKey, QueryError> {
+pub fn load_or_create_signing_key(db_path: &Path) -> Result<SigningKey, QueryError> {
     let key_path = key_path_for_db(db_path);
-    if key_path.exists() {
-        let raw = std::fs::read_to_string(&key_path)?;
-        return parse_signing_key_hex(raw.trim(), &key_path.display().to_string());
-    }
-
-    if let Some(parent) = key_path.parent() {
-        if !parent.as_os_str().is_empty() {
-            std::fs::create_dir_all(parent)?;
+    use std::io::{ErrorKind, Write};
+    let parent = key_path.parent().unwrap_or(Path::new("."));
+    let read_existing = || -> Result<SigningKey, QueryError> {
+        let meta = std::fs::symlink_metadata(&key_path)?;
+        if !meta.is_file() {
+            return Err(QueryError::InvalidArgument("Signing key must be a regular file".into()));
         }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            if meta.permissions().mode() & 0o077 != 0 {
+                return Err(QueryError::InvalidArgument(format!(
+                    "Signing key is readable by other users. Restrict access with chmod 600 {} and rotate any legacy demo keys.", key_path.display()
+                )));
+            }
+        }
+        let raw = std::fs::read_to_string(&key_path)?;
+        parse_signing_key_hex(raw.trim(), &key_path.display().to_string())
+    };
+    if key_path.try_exists()? {
+        return read_existing();
     }
-
+    std::fs::create_dir_all(parent)?;
+    // Publish a fully written, owner-only key without overwriting a concurrent creator.
     let key = generate_random_signing_key()?;
-    let hex_seed = hex::encode(key.as_bytes());
-    std::fs::write(&key_path, format!("{hex_seed}\n"))?;
-    Ok(key)
+    let mut file = tempfile::NamedTempFile::new_in(parent)?;
+    writeln!(file, "{}", hex::encode(key.as_bytes()))?;
+    file.as_file().sync_all()?;
+    match file.persist_noclobber(&key_path) {
+        Ok(_) => Ok(key),
+        Err(e) if e.error.kind() == ErrorKind::AlreadyExists => read_existing(),
+        Err(e) => Err(e.error.into()),
+    }
 }

@@ -2,7 +2,7 @@
 //          `CheckActionBuilder`, `CommitBuilder`, `ReconcileBuilder`, `ProposeBuilder`).
 // Architectural layer: crates/geometerdb (top-level ergonomic Rust facade).
 
-use geometerdb_core::acl::{operations_for_roles, GrantEffect, Role, Sensitivity};
+use geometerdb_core::acl::{evaluate_acl, operations_for_roles, AclTarget, GrantEffect, Operation, Role, Sensitivity};
 use geometerdb_core::action::{
     compute_args_digest, ClockSource, ConditionalWriteSupport, ExternalOutcome,
     ReconciliationResolution, RequiredEvidence, ValidityScope,
@@ -24,7 +24,7 @@ use crate::db::{
     now_unix_ms, recall_hit_to_fact, sha256_text_hex, stored_fact_to_fact, GeometerDb,
     ROOT_BRANCH_ID,
 };
-use crate::{AskResult, CheckedAction, CommittedAction, Fact, ProposalResult};
+use crate::{AskResult, CheckedAction, CommittedAction, Fact, ProposalResult, Rule};
 
 /// Default prepared-action authorization window (60 seconds).
 pub const DEFAULT_ACTION_TTL_MS: i64 = 60_000;
@@ -550,6 +550,7 @@ pub struct CheckActionBuilder<'a> {
     query: Option<String>,
     targets: Vec<String>,
     required_evidence: Vec<RequiredEvidence>,
+    rules: Vec<Rule>,
     args_json: Option<Value>,
     idempotency_key: Option<String>,
     ttl_ms: i64,
@@ -568,10 +569,11 @@ impl<'a> CheckActionBuilder<'a> {
             query: None,
             targets: Vec::new(),
             required_evidence: Vec::new(),
+            rules: Vec::new(),
             args_json: None,
             idempotency_key: None,
             ttl_ms: DEFAULT_ACTION_TTL_MS,
-            enforcement_mode: ConditionalWriteSupport::EnforcedCas,
+            enforcement_mode: ConditionalWriteSupport::AdvisoryOnly,
             at_ms: None,
         }
     }
@@ -631,6 +633,18 @@ impl<'a> CheckActionBuilder<'a> {
         self
     }
 
+    /// Compare an action argument to an authorized live fact. Every rule must pass.
+    pub fn rule(mut self, rule: Rule) -> Self {
+        self.rules.push(rule);
+        self
+    }
+
+    /// Append a set of comparisons. Each one automatically pins its official fact.
+    pub fn rules(mut self, rules: impl IntoIterator<Item = Rule>) -> Self {
+        self.rules.extend(rules);
+        self
+    }
+
     /// Bind canonical action arguments (pinned via RFC 8785 JCS SHA-256 `args_digest`).
     pub fn args(mut self, args: Value) -> Self {
         self.args_json = Some(args);
@@ -651,13 +665,13 @@ impl<'a> CheckActionBuilder<'a> {
     }
 
     /// Declare that the downstream target only supports advisory checks (records an unconditional
-    /// warning on commit).
+    /// warning on commit). This is the default.
     pub fn advisory_only(mut self) -> Self {
         self.enforcement_mode = ConditionalWriteSupport::AdvisoryOnly;
         self
     }
 
-    /// Declare that the downstream target enforces atomic CAS/ETag conditional writes (default).
+    /// Declare that the downstream target enforces atomic CAS/ETag conditional writes.
     pub fn enforced_cas(mut self) -> Self {
         self.enforcement_mode = ConditionalWriteSupport::EnforcedCas;
         self
@@ -672,6 +686,42 @@ impl<'a> CheckActionBuilder<'a> {
     /// Run scoped recall, verify mandatory evidence fail-closed, and durably persist the
     /// prepared action.
     pub fn run(self) -> Result<CheckedAction, QueryError> {
+        self.prepare(false)
+    }
+
+    /// Prepare only if this is the first request for the idempotency key.
+    /// SDK wrappers use this before invoking tools that may have side effects.
+    pub fn run_once(self) -> Result<CheckedAction, QueryError> {
+        self.prepare(true)
+    }
+
+    /// Prepare, recheck and invoke a tool with exactly the checked arguments.
+    /// The adapter must enforce version tokens atomically for `enforced_cas`.
+    /// Use the prepared ID as a downstream idempotency key. Report uncertain
+    /// outcomes as `AwaitingReconciliation`, never as an abort or a new attempt.
+    /// Replayed preparations fail closed without invoking the callback again.
+    pub fn execute(
+        self,
+        tool: impl FnOnce(&CheckedAction, &Value) -> ExternalOutcome,
+    ) -> Result<CommittedAction, QueryError> {
+        let db = self.db;
+        let args = self.args_json.clone().ok_or_else(|| {
+            QueryError::InvalidArgument("guarded tools require explicit arguments".into())
+        })?;
+        if self.rules.is_empty() && self.required_evidence.is_empty() {
+            return Err(QueryError::InvalidArgument("guarded tools require evidence or a rule".into()));
+        }
+        let checked = self.run_once()?;
+        let mut commit = db.commit(&checked.id).args(args.clone());
+        match db.recheck(&checked.id, &args) {
+            Ok(()) => commit.external_outcome = Some(tool(&checked, &args)),
+            Err(QueryError::Forbidden(reason)) => commit = commit.aborted(reason),
+            Err(err) => return Err(err),
+        }
+        commit.run()
+    }
+
+    fn prepare(self, reject_replay: bool) -> Result<CheckedAction, QueryError> {
         let principal = self
             .db
             .resolve_principal(&self.agent, self.customer.as_deref(), false)?;
@@ -706,7 +756,14 @@ impl<'a> CheckActionBuilder<'a> {
             case_as_of: None,
         };
 
-        let raw = self.db.engine().prepare_action(&principal, &req)?;
+        let raw = self.db.engine().prepare_action_with_options(
+            &principal, &req,
+            geometerdb_query::action_engine::PrepareOptions {
+                rules: &self.rules,
+                use_current_time: self.at_ms.is_none(),
+                reject_replay,
+            },
+        )?;
         let skeleton = self.db.load_taxonomy_skeleton_opt()?;
         let facts = raw
             .authorized_facts
@@ -724,6 +781,15 @@ impl<'a> CheckActionBuilder<'a> {
             receipt: raw.context_receipt.clone(),
             raw,
         })
+    }
+}
+
+impl GeometerDb {
+    /// Revalidate a pending action before an external call. This read-only check
+    /// cannot replace the destination system's atomic conditional write.
+    pub fn recheck(&self, id: &str, args: &Value) -> Result<(), QueryError> {
+        let digest = if args.is_null() { None } else { Some(compute_args_digest(args)?) };
+        self.engine().recheck_action(self.tenant_id(), id, digest, now_unix_ms())
     }
 }
 
@@ -820,6 +886,16 @@ impl<'a> CommitBuilder<'a> {
         };
         let now = self.at_ms.unwrap_or_else(now_unix_ms);
 
+        // The low-level API accepts trusted connectors that report by ID only.
+        // At the facade boundary require exact arguments for every bound action.
+        if args_digest.is_none() && self.db.engine().store()
+            .get_prepared_action(self.db.tenant_id(), &self.prepared_action_id)?
+            .is_some_and(|prepared| prepared.args_digest.is_some())
+        {
+            return Err(QueryError::InvalidArgument(
+                "repeat the prepared action arguments when recording its outcome".into()
+            ));
+        }
         let resp = self.db.engine().commit_action(&ActionCommitRequest {
             tenant_id: self.db.tenant_id().to_string(),
             prepared_action_id: self.prepared_action_id,
@@ -978,7 +1054,7 @@ impl<'a> ProposeBuilder<'a> {
         self
     }
 
-    /// Place this proposal under `branch_id` (auto-creating the branch under `"org"` if missing).
+    /// Place this proposal under an existing branch. Only trusted setup may add branches.
     pub fn in_branch(mut self, branch_id: impl Into<String>) -> Self {
         self.branch_id = Some(branch_id.into());
         self
@@ -1015,9 +1091,24 @@ impl<'a> ProposeBuilder<'a> {
         let branch_name = self
             .branch_id
             .unwrap_or_else(|| ROOT_BRANCH_ID.to_string());
-        let branch_prefix_hex = self.db.ensure_branch(&branch_name, None)?;
-        let now = self.at_ms.unwrap_or_else(now_unix_ms);
+        let branch = self.db.load_taxonomy_skeleton_opt()?
+            .and_then(|s| s.get(&branch_name).map(|node| node.prefix.clone()))
+            .ok_or_else(|| QueryError::Forbidden("proposal requires an authorized branch".into()))?;
+        let branch_prefix_hex = branch.to_hex();
         let tenant_id = self.db.tenant_id();
+        let customer = self.customer.or_else(|| principal.effective.subject_scope.clone());
+        let decision = evaluate_acl(&principal, &AclTarget {
+            tenant_id: tenant_id.to_string(),
+            branch_prefix: Some(branch),
+            sensitivity: Sensitivity::CustomerVisible,
+            plane: self.plane,
+            subject_id: customer.clone(),
+            operation: Operation::ProposeMemory,
+        });
+        if !decision.allowed {
+            return Err(QueryError::Forbidden("proposal requires an authorized branch".into()));
+        }
+        let now = self.at_ms.unwrap_or_else(now_unix_ms);
 
         let source_text = self
             .source_text
@@ -1036,7 +1127,7 @@ impl<'a> ProposeBuilder<'a> {
                 content_type: "text/plain".to_string(),
                 content_text: Some(source_text),
                 content_cipher: None,
-                subject_ids: self.customer.iter().cloned().collect(),
+                subject_ids: customer.iter().cloned().collect(),
                 branch_prefix_hex: Some(branch_prefix_hex.clone()),
                 sensitivity: Sensitivity::CustomerVisible,
                 recorded_at: now,
@@ -1055,7 +1146,7 @@ impl<'a> ProposeBuilder<'a> {
                 plane: self.plane,
                 authority_tier: AuthorityTier::ExtractedProposed,
                 sensitivity: Sensitivity::CustomerVisible,
-                subject_id: self.customer,
+                subject_id: customer,
                 branch_prefix_hex: Some(branch_prefix_hex),
                 episode_sha256,
                 span_start: Some(0),

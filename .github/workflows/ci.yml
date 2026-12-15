@@ -34,6 +34,19 @@ jobs:
       - name: Run workspace unit and integration tests
         run: cargo test --workspace
 
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - name: Run the safety Action
+        uses: ./
+        with:
+          cases: examples/safety.json
+      - name: Exercise real SDKs and examples
+        run: |
+          cargo build --locked -p geometerdb-cli
+          ./scripts/test-clients.sh
+          cargo run -p geometerdb --example quickstart
+          cargo run -p geometerdb --example stale_policy_guard
       - name: Check open-source boundary
         run: ./scripts/check-open-source-boundary.sh
 

@@ -1,0 +1,28 @@
+name: GeometerDB safety checks
+description: Run disposable agent policy checks on a runner with Rust 1.89 or newer
+inputs:
+  template:
+    description: support, ecommerce, hr or finance
+    default: support
+  cases:
+    description: Optional path to a JSON file in the checked out repository
+    default: ""
+outputs:
+  report:
+    description: Absolute path to the JSON report
+    value: ${{ steps.test.outputs.report }}
+runs:
+  using: composite
+  steps:
+    - id: test
+      shell: bash
+      env:
+        TEMPLATE: ${{ inputs.template }}
+        CASES: ${{ inputs.cases }}
+      run: |
+        set -euo pipefail
+        dir="$(mktemp -d "$RUNNER_TEMP/geometerdb.XXXXXXXX")"
+        echo "report=$dir/report.json" >> "$GITHUB_OUTPUT"
+        args=(--template "$TEMPLATE" --out "$dir/report.json" --html "$dir/report.html")
+        if [[ -n "$CASES" ]]; then args+=(--cases "$CASES"); fi
+        cargo run --locked --manifest-path "$GITHUB_ACTION_PATH/Cargo.toml" -p geometerdb-cli --bin geometerdb -- test "${args[@]}"

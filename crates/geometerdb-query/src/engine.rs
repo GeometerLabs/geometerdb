@@ -25,7 +25,7 @@ use serde_json::Value;
 use sha2::Sha256;
 
 use crate::action_engine::{
-    commit_action_outcome, explain_action, prepare_action, reconcile_action, ActionCommitRequest,
+    commit_action_outcome, explain_action, prepare_with_options, recheck_action, reconcile_action, ActionCommitRequest, PrepareOptions,
     ActionCommitResponse, ActionExplanation, ActionPrepRequest, ActionPrepResponse,
     ActionReconcileRequest,
 };
@@ -336,12 +336,22 @@ impl GeometerDb {
         recall_full_scan_reference(&ctx, principal, req)
     }
 
-    /// Execute Phase 2 [`prepare_action`]: scoped recall + mandatory evidence verification + durable
+    /// Execute Phase 2 [`Self::prepare_action`]: scoped recall + mandatory evidence verification + durable
     /// `prepared_actions` persistence + explicit preconditions.
     pub fn prepare_action(
         &self,
         principal: &PrincipalContext,
         req: &ActionPrepRequest,
+    ) -> Result<ActionPrepResponse, QueryError> {
+        self.prepare_action_with_options(principal, req, PrepareOptions::default())
+    }
+
+    /// Add explicit comparisons to a scoped action without changing the low-level wire format.
+    pub fn prepare_action_with_options(
+        &self,
+        principal: &PrincipalContext,
+        req: &ActionPrepRequest,
+        options: PrepareOptions<'_>,
     ) -> Result<ActionPrepResponse, QueryError> {
         let tenant_id = &principal.effective.tenant_id;
         self.ensure_tenant_hydrated(tenant_id)?;
@@ -354,7 +364,24 @@ impl GeometerDb {
             &self.audit_lock,
             master_key,
         );
-        prepare_action(&ctx, principal, req)
+        prepare_with_options(&ctx, principal, req, options)
+    }
+
+    /// Validate pinned arguments, ACLs, fact versions, and expiry before dispatch.
+    pub fn recheck_action(
+        &self,
+        tenant: &str,
+        id: &str,
+        args_digest: Option<String>,
+        at: i64,
+    ) -> Result<(), QueryError> {
+        self.ensure_tenant_hydrated(tenant)?;
+        let index_guard = self.index.read();
+        let ctx = QueryContext::new(
+            self.store.as_ref(), &index_guard, &self.signing_key, &self.audit_lock,
+            self.tenant_master_key(tenant),
+        );
+        recheck_action(&ctx, tenant, id, args_digest, at)
     }
 
     /// Execute Phase 2 [`commit_action_outcome`]: verify durable prepared action bindings, live

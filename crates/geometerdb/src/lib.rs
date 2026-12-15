@@ -27,9 +27,10 @@ pub use db::{
 };
 pub use geometerdb_core::acl::{PrincipalContext, Role};
 pub use geometerdb_core::action::{
-    ActionOutcome, ActionPrecondition, ActionReceipt, ValidityScope,
+    ActionOutcome, ActionPrecondition, ActionReceipt, ExternalOutcome, ValidityScope,
 };
 pub use geometerdb_core::receipt::{ContextReceipt, ErasureReceipt};
+pub use geometerdb_core::rules::{Rule, RuleOp};
 pub use geometerdb_core::task::MergeDisposition;
 pub use geometerdb_query::{
     ActionCommitResponse, ActionExplanation, ActionPrepResponse, QueryError,
@@ -163,7 +164,7 @@ pub struct DbStatus {
 pub mod prelude {
     pub use crate::{
         ActionOutcome, AskResult, CheckedAction, CommittedAction, DbStatus, Fact, GeometerDb,
-        MergeDisposition, ProposalResult, QuarantineItem, Role, ValidityScope, VerifyReport,
+        ExternalOutcome, MergeDisposition, ProposalResult, QuarantineItem, Role, Rule, RuleOp, ValidityScope, VerifyReport,
     };
     pub use serde_json::{json, Value};
 }

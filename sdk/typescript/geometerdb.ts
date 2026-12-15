@@ -7,6 +7,7 @@
 
 export interface GeometerDBOptions {
   url?: string;
+  token?: string;
   timeoutMs?: number;
   headers?: Record<string, string>;
   fetch?: typeof globalThis.fetch;
@@ -83,7 +84,18 @@ export interface RequireSpec {
   live?: boolean;
 }
 
+export interface Rule {
+  arg: string;
+  op: "eq" | "ne" | "lt" | "lte" | "gt" | "gte";
+  entity: string;
+  predicate: string;
+  field?: string;
+}
+
 export interface CheckActionInput {
+  rules?: Rule[];
+  enforcement?: "advisory_only" | "enforced_cas";
+  reject_replay?: boolean;
   agent: string;
   action: string;
   customer?: string;
@@ -221,6 +233,25 @@ function compactObject<T extends Record<string, unknown>>(
   return out;
 }
 
+export class ToolAborted extends Error {}
+
+export class ToolUncertain extends Error {
+  readonly actionId: string;
+  readonly outcome: CommittedAction;
+  constructor(actionId: string, outcome: CommittedAction, cause: unknown) {
+    super(`Tool outcome unknown. Reconcile ${actionId} (${outcome.receipt_id}).`, {cause});
+    this.actionId = actionId;
+    this.outcome = outcome;
+  }
+}
+
+function comparison(text: string): Rule {
+  const match = /^\s*([a-zA-Z_]\w*)\s*(<=|>=|==|!=|<|>)\s*([a-zA-Z_][\w.]*)\s*$/.exec(text);
+  if (!match) throw new TypeError("Expected one comparison such as 'amount <= refund_limit'");
+  const ops: Record<string, Rule["op"]> = { "<": "lt", "<=": "lte", ">": "gt", ">=": "gte", "==": "eq", "!=": "ne" };
+  return { arg: match[1], op: ops[match[2]], entity: "policy", predicate: match[3] };
+}
+
 export class GeometerDB {
   readonly url: string;
   readonly timeoutMs: number;
@@ -233,6 +264,7 @@ export class GeometerDB {
     this.url = (opts.url ?? "http://127.0.0.1:7432").replace(/\/+$/, "");
     this.timeoutMs = opts.timeoutMs ?? 15_000;
     this.headers = { ...(opts.headers ?? {}) };
+    if (opts.token) this.headers.Authorization = `Bearer ${opts.token}`;
     this.fetchImpl = opts.fetch ?? globalThis.fetch;
     if (typeof this.fetchImpl !== "function") {
       throw new GeometerDBError(
@@ -240,6 +272,71 @@ export class GeometerDB {
         "global fetch is unavailable; use Node 18+ or pass a custom fetch function",
       );
     }
+  }
+
+  private stop?: () => Promise<void>;
+
+  /** Node only. Omit path for a disposable database. Always await close() in finally. */
+  static async local(path?: string, binary?: string): Promise<GeometerDB> {
+    const { start } = await import("./local.mjs");
+    const server = await start(path, binary);
+    try {
+      const db = new GeometerDB(server);
+      db.stop = server.close;
+      await db.health();
+      return db;
+    } catch (e) {
+      await server.close();
+      throw e;
+    }
+  }
+
+  async close(): Promise<void> {
+    await this.stop?.();
+  }
+
+  set(name: string, value: unknown, branch = "org"): Promise<Fact> {
+    return this.putFact({ entity: "policy", predicate: name, value, branch, official: true });
+  }
+
+  async recheck(id: string, args: unknown): Promise<void> {
+    const result = await this.request<{ok: boolean}>("POST", "/v1/actions/recheck", { body: { id, args } });
+    if (result.ok !== true) throw new GeometerDBError(409, "Action recheck failed");
+  }
+
+  /** Run the adapter once. Only an explicit ToolAborted means no side effect. */
+  async execute<A extends Record<string, unknown>>(
+    input: CheckActionInput & { args: A; rules: Rule[] },
+    tool: (checked: CheckedAction, args: A) => string | Promise<string>,
+  ): Promise<CommittedAction> {
+    if (!input.rules?.length) throw new TypeError("Specify at least one rule");
+    const raw = JSON.stringify(input.args);
+    const args = JSON.parse(raw);
+    const checked = await this.checkAction({ ...input, args, reject_replay: true });
+    const id = checked.prepared_action_id;
+    await this.recheck(id, args);
+    let ref: string;
+    try {
+      ref = await tool(checked, JSON.parse(raw));
+      if (typeof ref !== "string" || !ref.trim()) throw new TypeError("Expected a transaction reference");
+    } catch (e) {
+      if (e instanceof ToolAborted) {
+        return this.commitAction({id, args, outcome:"aborted", reason:e.message});
+      }
+      const outcome = await this.commitAction({id, args, outcome:"reconciling", reason:"Tool did not confirm the outcome"});
+      throw new ToolUncertain(id, outcome, e);
+    }
+    return this.commitAction({id, args, outcome:"committed", ref});
+  }
+
+  /** Wrap a simple advisory tool. Use execute when the target supports conditional writes. */
+  guard<A extends Record<string, unknown>>(
+    config: { agent: string; action: string; require: string; branch?: string },
+    tool: (args: A) => string | Promise<string>,
+  ): (args: A) => Promise<CommittedAction> {
+    const rule = comparison(config.require);
+    const { agent, action, branch = "org" } = config;
+    return args => this.execute({ agent, action, branch, rules: [rule], args }, (_, values) => tool(values));
   }
 
   private async request<T>(
@@ -281,6 +378,7 @@ export class GeometerDB {
     try {
       response = await this.fetchImpl(target, {
         method,
+        redirect: "error",
         headers,
         body: serializedBody,
         signal: controller.signal,

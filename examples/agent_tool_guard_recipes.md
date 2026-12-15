@@ -1,88 +1,50 @@
-# Agent Tool-Guard Recipes
+# Bind the guard to the trusted tool
 
-Wrap side-effecting agent tools in a two-step **check -> execute -> commit** guard.
-If an external API call times out with unknown status, commit with `outcome="reconciling"` and finalize later via `reconcile_action()` / `reconcileAction()`.
+Keep the admin client, allowed identity and business rules in application code. Expose only the amount field to the model. Validate the customer against the authenticated session. A required fact checks that evidence exists. A rule also compares its value.
 
-## OpenAI SDK (Python)
+## Python tool for OpenAI, Anthropic or LangGraph
 
-```python
-from geometerdb import GeometerDB, RequireSpec
-
-db = GeometerDB()
-
-def handle_issue_credit(customer: str, amount_inr: int) -> dict:
-    checked = db.check_action(
-        "support-agent", "issue_credit", customer=customer, branch="billing",
-        require=[RequireSpec(customer, "billing.credit_cap_inr", live=True)],
-        args={"amount_inr": amount_inr},
-    )
-    ref = billing_api.issue_credit(customer, amount_inr)
-    res = db.commit_action(checked.prepared_action_id, "committed", ref=ref)
-    return {"committed": res.committed, "verdict": res.verdict, "receipt_id": res.receipt_id}
-```
-
-## Anthropic SDK (Python)
+Use this function in a tool dispatcher or register it as a LangGraph tool. Supply your own trusted billing adapter. The example assumes a versioned official fact such as `{"limit":5000,"version":"v1"}` on the customer record.
 
 ```python
-from geometerdb import GeometerDB, RequireSpec
+from geometerdb import ToolAborted
 
-db = GeometerDB()
-
-def run_tool_use(block) -> dict:
-    if block.name != "issue_credit":
-        raise ValueError(f"Unknown tool: {block.name}")
-    customer, amount = block.input["customer"], block.input["amount_inr"]
-    checked = db.check_action(
-        "support-agent", "issue_credit", customer=customer, branch="billing",
-        require=[RequireSpec(customer, "billing.credit_cap_inr", live=True)],
-        args=block.input,
-    )
-    ref = billing_api.issue_credit(customer, amount)
-    res = db.commit_action(checked.prepared_action_id, "committed", ref=ref)
-    return {"type": "tool_result", "tool_use_id": block.id, "content": res.verdict}
+def refund(amount: int):
+    """Issue a credit in whole US dollars to the signed-in customer."""
+    if type(amount) is not int or amount <= 0:
+        raise ValueError("Enter a positive integer")
+    customer = session.customer_id
+    def issue(checked, args):
+        version = next(p.get("external_version_token") for p in checked.preconditions
+                       if p["entity_id"] == customer and p["predicate"] == "credit")
+        if not version:
+            raise ToolAborted("Missing version")
+        return billing.conditional_credit(customer, args["amount"], version,
+                                          idempotency_key=checked.prepared_action_id)
+    return db.execute("support_bot", "refund", issue, customer=customer, branch="billing",
+        args={"amount":amount}, enforcement="enforced_cas", idempotency_key=session.request_id,
+        rules=[dict(arg="amount", op="lte", entity=customer, predicate="credit", field="limit")])
 ```
 
-## LangGraph (Python)
+## TypeScript tool for Vercel AI SDK
 
-```python
-from langchain_core.tools import tool
-from geometerdb import GeometerDB, RequireSpec
-
-db = GeometerDB()
-
-@tool
-def issue_credit(customer: str, amount_inr: int) -> str:
-    """Issue a billing credit after verifying the live credit cap precondition."""
-    checked = db.check_action(
-        "support-agent", "issue_credit", customer=customer, branch="billing",
-        require=[RequireSpec(customer, "billing.credit_cap_inr", live=True)],
-        args={"amount_inr": amount_inr},
-    )
-    ref = billing_api.issue_credit(customer, amount_inr)
-    res = db.commit_action(checked.prepared_action_id, "committed", ref=ref)
-    return f"{res.verdict} (receipt={res.receipt_id})"
-```
-
-## Vercel AI SDK (TypeScript)
+Use this handler as the tool's execute function with an integer input schema.
 
 ```ts
-import { tool } from "ai";
-import { z } from "zod";
-import { GeometerDB } from "../sdk/typescript/geometerdb.ts";
-
-const db = new GeometerDB();
-
-export const issueCreditTool = tool({
-  description: "Issue a billing credit after binding the live credit cap precondition.",
-  parameters: z.object({ customer: z.string(), amountInr: z.number().int().positive() }),
-  execute: async ({ customer, amountInr }) => {
-    const checked = await db.checkAction({
-      agent: "support-agent", action: "issue_credit", customer, branch: "billing",
-      require: [{ entity: customer, predicate: "billing.credit_cap_inr", live: true }],
-      args: { amount_inr: amountInr },
-    });
-    const ref = await billingApi.issueCredit(customer, amountInr);
-    return db.commitAction({ id: checked.prepared_action_id, outcome: "committed", ref });
-  },
-});
+async function refund({amount}: {amount: number}) {
+  if (!Number.isSafeInteger(amount) || amount <= 0) throw new Error("Invalid amount");
+  const customer = session.customerId;
+  return db.execute({
+    agent:"support_bot", action:"refund", customer, branch:"billing", args:{amount},
+    enforcement:"enforced_cas", idempotency_key:session.requestId,
+    rules:[{arg:"amount",op:"lte",entity:customer,predicate:"credit",field:"limit"}],
+  }, (checked, args) => {
+    const version = checked.preconditions.find(p =>
+      p.entity_id === customer && p.predicate === "credit")?.external_version_token;
+    if (!version) throw new ToolAborted("Missing version");
+    return billing.conditionalCredit(customer,args.amount,version,checked.prepared_action_id);
+  });
+}
 ```
+
+The target must atomically compare the relevant versions, enforce its own constraints and deduplicate the write. Return a transaction reference only on confirmed success. Throw `ToolAborted` only for a confirmed refusal. An uncertain result raises `ToolUncertain` after recording a pending outcome. Reconcile against the billing ledger before another attempt. If recording itself fails, recover by the original idempotency key and check the target first. Leave enforcement advisory when a target cannot check versions.

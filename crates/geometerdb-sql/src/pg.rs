@@ -562,6 +562,22 @@ impl PostgresStore {
         row_opt.as_ref().map(decode_pg_fact).transpose()
     }
 
+    async fn fact_history(&self, tenant_id: &str, limit: u32) -> Result<Vec<StoredFact>, StoreError> {
+        let mut client = self.client.lock().await;
+        let tx = client.transaction().await?;
+        bind_tenant_local(&tx, tenant_id).await?;
+        let rows = tx.query("SELECT tenant_id, fact_id, plane, entity_id, predicate, value_json, value_cipher,
+                    authority_tier, sensitivity, subject_id, branch_prefix_hex,
+                    episode_id, episode_sha256, span_start, span_end, extractor_id,
+                    confidence, valid_from, valid_to, recorded_at, superseded_at,
+                    fact_digest, erased, search_text
+             FROM facts_eavt
+             WHERE tenant_id = $1 AND erased = FALSE
+             ORDER BY recorded_at DESC, fact_id ASC LIMIT $2", &[&tenant_id, &i64::from(limit)]).await?;
+        tx.commit().await?;
+        rows.iter().map(decode_pg_fact).collect()
+    }
+
     pub async fn query_facts(
         &self,
         tenant_id: &str,
@@ -2854,6 +2870,10 @@ impl GeometerSqlStore for SyncPostgresStore {
             self.inner
                 .get_active_world_fact(tenant_id, entity_id, predicate, as_of),
         )
+    }
+
+    fn fact_history(&self, tenant_id: &str, limit: u32) -> Result<Vec<StoredFact>, StoreError> {
+        self.run_blocking(self.inner.fact_history(tenant_id, limit))
     }
 
     fn query_facts(

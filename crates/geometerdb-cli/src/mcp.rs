@@ -1,9 +1,10 @@
 // Purpose: Local stdio MCP (Model Context Protocol) JSON-RPC 2.0 server (`geometerdb mcp`)
-//          exposing 9 GeometerDB tools over newline-delimited stdin/stdout JSON-RPC.
+//          exposing scoped tools by default and 9 operator tools with --admin over newline-delimited stdin/stdout JSON-RPC.
 // Architectural layer: crates/geometerdb-cli (local MCP tool server for coding & AI agents).
 
 use std::io::{self, BufRead, Write};
 
+use crate::serve::{Principal, ScopedCall};
 use geometerdb::GeometerDb;
 use serde_json::{json, Value};
 
@@ -12,7 +13,15 @@ const MCP_PROTOCOL_VERSION: &str = "2024-11-05";
 /// Run the newline-delimited JSON-RPC 2.0 MCP server on stdin/stdout.
 ///
 /// All diagnostic logs go exclusively to `stderr` so `stdout` carries only valid JSON-RPC frames.
-pub fn run_mcp_stdio(db: GeometerDb) -> Result<(), String> {
+pub fn run_mcp_stdio(db: GeometerDb, agent: &str, admin: bool) -> Result<(), String> {
+    let principal = if admin {
+        eprintln!("Administrator MCP session. The connected client can grant access, publish facts and erase customer records.");
+        Principal::Admin
+    } else {
+        let bound = Principal::agent(agent)?;
+        eprintln!("Agent MCP session for {agent}. Access follows this principal's grants.");
+        bound
+    };
     eprintln!(
         "geometerdb mcp server ready (tenant={}, pubkey={}...)",
         db.tenant_id(),
@@ -25,11 +34,10 @@ pub fn run_mcp_stdio(db: GeometerDb) -> Result<(), String> {
 
     for line_res in stdin.lock().lines() {
         let line = line_res.map_err(|e| format!("Failed reading MCP stdin: {e}"))?;
-        if let Some(resp) = handle_jsonrpc_line(&db, &line) {
+        if let Some(resp) = handle_jsonrpc_line(&db, principal, &line) {
             let encoded = serde_json::to_string(&resp)
                 .map_err(|e| format!("Failed encoding JSON-RPC response: {e}"))?;
-            writeln!(out, "{encoded}")
-                .map_err(|e| format!("Failed writing MCP stdout: {e}"))?;
+            writeln!(out, "{encoded}").map_err(|e| format!("Failed writing MCP stdout: {e}"))?;
             out.flush()
                 .map_err(|e| format!("Failed flushing MCP stdout: {e}"))?;
         }
@@ -40,7 +48,7 @@ pub fn run_mcp_stdio(db: GeometerDb) -> Result<(), String> {
 
 /// Process a single JSON-RPC 2.0 request line and return an optional JSON-RPC 2.0 response value.
 /// Returns `None` for blank lines and notifications (such as `notifications/initialized`).
-pub fn handle_jsonrpc_line(db: &GeometerDb, line: &str) -> Option<Value> {
+fn handle_jsonrpc_line(db: &GeometerDb, principal: Principal<'_>, line: &str) -> Option<Value> {
     let trimmed = line.trim();
     if trimmed.is_empty() {
         return None;
@@ -72,7 +80,8 @@ pub fn handle_jsonrpc_line(db: &GeometerDb, line: &str) -> Option<Value> {
     };
 
     // Notifications do not receive a JSON-RPC response.
-    if method == "notifications/initialized" || (method.starts_with("notifications/") && id.is_none())
+    if method == "notifications/initialized"
+        || (method.starts_with("notifications/") && id.is_none())
     {
         return None;
     }
@@ -95,7 +104,10 @@ pub fn handle_jsonrpc_line(db: &GeometerDb, line: &str) -> Option<Value> {
             }),
         )),
         "ping" => Some(jsonrpc_ok(resp_id, json!({}))),
-        "tools/list" => Some(jsonrpc_ok(resp_id, json!({ "tools": tool_definitions() }))),
+        "tools/list" => Some(jsonrpc_ok(
+            resp_id,
+            json!({ "tools": tool_definitions(principal) }),
+        )),
         "tools/call" => {
             let Some(name) = params.get("name").and_then(Value::as_str) else {
                 return Some(jsonrpc_error(
@@ -109,7 +121,7 @@ pub fn handle_jsonrpc_line(db: &GeometerDb, line: &str) -> Option<Value> {
                 .cloned()
                 .unwrap_or_else(|| json!({}));
 
-            match call_tool(db, name, &args) {
+            match call_tool(db, principal, name, &args) {
                 Ok(ToolOutcome::Ok(val)) => {
                     let text =
                         serde_json::to_string_pretty(&val).unwrap_or_else(|_| val.to_string());
@@ -182,16 +194,45 @@ fn opt_str<'a>(args: &'a Value, key: &str) -> Option<&'a str> {
         .filter(|s| !s.is_empty())
 }
 
-fn call_tool(db: &GeometerDb, name: &str, args: &Value) -> Result<ToolOutcome, (i64, String)> {
+/// The same allowlist controls discovery and invocation. Hiding a tool in
+/// tools/list alone cannot prevent an arbitrary tools/call request.
+fn scoped_tool(name: &str) -> Option<ScopedCall> {
+    match name {
+        "geometerdb_ask" => Some(ScopedCall::Ask),
+        "geometerdb_check_action" => Some(ScopedCall::Check),
+        "geometerdb_propose_write" => Some(ScopedCall::Propose),
+        _ => None,
+    }
+}
+
+fn call_tool(
+    db: &GeometerDb,
+    principal: Principal<'_>,
+    name: &str,
+    args: &Value,
+) -> Result<ToolOutcome, (i64, String)> {
+    if let Some(call) = scoped_tool(name) {
+        let bytes = serde_json::to_vec(args).map_err(|e| (-32602, e.to_string()))?;
+        let response = call.run(db, principal, &bytes);
+        let result: Value =
+            serde_json::from_slice(&response.body).map_err(|e| (-32603, e.to_string()))?;
+        return Ok(if response.status == 200 {
+            ToolOutcome::Ok(result)
+        } else {
+            ToolOutcome::ToolError(result["error"].as_str().unwrap_or("Tool failed").into())
+        });
+    }
+    if !matches!(principal, Principal::Admin) {
+        return Ok(ToolOutcome::ToolError(
+            "Tool unavailable to this agent".to_string(),
+        ));
+    }
     match name {
         "geometerdb_put_fact" => Ok(tool_put_fact(db, args)),
         "geometerdb_allow" => Ok(tool_allow(db, args)),
-        "geometerdb_ask" => Ok(tool_ask(db, args)),
-        "geometerdb_check_action" => Ok(tool_check_action(db, args)),
         "geometerdb_commit_action" => Ok(tool_commit_action(db, args)),
         "geometerdb_reconcile_action" => Ok(tool_reconcile_action(db, args)),
         "geometerdb_explain_action" => Ok(tool_explain_action(db, args)),
-        "geometerdb_propose_write" => Ok(tool_propose_write(db, args)),
         "geometerdb_forget_customer" => Ok(tool_forget_customer(db, args)),
         other => Err((-32602, format!("Unknown tool '{other}'"))),
     }
@@ -268,107 +309,6 @@ fn tool_allow(db: &GeometerDb, args: &Value) -> ToolOutcome {
     }
 }
 
-fn tool_ask(db: &GeometerDb, args: &Value) -> ToolOutcome {
-    let question = match req_str(args, "question") {
-        Ok(s) => s,
-        Err(e) => return ToolOutcome::ToolError(e),
-    };
-
-    let mut builder = db.ask(question);
-    if let Some(agent) = opt_str(args, "agent") {
-        builder = builder.as_agent(agent);
-    }
-    if let Some(customer) = opt_str(args, "customer") {
-        builder = builder.for_customer(customer);
-    }
-    if let Some(branch) = opt_str(args, "branch") {
-        builder = builder.in_branch(branch);
-    }
-    if let Some(top_k) = args.get("top_k").and_then(Value::as_u64) {
-        builder = builder.top_k((top_k as usize).max(1));
-    }
-
-    match builder.run() {
-        Ok(res) => match serde_json::to_value(&res) {
-            Ok(val) => ToolOutcome::Ok(val),
-            Err(err) => ToolOutcome::ToolError(format!("Failed to serialize AskResult: {err}")),
-        },
-        Err(err) => ToolOutcome::ToolError(err.to_string()),
-    }
-}
-
-fn tool_check_action(db: &GeometerDb, args: &Value) -> ToolOutcome {
-    let agent = match req_str(args, "agent") {
-        Ok(s) => s,
-        Err(e) => return ToolOutcome::ToolError(e),
-    };
-    let action = match req_str(args, "action") {
-        Ok(s) => s,
-        Err(e) => return ToolOutcome::ToolError(e),
-    };
-
-    let mut builder = db.check_action(agent, action);
-    if let Some(customer) = opt_str(args, "customer") {
-        builder = builder.for_customer(customer);
-    }
-    if let Some(branch) = opt_str(args, "branch") {
-        builder = builder.in_branch(branch);
-    }
-    if let Some(ask) = opt_str(args, "ask") {
-        builder = builder.ask(ask);
-    }
-    if let Some(targets) = args.get("targets").and_then(Value::as_array) {
-        for t in targets.iter().filter_map(Value::as_str) {
-            if !t.trim().is_empty() {
-                builder = builder.target(t.trim());
-            }
-        }
-    }
-    if let Some(reqs) = args.get("require").and_then(Value::as_array) {
-        for item in reqs {
-            let Some(entity) = item.get("entity").and_then(Value::as_str) else {
-                return ToolOutcome::ToolError(
-                    "Each entry in 'require' must include string 'entity'".to_string(),
-                );
-            };
-            let Some(predicate) = item.get("predicate").and_then(Value::as_str) else {
-                return ToolOutcome::ToolError(
-                    "Each entry in 'require' must include string 'predicate'".to_string(),
-                );
-            };
-            let live = item.get("live").and_then(Value::as_bool).unwrap_or(true);
-            if live {
-                builder = builder.require_live(entity, predicate);
-            } else {
-                builder = builder.require(entity, predicate);
-            }
-        }
-    }
-    if let Some(action_args) = args.get("args").cloned() {
-        if !action_args.is_null() {
-            builder = builder.args(action_args);
-        }
-    }
-    if let Some(key) = opt_str(args, "idempotency_key") {
-        builder = builder.idempotency_key(key);
-    }
-    if let Some(ttl_ms) = args.get("ttl_ms").and_then(Value::as_i64) {
-        builder = builder.ttl_ms(ttl_ms);
-    }
-
-    match builder.run() {
-        Ok(checked) => ToolOutcome::Ok(json!({
-            "prepared_action_id": checked.id,
-            "facts": checked.facts,
-            "preconditions": checked.preconditions,
-            "valid_until_ms": checked.valid_until_ms,
-            "summary": checked.summary,
-            "receipt": checked.receipt,
-        })),
-        Err(err) => ToolOutcome::ToolError(err.to_string()),
-    }
-}
-
 fn tool_commit_action(db: &GeometerDb, args: &Value) -> ToolOutcome {
     let id = match req_str(args, "id") {
         Ok(s) => s,
@@ -434,9 +374,8 @@ fn tool_reconcile_action(db: &GeometerDb, args: &Value) -> ToolOutcome {
                 );
             }
         },
-        "aborted" => builder.aborted(
-            opt_str(args, "reason").unwrap_or("confirmed_aborted_during_reconciliation"),
-        ),
+        "aborted" => builder
+            .aborted(opt_str(args, "reason").unwrap_or("confirmed_aborted_during_reconciliation")),
         other => {
             return ToolOutcome::ToolError(format!(
                 "Invalid reconcile outcome '{other}'. Expected 'committed' or 'aborted'."
@@ -482,46 +421,6 @@ fn tool_explain_action(db: &GeometerDb, args: &Value) -> ToolOutcome {
     }
 }
 
-fn tool_propose_write(db: &GeometerDb, args: &Value) -> ToolOutcome {
-    let agent = match req_str(args, "agent") {
-        Ok(s) => s,
-        Err(e) => return ToolOutcome::ToolError(e),
-    };
-    let entity = match req_str(args, "entity") {
-        Ok(s) => s,
-        Err(e) => return ToolOutcome::ToolError(e),
-    };
-    let predicate = match req_str(args, "predicate") {
-        Ok(s) => s,
-        Err(e) => return ToolOutcome::ToolError(e),
-    };
-    let Some(value) = args.get("value").cloned() else {
-        return ToolOutcome::ToolError("Missing required argument 'value'".to_string());
-    };
-
-    let mut builder = db.propose(agent, entity, predicate, value);
-    if let Some(source) = opt_str(args, "source") {
-        builder = builder.from_source(source);
-    }
-    if let Some(customer) = opt_str(args, "customer") {
-        builder = builder.for_customer(customer);
-    }
-    if let Some(branch) = opt_str(args, "branch") {
-        builder = builder.in_branch(branch);
-    }
-    if args.get("official").and_then(Value::as_bool) == Some(true) {
-        builder = builder.as_official();
-    }
-
-    match builder.submit_and_merge() {
-        Ok(res) => match serde_json::to_value(&res) {
-            Ok(val) => ToolOutcome::Ok(val),
-            Err(err) => ToolOutcome::ToolError(format!("Failed to serialize ProposalResult: {err}")),
-        },
-        Err(err) => ToolOutcome::ToolError(err.to_string()),
-    }
-}
-
 fn tool_forget_customer(db: &GeometerDb, args: &Value) -> ToolOutcome {
     let customer = match req_str(args, "customer") {
         Ok(s) => s,
@@ -535,8 +434,8 @@ fn tool_forget_customer(db: &GeometerDb, args: &Value) -> ToolOutcome {
     }
 }
 
-fn tool_definitions() -> Value {
-    json!([
+fn tool_definitions(principal: Principal<'_>) -> Value {
+    let mut definitions = json!([
         {
             "name": "geometerdb_put_fact",
             "description": "Write an authoritative official fact (or working note when official=false) into GeometerDB, automatically superseding matching active facts while preserving bitemporal history.",
@@ -544,7 +443,7 @@ fn tool_definitions() -> Value {
                 "type": "object",
                 "properties": {
                     "entity": { "type": "string", "description": "Target entity ID (e.g. 'policy_india_credit' or 'cust_418')." },
-                    "predicate": { "type": "string", "description": "Predicate name (e.g. 'policy.max_credit_inr')." },
+                    "predicate": { "type": "string", "description": "Predicate name (e.g. 'policy.max_credit_usd')." },
                     "value": { "description": "Fact value (any valid JSON value)." },
                     "official": { "type": "boolean", "description": "True for official World fact (default), false for working Note." },
                     "customer": { "type": "string", "description": "Optional customer / data-subject ID." },
@@ -619,7 +518,23 @@ fn tool_definitions() -> Value {
                             "required": ["entity", "predicate"]
                         }
                     },
-                    "args": { "description": "Optional canonical action arguments pinned by SHA-256 JCS digest." },
+                    "rules": {
+                        "type": "array",
+                        "description": "Compare an action argument with a live fact. A mismatch prevents preparation.",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "arg": { "type": "string" },
+                                "op": { "enum": ["eq","ne","lt","lte","gt","gte"] },
+                                "entity": { "type": "string" },
+                                "predicate": { "type": "string" },
+                                "field": { "type": "string", "description": "Key for an object-valued fact." }
+                            },
+                            "required": ["arg", "op", "entity", "predicate"]
+                        }
+                    },
+                    "enforcement": { "enum": ["advisory_only", "enforced_cas"], "description": "Default advisory_only. Declare enforced_cas only for a target that atomically checks the supplied versions." },
+                    "args": { "description": "Canonical action arguments, required for comparison rules." },
                     "idempotency_key": { "type": "string", "description": "Optional idempotency key for safe retries." },
                     "ttl_ms": { "type": "integer", "description": "Authorization TTL in milliseconds (default 60000)." }
                 },
@@ -640,7 +555,7 @@ fn tool_definitions() -> Value {
                     },
                     "ref": { "type": "string", "description": "External ledger or transaction reference (when committed)." },
                     "reason": { "type": "string", "description": "Abort or timeout reason (when aborted or reconciling)." },
-                    "args": { "description": "Optional arguments re-checked against prepared args_digest." },
+                    "args": { "description": "Resend the exact arguments when supplied at preparation." },
                     "connector_id": { "type": "string", "description": "Optional trusted connector identifier." },
                     "executed_at_ms": { "type": "integer", "description": "Optional connector-attested execution timestamp (Unix ms)." }
                 },
@@ -708,7 +623,33 @@ fn tool_definitions() -> Value {
                 "required": ["customer"]
             }
         }
-    ])
+    ]);
+    let tools = definitions.as_array_mut().expect("tool array");
+    if let Principal::Agent(agent) = principal {
+        tools.retain(|tool| scoped_tool(tool["name"].as_str().unwrap_or("")).is_some());
+        for tool in tools.iter_mut() {
+            let schema = &mut tool["inputSchema"];
+            if let Some(fields) = schema["properties"].as_object_mut() {
+                fields.remove("agent");
+                fields.remove("enforcement");
+            }
+            if let Some(required) = schema["required"].as_array_mut() {
+                required.retain(|field| field != "agent");
+            }
+            let description = tool["description"].as_str().unwrap_or("");
+            tool["description"] = json!(format!("Act as {agent}. {description}"));
+        }
+    }
+    for tool in tools {
+        let name = tool["name"].as_str().unwrap_or("");
+        let destructive = matches!(
+            name,
+            "geometerdb_allow" | "geometerdb_put_fact" | "geometerdb_forget_customer"
+        );
+        let read_only = matches!(name, "geometerdb_ask" | "geometerdb_explain_action");
+        tool["annotations"] = json!({"readOnlyHint": read_only, "destructiveHint": destructive, "openWorldHint": false});
+    }
+    definitions
 }
 
 #[cfg(test)]
@@ -717,15 +658,74 @@ mod tests {
 
     fn rpc(db: &GeometerDb, req: Value) -> Value {
         let line = serde_json::to_string(&req).unwrap();
-        handle_jsonrpc_line(db, &line).expect("expected JSON-RPC response")
+        handle_jsonrpc_line(db, Principal::Admin, &line).expect("expected JSON-RPC response")
     }
 
     fn parse_tool_json(resp: &Value) -> Value {
-        assert_eq!(resp["result"]["isError"], false, "unexpected tool error: {resp}");
+        assert_eq!(
+            resp["result"]["isError"], false,
+            "unexpected tool error: {resp}"
+        );
         let text = resp["result"]["content"][0]["text"]
             .as_str()
             .expect("tool text content");
         serde_json::from_str(text).expect("valid JSON tool payload")
+    }
+
+    #[test]
+    fn agent_profile_only_advertises_and_invokes_scoped_tools() {
+        let db = GeometerDb::in_memory().unwrap();
+        db.put_fact("policy", "credit", json!(2000)).save().unwrap();
+        db.allow("bot").save().unwrap();
+        let rpc = |method, params| {
+            let request = json!({"jsonrpc":"2.0","id":1,"method":method,"params":params});
+            handle_jsonrpc_line(&db, Principal::agent("bot").unwrap(), &request.to_string())
+                .unwrap()
+        };
+        let list = rpc("tools/list", json!({}));
+        let tools = list["result"]["tools"].as_array().unwrap();
+        assert_eq!(tools.len(), 3);
+        for tool in tools {
+            assert!(tool["inputSchema"]["properties"].get("agent").is_none());
+            assert!(tool["inputSchema"]["properties"]
+                .get("enforcement")
+                .is_none());
+        }
+        let call = |name, arguments| rpc("tools/call", json!({"name":name,"arguments":arguments}));
+        for name in [
+            "geometerdb_put_fact",
+            "geometerdb_allow",
+            "geometerdb_forget_customer",
+            "geometerdb_commit_action",
+            "geometerdb_reconcile_action",
+            "geometerdb_explain_action",
+        ] {
+            let denied = call(name, json!({"agent":"bot","admin":true}));
+            assert_eq!(denied["result"]["isError"], true, "{name}");
+            assert!(denied["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("unavailable"));
+        }
+        let ask = call("geometerdb_ask", json!({"question":"credit"}));
+        assert_eq!(parse_tool_json(&ask)["facts"][0]["value"], 2000);
+        let other = call(
+            "geometerdb_ask",
+            json!({"question":"credit","agent":"other"}),
+        );
+        assert_eq!(other["result"]["isError"], true);
+        let blocked = call(
+            "geometerdb_check_action",
+            json!({
+                "action":"refund","args":{"amount":2001},
+                "rules":[{"entity":"policy","predicate":"credit","arg":"amount","op":"lte"}]
+            }),
+        );
+        assert_eq!(blocked["result"]["isError"], true);
+        assert!(blocked["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("RULE_DENIED"));
     }
 
     #[test]
@@ -743,6 +743,7 @@ mod tests {
         // 2. notifications/initialized produces no response
         assert!(handle_jsonrpc_line(
             &db,
+            Principal::Admin,
             r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#
         )
         .is_none());
@@ -770,8 +771,8 @@ mod tests {
                     "name": "geometerdb_put_fact",
                     "arguments": {
                         "entity": "policy_india_credit",
-                        "predicate": "policy.max_credit_inr",
-                        "value": {"max_credit_inr": 5000},
+                        "predicate": "policy.max_credit_usd",
+                        "value": {"max_credit_usd": 5000},
                         "official": true,
                         "branch": "india_retail",
                         "search_text": "india credit limit 5000"
@@ -829,9 +830,9 @@ mod tests {
                         "action": "billing.issue_credit",
                         "branch": "india_retail",
                         "require": [
-                            {"entity": "policy_india_credit", "predicate": "policy.max_credit_inr", "live": true}
+                            {"entity": "policy_india_credit", "predicate": "policy.max_credit_usd", "live": true}
                         ],
-                        "args": {"amount_inr": 1500}
+                        "args": {"amount_usd": 1500}
                     }
                 }
             }),
@@ -850,7 +851,7 @@ mod tests {
                         "id": prep_id,
                         "outcome": "committed",
                         "ref": "ledger_tx_mcp_1",
-                        "args": {"amount_inr": 1500}
+                        "args": {"amount_usd": 1500}
                     }
                 }
             }),
@@ -870,7 +871,10 @@ mod tests {
                 }
             }),
         ));
-        assert_eq!(explained["outcome"], "committed");
-        assert!(!explained["plain_english_timeline"].as_array().unwrap().is_empty());
+        assert_eq!(explained["outcome"], "committed_unconditional_warning");
+        assert!(!explained["plain_english_timeline"]
+            .as_array()
+            .unwrap()
+            .is_empty());
     }
 }

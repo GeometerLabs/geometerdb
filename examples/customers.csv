@@ -1,0 +1,3 @@
+entity,predicate,value,branch,customer,source
+customer_418,credit_limit_usd,5000,billing,customer_418,"Billing, December"
+customer_419,credit_limit_usd,2000,billing,customer_419,"Billing, December"

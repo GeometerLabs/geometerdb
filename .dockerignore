@@ -1,0 +1,13 @@
+# Send only the Rust workspace and the license to the build daemon.
+**
+!Cargo.toml
+!Cargo.lock
+!LICENSE
+!crates/
+!crates/*/
+!crates/*/Cargo.toml
+!crates/*/src/
+!crates/*/src/**/*.rs
+!crates/*/src/**/*.html
+!crates/*/migrations/
+!crates/*/migrations/*.sql

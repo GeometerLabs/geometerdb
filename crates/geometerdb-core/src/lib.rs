@@ -12,6 +12,7 @@ pub mod jcs;
 pub mod poison;
 pub mod ppr;
 pub mod receipt;
+pub mod rules;
 pub mod snapshot;
 pub mod task;
 pub mod taxonomy;

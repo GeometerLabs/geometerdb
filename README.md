@@ -1,157 +1,126 @@
 # GeometerDB
 
-[![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
-[![Release: v0.1.0-alpha](https://img.shields.io/badge/release-v0.1.0--alpha-informational.svg)](#verified-benchmarks-sqlite-wal-1x10x100x)
-[![Backends: SQLite + PostgreSQL 17](https://img.shields.io/badge/backends-SQLite%20WAL%20%7C%20PostgreSQL%2017-green.svg)](#how-it-fits-alongside-your-stack)
+**Give AI agents memory they can safely act on.**
 
-**The verifiable, policy-aware database between your AI agents and real-world actions.**
+Keep business rules separate from chat. Check what an agent can see and whether an action fits those rules. Get a signed record of what happened.
 
-Keep official company facts strictly separate from untrusted chats, enforce customer and branch permissions on every read, and verify that required policies still hold right before an agent's tool executes. Every decision produces a cryptographically signed receipt anyone can verify offline — on a single embedded SQLite file or your existing PostgreSQL 17 database.
+[Try a credit in your browser](https://memory.geometer.dev/db/#playground) · [Install locally](#install-locally) · [Examples](examples/README.md) · [Apache-2.0](LICENSE)
 
 ```text
-  Put official facts  ──▶  Agent checks before acting  ──▶  Mid-flight change? Blocked.
-  (policy, cap, ACL)       (pins live preconditions)        (or flagged for review)
-                                      │
-                                      ▼
-                       Signed receipt verified offline
+A support agent requests a $5,000 credit.
+  ✓ The agent has permission and the current limit is $5,000.
+    Finance lowers the limit to $2,000 before billing writes.
+  ✗ The billing tool rejects the old policy version. Credit issued $0.
+  ✓ GeometerDB records the refusal and signs a receipt.
 ```
 
-*(Open-source engine under [Geometer Memory](https://memory.geometer.dev/db) · [Documentation](https://docs.geometer.dev/memory/geometerdb/) · [Examples & SDK Recipes](examples/README.md))*
+Open [the standalone playground](crates/geometerdb-cli/src/playground.html) from a checkout for a browser simulation. Studio runs the real engine with a simulated billing ledger. Neither requires an LLM, a payment account or a cloud API key.
 
----
+## Install locally
 
-## Try it in 30 seconds
+From a checkout with Rust 1.89 or newer, run the following. The first build can take a few minutes.
 
-### Option A: 1-command interactive demo (`< 1s`)
-
-Watch all four acts run end-to-end (pre-action credit check, mid-flight policy drop caught, prompt-injection write quarantined, and offline receipt verification):
-
-```bash
-# With the installed binary:
+```sh
+cargo install --locked --path crates/geometerdb-cli
 geometerdb demo
-
-# Or from source (Rust 1.85+):
-cargo run --release -p geometerdb-cli -- demo
-
-# Or via Docker (zero local Rust toolchain needed):
-docker build -t geometerdb . && docker run --rm geometerdb demo
-```
-
-### Option B: Local HTTP server + visual Studio inspector
-
-Start the local REST server with the pre-seeded billing-credit scenario and open the built-in Studio at `http://127.0.0.1:7432`:
-
-```bash
+geometerdb test --template support
 geometerdb serve --demo
-# Open http://127.0.0.1:7432 to inspect facts, permissions, quarantine, and signed receipts
 ```
 
-### Option C: Plug into Claude Code, Cursor, or Claude Desktop (MCP)
+Open the private Studio link printed in your terminal. Choose **Lower the cap**, run the check and verify the signed receipt. Then try **Skip the recheck**. The older tool posts the credit, so the record needs review. Stop the server with Ctrl+C. Demo data disappears on exit.
 
-Drop [`examples/mcp-config.json`](examples/mcp-config.json) into your MCP client settings:
+[Distribution and Docker](docs/distribution.md) · [Write your own safety tests](examples/safety.md) · [Documentation](https://docs.geometer.dev/memory/geometerdb/)
 
-```json
-{
-  "mcpServers": {
-    "geometerdb": {
-      "command": "geometerdb",
-      "args": ["mcp", "--db", "./agent.db"]
-    }
-  }
+## Guard a tool
+
+With the CLI installed, run `python3 examples/python_agent.py` or `node --experimental-strip-types examples/ts_agent.ts`. Both start a private local process and discard the database when closed. For persistent storage pass a database path to `local`.
+
+### Python
+
+From a source checkout use `PYTHONPATH=sdk/python` or install the client with `python3 -m pip install ./sdk/python`.
+
+```python
+from geometerdb import GeometerDB, GeometerDBError
+
+with GeometerDB.local() as db:
+    db.set("refund_limit", 5000)
+    db.allow("support_bot")
+
+    @db.guard(agent="support_bot", require="amount <= refund_limit")
+    def refund(amount):
+        return "simulated_transaction_1"
+
+    try:
+        refund(5001)
+    except GeometerDBError as error:
+        print(error)  # RULE_DENIED before refund runs
+    print(refund(2500).verdict)
+```
+
+### JavaScript and TypeScript
+
+```js
+import { GeometerDB } from "./sdk/typescript/geometerdb.mjs";
+
+const db = await GeometerDB.local();
+try {
+  await db.set("refund_limit", 5000);
+  await db.allow({ agent: "support_bot" });
+  const refund = db.guard(
+    { agent: "support_bot", action: "refund", require: "amount <= refund_limit" },
+    () => "simulated_transaction_1",
+  );
+  console.log((await refund({ amount: 2500 })).verdict);
+} finally {
+  await db.close();
 }
 ```
 
----
+### Embedded Rust
 
-## 10-line Code Quickstarts
-
-Start `geometerdb serve --db ./agent.db` for the zero-dependency Python and TypeScript clients, or embed the unified Rust crate directly in-process.
-
-### Python (zero dependencies, stdlib only)
-
-Uses [`sdk/python/geometerdb.py`](sdk/python/geometerdb.py) (Python 3.9+):
-
-```python
-from geometerdb import GeometerDB, RequireSpec
-
-db = GeometerDB()  # http://127.0.0.1:7432
-db.put_fact("customer_418", "billing.credit_cap_inr", 5000, official=True, customer="customer_418", branch="billing")
-db.allow("support_bot", branch="billing", customer="customer_418")
-
-checked = db.check_action("support_bot", "issue_credit", customer="customer_418", branch="billing",
-                          require=[RequireSpec("customer_418", "billing.credit_cap_inr", live=True)],
-                          args={"amount_inr": 5000})
-commit = db.commit_action(checked.prepared_action_id, "committed", ref="ledger_tx_1001")
-assert db.verify(commit.receipt).ok  # Offline-verifiable signed receipt
+```sh
+cargo run -p geometerdb --example quickstart
+cargo run -p geometerdb --example stale_policy_guard
 ```
 
-### TypeScript (zero dependencies, native `fetch`)
+Use the [Rust facade](crates/geometerdb/examples/quickstart.rs) for SQLite or PostgreSQL 17. Python and TypeScript use the HTTP service. Keep the trusted wrapper in your application and expose only its narrow tool to the agent.
 
-Uses [`sdk/typescript/geometerdb.ts`](sdk/typescript/geometerdb.ts) (Node 18+, Deno, Bun):
+**What the check covers.** A required fact pins a version. A comparison rule checks a value. The wrappers compare typed arguments, then recheck freshness before dispatch. The simple examples use advisory mode, so success carries a warning. Only the external tool can check the relevant versions atomically as it writes. Use [a conditional adapter](examples/agent_tool_guard_recipes.md) for real side effects. Never retry a payment just because the response timed out.
 
-```ts
-import { GeometerDB } from "./sdk/typescript/geometerdb.ts";
+## Use your own facts
 
-const db = new GeometerDB(); // http://127.0.0.1:7432
-await db.putFact({ entity: "customer_418", predicate: "billing.credit_cap_inr", value: 5000, official: true, customer: "customer_418", branch: "billing" });
-await db.allow({ agent: "support_bot", branch: "billing", customer: "customer_418" });
-
-const checked = await db.checkAction({
-  agent: "support_bot", action: "issue_credit", customer: "customer_418", branch: "billing",
-  require: [{ entity: "customer_418", predicate: "billing.credit_cap_inr", live: true }], args: { amount_inr: 5000 },
-});
-const commit = await db.commitAction({ id: checked.prepared_action_id, outcome: "committed", ref: "ledger_tx_1001" });
-const report = await db.verify({ receipt: commit.receipt }); // status === "ok"
+```sh
+geometerdb put customer_418 billing.cap 5000 --branch billing
+geometerdb allow support_bot --branch billing
+geometerdb ask --agent support_bot "credit cap"
+geometerdb status
 ```
 
-### Rust (embedded, in-process SQLite or PostgreSQL 17)
+This branch-wide example stores an unscoped policy. For a private customer record, add `--customer customer_418` on the write and `--for customer_418` on the grant and read. All commands default to tenant `default` and local file `./geometer.db` unless PostgreSQL is configured.
 
-Uses the unified `geometerdb` crate (`crates/geometerdb`) with `geometerdb::prelude::*`:
+Start from a **new** local path with the `support`, `ecommerce`, `hr` or `finance` template. Import trusted facts only. The importer validates the file before writing, then saves rows individually. Existing matching facts can be superseded. Access grants stay unchanged.
 
-```rust
-use geometerdb::prelude::*;
-
-let db = GeometerDb::open("./agent.db")?; // or GeometerDb::open_postgres(&pg_url)?
-db.put_fact("customer_418", "billing.credit_cap_inr", json!(5000)).official().for_customer("customer_418").in_branch("billing").save()?;
-db.allow("support_bot").in_branch("billing").save()?;
-
-let checked = db.check_action("support_bot", "issue_credit").for_customer("customer_418").in_branch("billing")
-    .require_live("customer_418", "billing.credit_cap_inr").args(json!({"amount_inr": 5000})).run()?;
-let commit = db.commit(&checked.id).confirmed("ledger_tx_1001").args(json!({"amount_inr": 5000})).run()?;
-let report = commit.verify_offline(Some(&db.verifying_key_hex()));
+```sh
+geometerdb init --template support --db support.db
+geometerdb import examples/customers.csv --dry-run
+geometerdb import examples/customers.csv --db support.db
+geometerdb import examples/policies.json --db support.db
+geometerdb serve --db support.db
 ```
 
-See [`examples/agent_tool_guard_recipes.md`](examples/agent_tool_guard_recipes.md) for ~15-line wrappers for OpenAI, Anthropic, LangGraph, and the Vercel AI SDK.
+Use **View as agent** to compare access, **History & links** to explore earlier values and relationships, and **Quarantine** to review proposed changes. Keeping a note records a reference and leaves untrusted text in the review queue.
 
----
+## Connect an agent
 
-## Why developers use GeometerDB
+Copy [the MCP configuration](examples/mcp-config.json) to try the disposable dataset. For your own data, use `geometerdb mcp --db support.db --agent support_bot`. The default profile binds one identity and exposes scoped search, advisory checks and proposals. The optional `--admin` profile can grant access, directly change official records and erase data. Reserve it for trusted operators.
 
-| What it solves | What happens in practice |
-| --- | --- |
-| **Stops stale actions** | Pins the exact policies, balances, and approvals required for a tool call. If one changes or expires mid-flight, the action stops — or marks an already-executed write for reconciliation instead of hiding it. |
-| **Blocks prompt-injection overwrites** | Official company truth stays read-only to agents. Untrusted ticket notes, PDFs, or agent writes go through a deterministic guard and wait in quarantine for human approval. |
-| **Enforces org & customer permissions** | Every read is scoped to the agent's branch grants and delegated customer (`act-as`). Cross-customer leaks are rejected before facts ever leave the database. |
-| **Proves what happened offline** | Every read, action check, outcome, and erasure produces an Ed25519-signed JSON receipt anyone can check offline with zero network or database access. |
-| **Actually forgets a customer across all 7 tables** | One `forget` call removes a customer across facts, search text, edges, experience logs, episodes, proposals, quarantine, and prepared actions, returning a signed zero-PII erasure receipt. |
+The HTTP server binds to loopback. Treat its private Studio URL like a password. For scripted access set `GEOMETERDB_TOKEN` to a random admin secret with at least 32 characters and pass the same value as the client’s `token`. Set a distinct `GEOMETERDB_AGENT_TOKEN` and `--agent` for restricted access. Keep the server on a trusted interface. See [key migration and authentication](docs/distribution.md).
 
----
+## Where it fits
 
-## How it fits alongside your stack
+Keep your application database and search stack. Use GeometerDB alongside them when a stale approval, wrong customer or disputed tool call matters. A receipt authenticates the signed record when verified with a trusted public key. It cannot independently establish what happened in another system or everything the model saw.
 
-| Tool category | Built for |
-| --- | --- |
-| **PostgreSQL / SQLite** | General application tables and OLTP transactions |
-| **Vector DBs** (Pinecone, Qdrant, turbopuffer) | Fast similarity search over large document collections |
-| **AI Memory tools** (Mem0, Letta, Zep) | Helping assistants remember past conversations and user preferences |
-| **GeometerDB** | **Trusted, permission-scoped, time-accurate facts for agents taking real actions** — runs embedded on one SQLite file or directly on your PostgreSQL 17 (`FORCE ROW LEVEL SECURITY`), with no separate graph cluster |
-
-### When NOT to use GeometerDB
-
-- **Everyday app CRUD:** Keep PostgreSQL or SQLite for your normal application tables — GeometerDB sits beside them at the agent action boundary.
-- **Casual chat memory or public RAG:** If your assistant only needs to remember chat preferences or search public docs, simpler vector or chat-memory tools are enough. Reach for GeometerDB when a stale fact, cross-customer leak, or unchecked agent action costs real money or fails an audit.
-
----
+GeometerDB includes the engine, local Studio, SDKs, CLI, local MCP, templates and safety checks. [Geometer Memory](https://memory.geometer.dev/) adds team identity, enterprise connectors, guided onboarding, operational administration and confidential deployment options.
 
 ## Verified Benchmarks (SQLite WAL 1x/10x/100x)
 
@@ -170,68 +139,6 @@ Measured on local SQLite WAL (warm page cache, 3 warmup runs + 25 timed iteratio
   - Live PostgreSQL 17 `FORCE ROW LEVEL SECURITY` ordered migrations (`v1 -> v3`), populated previous-release upgrade checks, tenant isolation, and full SQLite/PostgreSQL public-API parity run end-to-end in CI (`postgres:17`). Measure live PostgreSQL latency on your own host with `geometerdb bench scoped-read --postgres-url "$GEOMETERDB_POSTGRES_URL"`.
 
 ---
-
-## Open-Source GeometerDB vs. Geometer Memory
-
-| Capability | GeometerDB *(Apache-2.0, this repo)* | Geometer Memory *(enterprise product)* |
-| --- | --- | --- |
-| **Core engine** (SQLite WAL & PostgreSQL 17 RLS, bitemporal facts, ACLs, Pre-Action Checks, reconciliation, 7-table erasure, signed receipts) | Included | Built on GeometerDB |
-| **Developer interfaces** (`geometerdb` CLI, local REST server + built-in Studio inspector, local stdio MCP, zero-dependency Python / TypeScript / Rust clients, offline verifier) | Included | Included + gRPC & Remote OAuth 2.1 MCP |
-| **Enterprise identity & connectors** (SSO/OIDC + SCIM, SaaS & shared-folder connectors) | — | Included |
-| **Non-technical operations** (5-step guided browser setup wizard, full 5-mode Memory Visualiser & Quarantine Console, Simple/Technical UI modes, desktop packaging) | — | Included |
-| **Security & compliance extensions** (curated enterprise screening rulepacks, confidential-computing deployments) | — | Included |
-
-Learn more at [memory.geometer.dev/db](https://memory.geometer.dev/db).
-
----
-
-<details>
-<summary><strong>Deep Architecture, Daily & Advanced CLI, and Workspace Gates</strong></summary>
-
-### Daily CLI commands
-
-Every command works against `--db ./agent.db` (local SQLite WAL) or `--postgres-url "$GEOMETERDB_POSTGRES_URL"` (PostgreSQL 17 with `FORCE ROW LEVEL SECURITY`):
-
-```bash
-geometerdb demo                                                    # 4-act interactive walkthrough (< 1s)
-geometerdb serve --demo                                            # Local REST API + Studio UI on :7432
-geometerdb mcp --db ./agent.db                                     # Local stdio MCP server for AI editors
-geometerdb put --db ./agent.db customer_418 billing.cap 5000       # Store an official fact
-geometerdb allow --db ./agent.db support_bot --branch billing      # Grant scoped branch access
-geometerdb revoke --db ./agent.db support_bot                      # Revoke agent access (fail-closed)
-geometerdb ask --db ./agent.db --agent support_bot "credit cap"    # Scoped recall + signed ContextReceipt
-geometerdb propose --db ./agent.db --agent support_bot ...         # Guarded write proposal (quarantined if official/untrusted)
-geometerdb forget --db ./agent.db customer_418 --reason dsar-418   # 7-table crypto-shredding + ErasureReceipt
-geometerdb verify ./action_receipt.json                            # Zero-I/O offline signature & digest check
-```
-
-### Advanced CLI: Pre-Action Checks, Reconciliation, Migrations & Benchmarks
-
-```bash
-# Seed billing-credit demo and inspect schema version (`v1 -> v3` ordered migrations)
-geometerdb init --db ./geometer.db --demo billing-credit
-geometerdb status --db ./geometer.db
-
-# Prepare an action with dual-scope evidence (`case` vs `exec`) and JCS argument digest
-geometerdb check-action --db ./geometer.db --agent agent_support_1 --for customer_418 \
-  --branch india_retail --action billing.issue_credit \
-  --target customer_418 --target policy_india_credit_v1 \
-  --require policy_india_credit_v1:policy.max_credit_inr \
-  --require customer_418:billing.remaining_credit_inr:exec \
-  --args-json '{"amount_inr":5000,"currency":"INR"}' \
-  --ask "Can I issue a 5000 INR credit?"
-
-# Commit outcome (`committed`, `aborted`, or `reconciling`) and optionally settle a timeout later
-geometerdb commit-action --db ./geometer.db --id <PREPARED_ACTION_ID> --outcome committed \
-  --ref ledger_tx_1001 --args-json '{"amount_inr":5000,"currency":"INR"}' --out ./action_receipt.json
-geometerdb reconcile-action --db ./geometer.db --id <PREPARED_ACTION_ID> --outcome committed \
-  --ref ledger_tx_1001 --connector-id billing_ledger_webhook --executed-at 1700000011200
-
-# Reconstruct the action timeline (including superseding receipts) and reproduce benchmarks
-geometerdb explain-action --db ./geometer.db <ACTION_RECEIPT_ID>
-geometerdb bench scoped-read --scales 1,10,100
-geometerdb bench scoped-read --scales 1,10,100 --postgres-url "$GEOMETERDB_POSTGRES_URL"
-```
 
 ### Workspace crates & architecture
 
@@ -252,7 +159,7 @@ geometerdb bench scoped-read --scales 1,10,100 --postgres-url "$GEOMETERDB_POSTG
 2. **Honest receipt boundaries:** A receipt proves what GeometerDB signed as returned or recorded. It does *not* prove what else entered the agent's prompt, online ledger completeness, signer-key revocation, or erasure of cold offline backups.
 3. **Permissive-only dependencies & 6/6 workspace gates:** Zero AGPL/GPL/LGPL/MPL/SSPL/BSL dependencies ([deny.toml](deny.toml)), verified alongside `purity`, `isolation`, `layers`, `licences`, `words`, and `boundary` gates.
 
-</details>
+
 
 ---
 

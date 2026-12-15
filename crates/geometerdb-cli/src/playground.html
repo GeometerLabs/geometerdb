@@ -1,0 +1,272 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>GeometerDB · Credit playground</title>
+<style>
+body { margin:0; padding:clamp(10px,4vw,70px); color:#111827; background:#f9f7f5; font:16px/1.5 system-ui,sans-serif; }
+main { max-width:1080px; margin:auto; }
+h1 { margin:0; letter-spacing:-.04em; font-size:clamp(26px,4vw,42px); }
+p { margin:8px 0; }
+.gdb-play {
+  display: grid;
+  grid-template-columns: 1.05fr 1fr;
+  overflow: hidden;
+  margin-top: 28px;
+  border-radius: 20px;
+  border: 1px solid var(--line-2, #d6dbe3);
+  background: var(--panel, white);
+  color: var(--ink, #0d1321);
+  font-size: 15px;
+  line-height: 1.4;
+  box-shadow: 0 14px 48px rgb(18 28 56 / 6%);
+}
+.gdb-play * { box-sizing: border-box; }
+.gdb-inputs, .gdb-ledger { padding: clamp(20px, 3vw, 42px); min-width: 0; }
+.gdb-eyebrow {
+  font-weight: 600;
+  font-size: 13px;
+  letter-spacing: 0.025em;
+  color: var(--copper, #a93900);
+  margin-bottom: 20px;
+}
+.gdb-eyebrow::before {
+  content: "";
+  display: inline-block;
+  background: currentColor;
+  border-radius: 50%;
+  width: 8px;
+  height: 8px;
+  margin-right: 9px;
+}
+.gdb-inputs fieldset { margin: 22px 0; border: 0; padding: 0; min-width: 0; }
+.gdb-inputs legend, .gdb-inputs label { font-weight: 600; padding: 0; }
+#gdb-amount {
+  width: 100%;
+  padding: 9px 14px;
+  border: 1px solid var(--line-2, #ccd3df);
+  background: var(--canvas-2, #f7f8fb);
+  color: inherit;
+  font: inherit;
+  font-size: 22px;
+  font-weight: 600;
+  margin-top: 8px;
+  border-radius: 8px;
+}
+.gdb-options { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin-top: 10px; }
+.gdb-options label {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 10px 12px;
+  border-radius: 8px;
+  border: 1px solid var(--line-2, #ccd3df);
+  cursor: pointer;
+  font-size: 14px;
+}
+.gdb-options label:hover { border-color: var(--copper, #a93900); }
+.gdb-options input { margin: 0; accent-color: var(--copper, #a93900); }
+.gdb-options label:has(:checked) {
+  background: var(--copper-tint, #fff3ed);
+  border-color: var(--copper, #a93900);
+  box-shadow: 0 0 0 1px var(--copper, #a93900);
+}
+.gdb-options small { display: block; color: var(--muted, #465064); font-size: 12px; font-weight: 400; margin-top: 2px; }
+.gdb-commands { display: flex; gap: 10px; }
+.gdb-commands button {
+  border: 0;
+  border-radius: 8px;
+  padding: 13px 16px;
+  font: inherit;
+  font-weight: 600;
+  color: inherit;
+  background: var(--canvas-2, #f5f6fa);
+  cursor: pointer;
+}
+.gdb-commands button[data-run] { flex: 1; color: light-dark(white, #2a1206); background: var(--copper, #a93900); }
+.gdb-commands button:hover { filter: brightness(0.91); }
+.gdb-commands span { margin-left: 10px; }
+.gdb-play :focus-visible { outline: 3px solid #3282ea; outline-offset: 3px; }
+.gdb-ledger {
+  --result: #c7d7f3;
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  color: #f2f6ff;
+  background: radial-gradient(ellipse at 90% 5%, #26314c 0, transparent 70%), #101725;
+}
+.gdb-ledger[data-mode="stop"] { --result: #ff9fa3; }
+.gdb-ledger[data-mode="pass"] { --result: #83e4bc; }
+.gdb-ledger[data-mode="review"] { --result: #ffd783; }
+.gdb-ledger .gdb-eyebrow { color: #fdad7f; }
+.gdb-ledger h3 { font-size: clamp(26px, 3vw, 38px); color: var(--result); font-weight: 600; margin: 0; letter-spacing: -0.035em; line-height: 1.12; }
+.gdb-ledger p { margin: 12px 0 24px; color: #dee6f4; line-height: 1.5; min-height: 4.5em; }
+.gdb-ledger dl { margin: 0 0 24px; }
+.gdb-ledger dl div { display: flex; justify-content: space-between; gap: 10px; border-top: 1px solid #394458; padding: 12px 0; }
+.gdb-ledger dt, .gdb-ledger small { color: #bbcade; }
+.gdb-ledger dd { margin: 0; font-family: var(--mono, monospace); text-align: right; }
+.gdb-ledger dd[data-issued] { color: var(--result); }
+.gdb-ledger small { font-size: 13px; line-height: 1.5; }
+@media(max-width: 840px) {
+  .gdb-play { grid-template-columns: minmax(0, 1fr); }
+  .gdb-ledger p { min-height: auto; }
+}
+@media(max-width: 560px) {
+  .gdb-options label { font-size: 13px; padding: 10px 7px; gap: 5px; }
+  .gdb-options small { display: none; }
+  .gdb-commands button { font-size: 14px; padding-inline: 10px; }
+  .gdb-ledger dl div { font-size: 14px; }
+}
+</style>
+</head>
+<body>
+<main>
+<h1>GeometerDB credit playground</h1>
+<p>Try changing a rule between the agent’s check and a payment. This offline simulation never contacts a bank or database.</p>
+<section class="gdb-play" aria-label="Try a support credit">
+<div class="gdb-inputs">
+<div class="gdb-eyebrow">Support agent · Customer 418</div>
+<label for="gdb-amount">Credit in US dollars</label>
+<input id="gdb-amount" type="number" min="1" max="1000000" required="" value="5000"/>
+<fieldset>
+<legend>What changes after the check?</legend>
+<div class="gdb-options">
+<label>
+<input type="radio" name="gdb-change" checked="" value="policy"/>
+<span>Lower the cap<small>To $2,000</small>
+</span>
+</label>
+<label>
+<input type="radio" name="gdb-change" value="spend"/>
+<span>Use the balance<small>Another credit clears</small>
+</span>
+</label>
+<label>
+<input type="radio" name="gdb-change" value="revoke"/>
+<span>Revoke access<small>Remove the agent</small>
+</span>
+</label>
+<label>
+<input type="radio" name="gdb-change" value="expire"/>
+<span>Wait too long<small>The check expires</small>
+</span>
+</label>
+<label>
+<input type="radio" name="gdb-change" value="legacy"/>
+<span>Skip the recheck<small>Cap drops, old tool runs</small>
+</span>
+</label>
+<label>
+<input type="radio" name="gdb-change" value="none"/>
+<span>Change nothing<small>Run as planned</small>
+</span>
+</label>
+</div>
+</fieldset>
+<div class="gdb-commands">
+<button type="button" data-run="">Run simulation <span aria-hidden="true">→</span>
+</button>
+<button type="button" data-reset="">Reset</button>
+</div>
+</div>
+<div class="gdb-ledger" data-mode="ready">
+<div class="gdb-eyebrow">Billing ledger · Simulation</div>
+<div role="status" aria-live="polite" aria-atomic="true">
+<h3>Ready to check</h3>
+<p data-detail="">Run the simulation to see if the credit goes through.</p>
+<dl>
+<div>
+<dt>Credit cap</dt>
+<dd data-cap="">$5,000</dd>
+</div>
+<div>
+<dt>Available balance</dt>
+<dd data-balance="">$5,000</dd>
+</div>
+<div>
+<dt>Agent access</dt>
+<dd data-access="">Allowed</dd>
+</div>
+<div>
+<dt>Credit issued</dt>
+<dd data-issued="">—</dd>
+</div>
+</dl>
+</div>
+<small>Only sample data is used here. Run Studio locally to inspect a signed receipt.</small>
+<noscript>Enable JavaScript to run this simulation.</noscript>
+</div>
+</section>
+</main>
+<script>
+// An illustrative local ledger. The signed, engine-backed version runs in GeometerDB Studio.
+(() => {
+  const demo = document.querySelector(".gdb-play");
+  if (!demo || demo.dataset.bound) return;
+  demo.dataset.bound = "true";
+  const find = selector => demo.querySelector(selector);
+  const amount = find("#gdb-amount");
+  const ledger = find(".gdb-ledger");
+  const money = value => "$" + value.toLocaleString("en-US");
+  const delta = value => value === 5000 ? "$5,000" : "$5,000 → " + money(value);
+  function show(mode, title, detail, { cap = 5000, balance = 5000, access = "Allowed", issued = 0 } = {}) {
+    ledger.dataset.mode = mode;
+    find("h3").textContent = title;
+    find("[data-detail]").textContent = detail;
+    find("[data-cap]").textContent = delta(cap);
+    find("[data-balance]").textContent = delta(balance);
+    find("[data-access]").textContent = access;
+    find("[data-issued]").textContent = mode === "ready" ? "—" : money(issued);
+  }
+  const ready = () => show("ready", "Ready to check", "Run the simulation to see if the credit goes through.");
+  demo.addEventListener("input", ready);
+  find("[data-reset]").addEventListener("click", () => {
+    amount.value = 5000;
+    find('[value="policy"]').checked = true;
+    ready();
+    amount.focus();
+  });
+  function run() {
+    if (!amount.reportValidity()) return;
+    const request = amount.valueAsNumber;
+    const change = find("input:checked").value;
+    const account = { balance: 5000, cap: 5000, issued: 0, revision: 1 };
+    const expected = account.revision;
+    if (request > account.cap) {
+      show("stop", "Over the limit", "The agent asked for more than $5,000. The check stopped it before the billing tool ran.");
+    } else if (change === "revoke") {
+      show("stop", "Access revoked", "The agent lost permission after the check. The billing tool never ran.", { access: "Revoked" });
+    } else if (change === "expire") {
+      show("stop", "Check expired", "The time allowed to issue the credit ran out. The agent needs a fresh check before calling billing.");
+    } else {
+      if (change === "policy" || change === "legacy") {
+        account.cap = 2000;
+        account.revision++;
+      } else if (change === "spend") {
+        account.balance = 0;
+        account.revision++;
+      }
+      if (change !== "legacy" && account.revision !== expected) {
+        const balanceChanged = change === "spend";
+        show("stop", "Credit stopped", balanceChanged
+          ? "Another credit used the remaining balance. The billing tool saw the change and refused a second credit."
+          : "Finance lowered the cap to $2,000. The billing tool rejected the old policy version. The agent needs a fresh check.", account);
+      } else {
+        account.issued = request;
+        account.balance -= request;
+        if (change === "legacy") {
+          show("review", "Needs review", "The old tool issued the credit using an outdated policy. Record the actual payment and reconcile it with billing.", account);
+        } else {
+          show("pass", "Credit issued", "The cap, account balance and authorization still matched. The billing tool issued one credit.", account);
+        }
+      }
+    }
+    if (ledger.getBoundingClientRect().top > window.innerHeight - 140) ledger.scrollIntoView({block:"nearest"});
+  }
+  find("[data-run]").addEventListener("click", run);
+  amount.addEventListener("keydown", event => { if (event.key === "Enter") run(); });
+})();
+</script>
+</body>
+</html>

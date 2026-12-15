@@ -3,14 +3,18 @@
 // Architectural layer: crates/geometerdb-cli (local HTTP server & Studio UI).
 
 use std::collections::HashMap;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
 
 use geometerdb::{GeometerDb, QueryError};
 use serde::Deserialize;
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use subtle::ConstantTimeEq;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
+use uuid::Uuid;
 
 const STUDIO_HTML: &str = include_str!("studio.html");
 const MAX_HEADER_BYTES: usize = 64 * 1024;
@@ -22,11 +26,81 @@ const IO_TIMEOUT: Duration = Duration::from_secs(30);
 pub struct ServerState {
     pub db: GeometerDb,
     pub backend: String,
+    demo: bool,
+    credentials: Credentials,
 }
 
-/// Simple parsed HTTP/1.1 request representation.
-#[derive(Debug, Clone)]
+/// An agent identity is assigned by the local operator, never by a tool argument.
+#[derive(Clone, Copy)]
+pub(super) enum Principal<'a> {
+    Admin,
+    Agent(&'a str),
+}
+
+impl<'a> Principal<'a> {
+    pub(super) fn agent(id: &'a str) -> Result<Self, String> {
+        if id.trim().is_empty() || id.trim() != id || id.chars().any(char::is_control) {
+            return Err("Provide a nonempty --agent without surrounding whitespace".to_string());
+        }
+        Ok(Self::Agent(id))
+    }
+}
+
+#[derive(Clone)]
+struct Credentials {
+    admin: [u8; 32],
+    agent: Option<([u8; 32], String)>,
+}
+
+fn read_token(name: &str) -> Result<Option<String>, String> {
+    match std::env::var(name) {
+        Err(std::env::VarError::NotPresent) => Ok(None),
+        Ok(token)
+            if token.len() >= 32
+                && token.len() <= 1024
+                && token.bytes().all(|b| b.is_ascii_graphic()) =>
+        {
+            Ok(Some(token))
+        }
+        _ => Err(format!(
+            "{name} must contain 32 to 1024 printable ASCII characters without spaces"
+        )),
+    }
+}
+
+impl Credentials {
+    fn new(admin: &str, agent_token: Option<&str>, agent: &str) -> Result<Self, String> {
+        Principal::agent(agent)?;
+        if agent_token == Some(admin) {
+            return Err("GEOMETERDB_AGENT_TOKEN must differ from GEOMETERDB_TOKEN".to_string());
+        }
+        Ok(Self {
+            admin: Sha256::digest(admin.as_bytes()).into(),
+            agent: agent_token.map(|t| (Sha256::digest(t.as_bytes()).into(), agent.to_owned())),
+        })
+    }
+
+    fn authenticate(&self, header: &str) -> Option<Principal<'_>> {
+        let (scheme, token) = header.split_once(' ')?;
+        if !scheme.eq_ignore_ascii_case("Bearer") {
+            return None;
+        }
+        let digest: [u8; 32] = Sha256::digest(token.as_bytes()).into();
+        if bool::from(self.admin.ct_eq(&digest)) {
+            return Some(Principal::Admin);
+        }
+        self.agent.as_ref().and_then(|(hash, agent)| {
+            bool::from(hash.ct_eq(&digest)).then_some(Principal::Agent(agent))
+        })
+    }
+}
+
+/// The request contains a bearer token, so it must never derive Debug.
 pub struct HttpRequest {
+    authorization: String,
+    host: String,
+    origin: Option<String>,
+    content_type: Option<String>,
     pub method: String,
     pub path: String,
     pub query: HashMap<String, String>,
@@ -80,9 +154,11 @@ impl HttpResponse {
             "HTTP/1.1 {} {}\r\n\
              Content-Type: {}\r\n\
              Content-Length: {}\r\n\
-             Access-Control-Allow-Origin: *\r\n\
-             Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n\
-             Access-Control-Allow-Headers: Content-Type, Accept, Authorization\r\n\
+             Cache-Control: no-store\r\n\
+             Referrer-Policy: no-referrer\r\n\
+             X-Content-Type-Options: nosniff\r\n\
+             X-Frame-Options: DENY\r\n\
+             Content-Security-Policy: default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; object-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'\r\n\
              Connection: close\r\n\
              \r\n",
             self.status,
@@ -102,7 +178,9 @@ fn status_reason(code: u16) -> &'static str {
         200 => "OK",
         204 => "No Content",
         400 => "Bad Request",
+        401 => "Unauthorized",
         403 => "Forbidden",
+        415 => "Unsupported Media Type",
         404 => "Not Found",
         405 => "Method Not Allowed",
         409 => "Conflict",
@@ -113,36 +191,75 @@ fn status_reason(code: u16) -> &'static str {
 }
 
 /// Start the Tokio runtime and serve the HTTP API + Studio UI on `host:port`.
-pub fn run_server(db: GeometerDb, backend: String, host: &str, port: u16) -> Result<(), String> {
+pub fn run_server(
+    db: GeometerDb,
+    backend: String,
+    host: &str,
+    port: u16,
+    demo: bool,
+    agent: &str,
+) -> Result<(), String> {
+    let ip: IpAddr = if host.eq_ignore_ascii_case("localhost") {
+        IpAddr::from([127, 0, 0, 1])
+    } else {
+        host.parse()
+            .map_err(|_| "Use an IP address or localhost for --host".to_string())?
+    };
+    let explicit = read_token("GEOMETERDB_TOKEN")?;
+    if !ip.is_loopback() && explicit.is_none() {
+        return Err("Non-loopback listeners require an explicit GEOMETERDB_TOKEN. Keep this HTTP server on a trusted local interface.".to_string());
+    }
+    let generated = explicit
+        .is_none()
+        .then(|| format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple()));
+    let credentials = Credentials::new(
+        explicit
+            .as_deref()
+            .or(generated.as_deref())
+            .expect("admin token"),
+        read_token("GEOMETERDB_AGENT_TOKEN")?.as_deref(),
+        agent,
+    )?;
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
         .map_err(|e| format!("Failed to initialize Tokio runtime: {e}"))?;
 
-    let state = Arc::new(ServerState { db, backend });
-    rt.block_on(async move { serve_loop(state, host, port).await })
+    let state = Arc::new(ServerState {
+        db,
+        backend,
+        demo,
+        credentials,
+    });
+    rt.block_on(serve_loop(state, SocketAddr::new(ip, port), generated))
 }
 
-async fn serve_loop(state: Arc<ServerState>, host: &str, port: u16) -> Result<(), String> {
-    let addr = format!("{host}:{port}");
-    let listener = TcpListener::bind(&addr)
+async fn serve_loop(
+    state: Arc<ServerState>,
+    addr: SocketAddr,
+    generated: Option<String>,
+) -> Result<(), String> {
+    let listener = TcpListener::bind(addr)
         .await
         .map_err(|e| format!("Failed to bind HTTP server on '{addr}': {e}"))?;
 
-    let local_addr = listener
-        .local_addr()
-        .map(|a| a.to_string())
-        .unwrap_or(addr);
+    let local_addr = listener.local_addr().unwrap_or(addr);
     let pubkey = state.db.verifying_key_hex();
     let short_pk = &pubkey[..16.min(pubkey.len())];
 
     println!("GeometerDB Server & Studio");
-    println!("  Studio UI:   http://{local_addr}/");
+    if let Some(token) = generated {
+        println!("  Open this private Studio link locally. It grants administrator access.");
+        println!("  Studio UI:   http://{local_addr}/#token={token}");
+    } else {
+        println!("  Studio UI:   http://{local_addr}/ (enter GEOMETERDB_TOKEN)");
+    }
     println!("  HTTP API:    http://{local_addr}/v1/health");
     println!("  Backend:     {}", state.backend);
     println!("  Tenant:      {}", state.db.tenant_id());
     println!("  Public Key:  {short_pk}...");
     println!("  Press Ctrl-C to stop.");
+    std::io::Write::flush(&mut std::io::stdout()).map_err(|e| e.to_string())?;
 
     let shutdown = tokio::signal::ctrl_c();
     tokio::pin!(shutdown);
@@ -232,18 +349,32 @@ async fn read_http_request(stream: &mut TcpStream) -> Result<Option<HttpRequest>
         .next()
         .ok_or_else(|| (400, "Missing HTTP request target".to_string()))?;
 
-    let mut content_length: usize = 0;
+    let mut headers = HashMap::new();
     for line in lines {
-        if let Some((k, v)) = line.split_once(':') {
-            let key = k.trim().to_ascii_lowercase();
-            let val = v.trim();
-            if key == "content-length" {
-                content_length = val
-                    .parse::<usize>()
-                    .map_err(|_| (400, format!("Invalid Content-Length header '{val}'")))?;
-            }
+        let Some((k, v)) = line.split_once(':') else {
+            return Err((400, "Malformed header".to_string()));
+        };
+        let key = k.trim().to_ascii_lowercase();
+        if key == "transfer-encoding" {
+            return Err((
+                400,
+                "Transfer encoding is unsupported. Send Content-Length.".to_string(),
+            ));
+        }
+        if matches!(
+            key.as_str(),
+            "authorization" | "host" | "content-length" | "content-type" | "origin"
+        ) && headers.insert(key, v.trim().to_owned()).is_some()
+        {
+            return Err((400, "Duplicate request header".to_string()));
         }
     }
+    let content_length = headers
+        .get("content-length")
+        .map(|n| n.parse::<usize>())
+        .transpose()
+        .map_err(|_| (400, "Invalid Content-Length".to_string()))?
+        .unwrap_or(0);
 
     if content_length > MAX_BODY_BYTES {
         return Err((
@@ -284,6 +415,10 @@ async fn read_http_request(stream: &mut TcpStream) -> Result<Option<HttpRequest>
     let query = parse_query_string(raw_query.unwrap_or(""));
 
     Ok(Some(HttpRequest {
+        authorization: headers.remove("authorization").unwrap_or_default(),
+        host: headers.remove("host").unwrap_or_default(),
+        origin: headers.remove("origin"),
+        content_type: headers.remove("content-type"),
         method,
         path: raw_path.to_string(),
         query,
@@ -428,8 +563,13 @@ struct RequireSpecReq {
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct CheckActionReq {
     agent: String,
+    #[serde(default)]
+    rules: Vec<geometerdb::Rule>,
+    #[serde(default)]
+    reject_replay: bool,
     action: String,
     #[serde(default)]
     customer: Option<String>,
@@ -449,6 +589,12 @@ struct CheckActionReq {
     ttl_ms: Option<i64>,
     #[serde(default)]
     enforcement: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RecheckActionReq {
+    id: String,
+    args: Value,
 }
 
 #[derive(Debug, Deserialize)]
@@ -523,33 +669,148 @@ struct VerifyReq {
 // Router & handlers
 // ---------------------------------------------------------------------------
 
-/// Route a parsed HTTP request against `ServerState`. Exposed for direct unit testing.
-pub fn dispatch_request(state: &ServerState, req: &HttpRequest) -> HttpResponse {
-    if req.method == "OPTIONS" {
-        return HttpResponse::no_content();
-    }
+/// These three operations are shared by the local agent HTTP and MCP profiles.
+/// All outcome reports and unscoped reads require an explicitly trusted operator.
+#[derive(Clone, Copy)]
+pub(super) enum ScopedCall {
+    Ask,
+    Check,
+    Propose,
+}
 
+impl ScopedCall {
+    pub(super) fn run(
+        self,
+        db: &GeometerDb,
+        principal: Principal<'_>,
+        body: &[u8],
+    ) -> HttpResponse {
+        let bound;
+        let body = if let Principal::Agent(agent) = principal {
+            let mut input: serde_json::Map<String, Value> = match parse_json_body(body) {
+                Ok(v) => v,
+                Err(resp) => return resp,
+            };
+            if input
+                .get("agent")
+                .is_some_and(|requested| requested.as_str() != Some(agent))
+            {
+                return HttpResponse::error(403, "Use the configured agent identity");
+            }
+            if matches!(self, Self::Check)
+                && input
+                    .get("enforcement")
+                    .is_some_and(|v| v != "advisory_only")
+            {
+                return HttpResponse::error(
+                    403,
+                    "Only a trusted integration can declare conditional writes",
+                );
+            }
+            if matches!(self, Self::Propose)
+                && input
+                    .get("source")
+                    .and_then(Value::as_str)
+                    .is_none_or(|v| v.trim().is_empty())
+            {
+                return HttpResponse::error(400, "Agent proposals require a source");
+            }
+            input.insert("agent".to_string(), Value::String(agent.to_owned()));
+            bound = serde_json::to_vec(&input).expect("JSON object");
+            &bound
+        } else {
+            body
+        };
+        match self {
+            Self::Ask => handle_ask(db, body),
+            Self::Check => handle_check_action(db, body),
+            Self::Propose => handle_propose(db, body),
+        }
+    }
+}
+
+/// Studio is a local app. Accept literal addresses or localhost only, so a website
+/// pointing an arbitrary DNS name at this listener cannot host the inspector.
+fn valid_host(host: &str) -> bool {
+    let hostname = host.split_once(':').map_or(host, |(name, _)| name);
+    host.parse::<SocketAddr>().is_ok()
+        || host.parse::<IpAddr>().is_ok()
+        || (hostname.eq_ignore_ascii_case("localhost")
+            && host
+                .split_once(':')
+                .is_none_or(|(_, port)| port.parse::<u16>().is_ok()))
+}
+
+/// Route a parsed HTTP request against ServerState. Only the static UI is public.
+pub fn dispatch_request(state: &ServerState, req: &HttpRequest) -> HttpResponse {
+    if !valid_host(&req.host)
+        || req
+            .origin
+            .as_ref()
+            .is_some_and(|origin| !origin.eq_ignore_ascii_case(&format!("http://{}", req.host)))
+    {
+        return HttpResponse::error(403, "Use the local Studio origin");
+    }
     let path = req.path.trim_end_matches('/');
     let path = if path.is_empty() { "/" } else { path };
-
-    match (req.method.as_str(), path) {
-        ("GET", "/") => HttpResponse::html(STUDIO_HTML),
+    let route = (req.method.as_str(), path);
+    if route == ("GET", "/") {
+        return HttpResponse::html(STUDIO_HTML);
+    }
+    let Some(principal) = state.credentials.authenticate(&req.authorization) else {
+        return HttpResponse::error(401, "Provide a valid GeometerDB bearer token");
+    };
+    if req.method == "POST"
+        && !req.body.is_empty()
+        && !req.content_type.as_deref().is_some_and(|v| {
+            v.split(';')
+                .next()
+                .unwrap_or("")
+                .trim()
+                .eq_ignore_ascii_case("application/json")
+        })
+    {
+        return HttpResponse::error(415, "Send application/json");
+    }
+    match route {
         ("GET", "/v1/health") => handle_health(state),
+        ("POST", "/v1/verify") => handle_verify(&req.body),
+        ("POST", "/v1/ask") => ScopedCall::Ask.run(&state.db, principal, &req.body),
+        ("POST", "/v1/actions/check") => ScopedCall::Check.run(&state.db, principal, &req.body),
+        ("POST", "/v1/propose") => ScopedCall::Propose.run(&state.db, principal, &req.body),
+        _ if !matches!(principal, Principal::Admin) => {
+            HttpResponse::error(403, "Administrator access required")
+        }
+        ("OPTIONS", _) => HttpResponse::no_content(),
+        ("POST", "/v1/actions/recheck") => handle_recheck_action(state, &req.body),
+        ("POST", p) if p.starts_with("/v1/studio/") => {
+            let op = &p["/v1/studio/".len()..];
+            if op.is_empty() || op.contains('/') {
+                return HttpResponse::error(404, "Unknown Studio operation");
+            }
+            let body = match parse_json_body(&req.body) {
+                Ok(value) => value,
+                Err(resp) => return resp,
+            };
+            match crate::workbench::run(&state.db, op, body) {
+                Ok(value) => HttpResponse::json(200, &value),
+                Err(msg) => HttpResponse::error(400, msg),
+            }
+        }
         ("GET", "/v1/status") => handle_status(state),
         ("GET", "/v1/facts") => handle_list_facts(state, &req.query),
         ("POST", "/v1/facts") => handle_put_fact(state, &req.body),
         ("POST", "/v1/allow") => handle_allow(state, &req.body),
         ("POST", "/v1/revoke") => handle_revoke(state, &req.body),
-        ("POST", "/v1/ask") => handle_ask(state, &req.body),
-        ("POST", "/v1/actions/check") => handle_check_action(state, &req.body),
         ("POST", "/v1/actions/commit") => handle_commit_action(state, &req.body),
         ("POST", "/v1/actions/reconcile") => handle_reconcile_action(state, &req.body),
         ("GET", "/v1/actions") => handle_list_actions(state, &req.query),
-        ("POST", "/v1/propose") => handle_propose(state, &req.body),
         ("GET", "/v1/quarantine") => handle_list_quarantine(state),
         ("POST", "/v1/forget") => handle_forget(state, &req.body),
-        ("POST", "/v1/verify") => handle_verify(&req.body),
-        ("POST", "/v1/demo/seed") => handle_demo_seed(state),
+        ("POST", "/v1/demo/seed") if state.demo => handle_demo_seed(state),
+        ("POST", "/v1/demo/seed") => {
+            HttpResponse::error(403, "Start an isolated demo with geometerdb serve --demo")
+        }
         ("GET", p) if p.starts_with("/v1/actions/") => {
             let raw_id = &p["/v1/actions/".len()..];
             if raw_id.is_empty() || raw_id.contains('/') {
@@ -584,6 +845,7 @@ fn handle_health(state: &ServerState) -> HttpResponse {
             "tenant": state.db.tenant_id(),
             "verifying_key_hex": state.db.verifying_key_hex(),
             "backend": state.backend,
+            "demo": state.demo,
         }),
     )
 }
@@ -712,13 +974,13 @@ fn handle_revoke(state: &ServerState, body: &[u8]) -> HttpResponse {
     }
 }
 
-fn handle_ask(state: &ServerState, body: &[u8]) -> HttpResponse {
+fn handle_ask(db: &GeometerDb, body: &[u8]) -> HttpResponse {
     let input: AskReq = match parse_json_body(body) {
         Ok(v) => v,
         Err(resp) => return resp,
     };
 
-    let mut builder = state.db.ask(input.question);
+    let mut builder = db.ask(input.question);
     if let Some(agent) = input.agent {
         if !agent.trim().is_empty() {
             builder = builder.as_agent(agent);
@@ -747,13 +1009,16 @@ fn handle_ask(state: &ServerState, body: &[u8]) -> HttpResponse {
     }
 }
 
-fn handle_check_action(state: &ServerState, body: &[u8]) -> HttpResponse {
+fn handle_check_action(db: &GeometerDb, body: &[u8]) -> HttpResponse {
     let input: CheckActionReq = match parse_json_body(body) {
         Ok(v) => v,
         Err(resp) => return resp,
     };
 
-    let mut builder = state.db.check_action(input.agent, input.action);
+    let mut builder = db
+        .check_action(input.agent, input.action)
+        .rules(input.rules)
+        .advisory_only();
     if let Some(customer) = input.customer {
         if !customer.trim().is_empty() {
             builder = builder.for_customer(customer);
@@ -799,7 +1064,7 @@ fn handle_check_action(state: &ServerState, body: &[u8]) -> HttpResponse {
     if let Some(mode) = input.enforcement.as_deref() {
         match mode.trim().to_ascii_lowercase().as_str() {
             "advisory_only" => builder = builder.advisory_only(),
-            "enforced_cas" | "" => builder = builder.enforced_cas(),
+            "enforced_cas" => builder = builder.enforced_cas(),
             other => {
                 return HttpResponse::error(
                     400,
@@ -809,7 +1074,12 @@ fn handle_check_action(state: &ServerState, body: &[u8]) -> HttpResponse {
         }
     }
 
-    match builder.run() {
+    let checked = if input.reject_replay {
+        builder.run_once()
+    } else {
+        builder.run()
+    };
+    match checked {
         Ok(checked) => HttpResponse::json(
             200,
             &json!({
@@ -821,6 +1091,17 @@ fn handle_check_action(state: &ServerState, body: &[u8]) -> HttpResponse {
                 "receipt": checked.receipt,
             }),
         ),
+        Err(err) => query_error_response(err),
+    }
+}
+
+fn handle_recheck_action(state: &ServerState, body: &[u8]) -> HttpResponse {
+    let input: RecheckActionReq = match parse_json_body(body) {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    match state.db.recheck(&input.id, &input.args) {
+        Ok(_) => HttpResponse::json(200, &json!({"ok": true})),
         Err(err) => query_error_response(err),
     }
 }
@@ -854,7 +1135,9 @@ fn handle_commit_action(state: &ServerState, body: &[u8]) -> HttpResponse {
         other => {
             return HttpResponse::error(
                 400,
-                format!("Invalid outcome '{other}'. Expected 'committed', 'aborted', or 'reconciling'."),
+                format!(
+                    "Invalid outcome '{other}'. Expected 'committed', 'aborted', or 'reconciling'."
+                ),
             );
         }
     };
@@ -962,15 +1245,13 @@ fn handle_explain_action(state: &ServerState, receipt_id: &str) -> HttpResponse 
     }
 }
 
-fn handle_propose(state: &ServerState, body: &[u8]) -> HttpResponse {
+fn handle_propose(db: &GeometerDb, body: &[u8]) -> HttpResponse {
     let input: ProposeReq = match parse_json_body(body) {
         Ok(v) => v,
         Err(resp) => return resp,
     };
 
-    let mut builder = state
-        .db
-        .propose(input.agent, input.entity, input.predicate, input.value);
+    let mut builder = db.propose(input.agent, input.entity, input.predicate, input.value);
     if let Some(source) = input.source {
         if !source.trim().is_empty() {
             builder = builder.from_source(source);
@@ -1058,7 +1339,10 @@ fn handle_verify(body: &[u8]) -> HttpResponse {
         other => match serde_json::to_string(other) {
             Ok(s) => s,
             Err(err) => {
-                return HttpResponse::error(400, format!("Failed to serialize receipt JSON: {err}"));
+                return HttpResponse::error(
+                    400,
+                    format!("Failed to serialize receipt JSON: {err}"),
+                );
             }
         },
     };
@@ -1125,6 +1409,10 @@ mod tests {
             .map(|v| serde_json::to_vec(&v).unwrap())
             .unwrap_or_default();
         HttpRequest {
+            authorization: "Bearer test-admin".to_string(),
+            host: "127.0.0.1:7432".to_string(),
+            origin: None,
+            content_type: Some("application/json".to_string()),
             method: method.to_string(),
             path: p,
             query: q,
@@ -1132,12 +1420,160 @@ mod tests {
         }
     }
 
-    #[test]
-    fn http_routes_match_sdk_contract_end_to_end() {
-        let state = ServerState {
+    fn state(demo: bool) -> ServerState {
+        ServerState {
             db: GeometerDb::in_memory().expect("in-memory db"),
             backend: "sqlite".to_string(),
+            demo,
+            credentials: Credentials::new("test-admin", Some("test-agent"), "support_bot").unwrap(),
+        }
+    }
+
+    #[test]
+    fn token_and_origin_are_enforced_before_routing() {
+        assert!(Credentials::new("same", Some("same"), "bot").is_err());
+        assert!(Credentials::new("one", Some("two"), "  ").is_err());
+        let state = state(false);
+        let mut request = req("GET", "/", None);
+        request.authorization.clear();
+        let home = dispatch_request(&state, &request);
+        assert_eq!(home.status, 200);
+        let wire = String::from_utf8(home.to_wire_bytes()).unwrap();
+        assert!(!wire.contains("Access-Control-Allow-Origin"));
+        assert!(!wire.contains("test-admin"));
+        assert!(wire.contains("Cache-Control: no-store"));
+        request.path = "/v1/health".to_string();
+        for auth in ["", "Bearer", "Bearer invalid", "Basic test-admin"] {
+            request.authorization = auth.to_string();
+            assert_eq!(dispatch_request(&state, &request).status, 401);
+        }
+        request.authorization = "Bearer test-admin".to_string();
+        request.origin = Some("http://localhost:8080".to_string());
+        assert_eq!(dispatch_request(&state, &request).status, 403);
+        request.origin = Some("http://127.0.0.1:7432".to_string());
+        assert_eq!(dispatch_request(&state, &request).status, 200);
+        request.origin = None;
+        request.host = "other.example".to_string();
+        assert_eq!(dispatch_request(&state, &request).status, 403);
+
+        let mut seed = req("POST", "/v1/demo/seed", Some(json!({})));
+        assert_eq!(dispatch_request(&state, &seed).status, 403);
+        seed.content_type = Some("text/plain".to_string());
+        assert_eq!(dispatch_request(&state, &seed).status, 415);
+        assert!(state.db.list_facts(10).unwrap().is_empty());
+    }
+
+    #[test]
+    fn scoped_access_binds_identity_and_honors_revocation() {
+        let state = state(false);
+        let as_agent = |method, path, body| {
+            let mut request = req(method, path, Some(body));
+            request.authorization = "Bearer test-agent".to_string();
+            dispatch_request(&state, &request)
         };
+        for (method, path) in [
+            ("GET", "/v1/status"),
+            ("GET", "/v1/facts"),
+            ("GET", "/v1/actions"),
+            ("POST", "/v1/facts"),
+            ("POST", "/v1/allow"),
+            ("POST", "/v1/revoke"),
+            ("POST", "/v1/forget"),
+            ("POST", "/v1/actions/recheck"),
+            ("POST", "/v1/actions/commit"),
+            ("POST", "/v1/actions/reconcile"),
+            ("POST", "/v1/demo/seed"),
+            ("POST", "/v1/quarantine/one/resolve"),
+            ("POST", "/v1/studio/view"),
+        ] {
+            assert_eq!(as_agent(method, path, json!({})).status, 403, "{path}");
+        }
+        let ask = json!({"question": "credit"});
+        assert_eq!(as_agent("POST", "/v1/ask", ask.clone()).status, 403);
+        state
+            .db
+            .allow("support_bot")
+            .in_branch("billing")
+            .save()
+            .unwrap();
+        state
+            .db
+            .put_fact("p", "credit", json!(100))
+            .in_branch("billing")
+            .save()
+            .unwrap();
+        let response = as_agent("POST", "/v1/ask", ask.clone());
+        assert_eq!(response.status, 200);
+        let body: Value = serde_json::from_slice(&response.body).unwrap();
+        assert_eq!(body["facts"][0]["value"], 100);
+        for path in ["/v1/ask", "/v1/actions/check", "/v1/propose"] {
+            assert_eq!(as_agent("POST", path, json!({"agent":"other"})).status, 403);
+            assert_eq!(as_agent("POST", path, json!({"agent":""})).status, 403);
+        }
+        assert_eq!(
+            as_agent(
+                "POST",
+                "/v1/actions/check",
+                json!({"enforcement":"enforced_cas"})
+            )
+            .status,
+            403
+        );
+        state.db.revoke("support_bot").unwrap();
+        assert_eq!(as_agent("POST", "/v1/ask", ask).status, 403);
+    }
+
+    #[test]
+    fn http_rules_and_preflight_recheck_block_invalid_or_stale_arguments() {
+        let state = state(false);
+        let post = |path, body| dispatch_request(&state, &req("POST", path, Some(body)));
+        state
+            .db
+            .put_fact("policy", "cap", json!({"inr": 5000}))
+            .save()
+            .unwrap();
+        state.db.allow("bot").save().unwrap();
+        let check = |amount| {
+            post(
+                "/v1/actions/check",
+                json!({
+                    "agent":"bot", "action":"credit", "rules":[{"entity":"policy","predicate":"cap",
+                    "field":"inr", "arg":"amount","op":"lte"}],"args":{"amount":amount}
+                }),
+            )
+        };
+        let denied = check(5001);
+        assert_eq!(denied.status, 400);
+        assert!(String::from_utf8_lossy(&denied.body).contains("RULE_DENIED"));
+        let checked = check(5000);
+        assert_eq!(
+            checked.status,
+            200,
+            "{}",
+            String::from_utf8_lossy(&checked.body)
+        );
+        let data: Value = serde_json::from_slice(&checked.body).unwrap();
+        let recheck = |amount| {
+            post(
+                "/v1/actions/recheck",
+                json!({
+                    "id":data["prepared_action_id"],"args":{"amount":amount}
+                }),
+            )
+        };
+        assert_eq!(recheck(5000).status, 200);
+        assert_ne!(recheck(5001).status, 200);
+        state
+            .db
+            .put_fact("policy", "cap", json!({"inr": 2000}))
+            .save()
+            .unwrap();
+        assert_ne!(recheck(5000).status, 200);
+    }
+
+    #[test]
+    fn http_routes_match_sdk_contract_end_to_end() {
+        let state = state(true);
 
         // GET / returns Studio HTML.
         let home = dispatch_request(&state, &req("GET", "/", None));
@@ -1160,7 +1596,7 @@ mod tests {
                 "/v1/facts",
                 Some(json!({
                     "entity": "policy_1",
-                    "predicate": "policy.max_credit_inr",
+                    "predicate": "policy.max_credit_usd",
                     "value": {"limit": 5000},
                     "official": true,
                     "branch": "india_retail"
@@ -1205,7 +1641,7 @@ mod tests {
                     "agent": "support_bot",
                     "action": "billing.issue_credit",
                     "branch": "india_retail",
-                    "require": [{"entity": "policy_1", "predicate": "policy.max_credit_inr", "live": true}]
+                    "require": [{"entity": "policy_1", "predicate": "policy.max_credit_usd", "live": true}]
                 })),
             ),
         );
@@ -1224,6 +1660,7 @@ mod tests {
         assert_eq!(commit.status, 200);
         let cmjson: Value = serde_json::from_slice(&commit.body).unwrap();
         assert_eq!(cmjson["committed"], true);
+        assert_eq!(cmjson["outcome"], "committed_unconditional_warning");
         let receipt_id = cmjson["receipt_id"].as_str().unwrap();
 
         let explain = dispatch_request(
