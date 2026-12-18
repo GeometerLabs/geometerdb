@@ -17,16 +17,16 @@ We aim to acknowledge reports within **48 hours** and provide an initial triage 
 
 | Version | Supported |
 | --- | --- |
-| `v0.1.0-alpha` (`main`) | Yes (security fixes) |
+| `v0.1.x` (`v0.1.0` / `main`) | Yes (security fixes) |
 
 ## Security Scope
 
 The following mechanisms in GeometerDB are in scope for security reports:
 
-1. **Receipt signing, canonicalization, and offline verification** (`geometerdb-core`, `geometerdb-verify`):
-   - Ed25519 signature validation, RFC 8785 JCS canonicalization, envelope hashing, hash-chain linkage (`context_receipt_hash` -> `ActionReceipt`), and cross-receipt consistency checks.
-2. **SQL and PostgreSQL Row-Level Security (RLS) tenant isolation** (`geometerdb-sql`):
-   - Transaction-local tenant binding (`set_config('memory.tenant_id', $1, true)`), `ENABLE`/`FORCE ROW LEVEL SECURITY` policies, least-privilege grants for `memory_app`, and SQL injection resistance.
+1. **Receipt signing, canonicalization, key rotation, and offline verification** (`geometerdb-core`, `geometerdb-verify`):
+   - Ed25519 signature validation, RFC 8785 JCS canonicalization, envelope hashing, hash-chain linkage (`context_receipt_hash` -> `ActionReceipt`), cross-receipt consistency checks, fail-closed `GEOMETERDB_SIGNING_KEY_HEX` handling, and `TrustedKeyRing` active/retired/revoked key verification (`geometerdb keygen`, `geometerdb verify --keyring`).
+2. **SQL, PostgreSQL TLS verification, and Row-Level Security (RLS) tenant isolation** (`geometerdb-sql`):
+   - Pure-Rust `rustls` PostgreSQL TLS verification (`sslmode=require|verify-ca|verify-full`, `sslrootcert` / `GEOMETERDB_POSTGRES_CA_CERT` with no downgrade), transaction-local tenant binding (`set_config('memory.tenant_id', $1, true)`), `ENABLE`/`FORCE ROW LEVEL SECURITY` policies, least-privilege grants for `memory_app`, and SQL injection resistance.
 3. **ACL, prefix-cone, and delegation enforcement** (`geometerdb-core`, `geometerdb-query`):
    - Supplied taxonomy prefix-cone matching, `act-as` delegation intersection, sensitivity bounds, revocation checks, and epistemic write/read guards preventing untrusted writes to `world`.
 4. **Per-subject envelope encryption and cryptographic key-shredding** (`geometerdb-storage`, `geometerdb-query`):

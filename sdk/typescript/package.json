@@ -1,6 +1,6 @@
 {
   "name": "geometerdb",
-  "version": "0.1.0-alpha.1",
+  "version": "0.1.0",
   "description": "Local agent memory, scoped facts, guarded actions and signed receipts",
   "license": "Apache-2.0",
   "repository": "github:GeometerLabs/geometerdb",
@@ -11,9 +11,9 @@
   "files": ["geometerdb.mjs", "geometerdb.d.mts", "local.d.mts", "local.mjs", "cli.mjs"],
   "engines": { "node": ">=18" },
   "optionalDependencies": {
-    "@geometerdb/cli-linux-x64": "0.1.0-alpha.1",
-    "@geometerdb/cli-linux-arm64": "0.1.0-alpha.1",
-    "@geometerdb/cli-darwin-arm64": "0.1.0-alpha.1",
-    "@geometerdb/cli-darwin-x64": "0.1.0-alpha.1"
+    "@geometer/geometerdb-cli-linux-x64": "0.1.0",
+    "@geometer/geometerdb-cli-linux-arm64": "0.1.0",
+    "@geometer/geometerdb-cli-darwin-arm64": "0.1.0",
+    "@geometer/geometerdb-cli-darwin-x64": "0.1.0"
   }
 }

@@ -73,7 +73,7 @@ def main():
         pack_npm(client, dest)
         native = stage / "native"
         native.mkdir()
-        package = f"@geometerdb/cli-{platform}-{cpu}"
+        package = f"@geometer/geometerdb-cli-{platform}-{cpu}"
         if meta["optionalDependencies"][package] != meta["version"]:
             raise ValueError("CLI and SDK package versions differ")
         native_meta = {"name": package, "version": meta["version"], "os": [platform],

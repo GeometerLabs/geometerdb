@@ -4,7 +4,7 @@
 
 Keep business rules separate from chat. Check what an agent can see and whether an action fits those rules. Get a signed record of what happened.
 
-[Try a credit in your browser](https://memory.geometer.dev/db/#playground) · [Install locally](#install-locally) · [Examples](examples/README.md) · [Apache-2.0](LICENSE)
+[Try a credit in your browser](https://memory.geometer.dev/db/#playground) · [Install locally](#install-locally) · [Examples](examples/README.md) · [Changelog](CHANGELOG.md) · [Apache-2.0](LICENSE)
 
 ```text
 A support agent requests a $5,000 credit.
@@ -18,9 +18,13 @@ Open [the standalone playground](crates/geometerdb-cli/src/playground.html) from
 
 ## Install locally
 
-From a checkout with Rust 1.89 or newer, run the following. The first build can take a few minutes.
+Install from a prebuilt `v0.1.0` [GitHub Release](https://github.com/GeometerLabs/geometerdb/releases/tag/v0.1.0) archive (macOS Apple Silicon/Intel and Linux x64/ARM64 binaries, Python wheels, and npm tarballs), run the container image, or build from source with Rust 1.89+:
 
 ```sh
+# Container image (no Rust toolchain required)
+docker run --rm ghcr.io/geometerlabs/geometerdb:v0.1.0 demo
+
+# Or build from a checkout (first build can take a few minutes)
 cargo install --locked --path crates/geometerdb-cli
 geometerdb demo
 geometerdb test --template support
@@ -29,7 +33,7 @@ geometerdb serve --demo
 
 Open the private Studio link printed in your terminal. Choose **Lower the cap**, run the check and verify the signed receipt. Then try **Skip the recheck**. The older tool posts the credit, so the record needs review. Stop the server with Ctrl+C. Demo data disappears on exit.
 
-[Distribution and Docker](docs/distribution.md) · [Write your own safety tests](examples/safety.md) · [Documentation](https://docs.geometer.dev/memory/geometerdb/)
+[Distribution and Docker](docs/distribution.md) · [Changelog (`v0.1.0`)](CHANGELOG.md) · [Write your own safety tests](examples/safety.md) · [Documentation](https://docs.geometer.dev/memory/geometerdb/)
 
 ## Guard a tool
 
@@ -114,7 +118,9 @@ Use **View as agent** to compare access, **History & links** to explore earlier 
 
 Copy [the MCP configuration](examples/mcp-config.json) to try the disposable dataset. For your own data, use `geometerdb mcp --db support.db --agent support_bot`. The default profile binds one identity and exposes scoped search, advisory checks and proposals. The optional `--admin` profile can grant access, directly change official records and erase data. Reserve it for trusted operators.
 
-The HTTP server binds to loopback. Treat its private Studio URL like a password. For scripted access set `GEOMETERDB_TOKEN` to a random admin secret with at least 32 characters and pass the same value as the client’s `token`. Set a distinct `GEOMETERDB_AGENT_TOKEN` and `--agent` for restricted access. Keep the server on a trusted interface. See [key migration and authentication](docs/distribution.md).
+The HTTP server (`geometerdb serve`) binds to loopback and speaks plain HTTP. It is scoped for localhost and trusted sidecar deployments: treat its private Studio URL like a password, set `GEOMETERDB_TOKEN` to a random admin secret (32+ characters) for scripted access, and set a distinct `GEOMETERDB_AGENT_TOKEN` with `--agent` for restricted access. For network-exposed production workloads, place it behind a TLS-terminating reverse proxy or embed the Rust `geometerdb` crate directly. See [distribution, compatibility, and key management](docs/distribution.md).
+
+**`v0.1.x` compatibility:** Ordered, non-breaking SQLite and PostgreSQL schema migrations (`v1 -> v4` and forward) and the `geometer-memory-attest/1` offline receipt format remain stable across `v0.1.x`; pre-1.0 Rust and SDK APIs may evolve between minor releases (tracked in [CHANGELOG.md](CHANGELOG.md)).
 
 ## Where it fits
 
@@ -158,7 +164,7 @@ Measured holding 1 target customer (3 customer facts + 2 India Retail branch pol
 | `crates/geometerdb-core` | Pure-Rust domain model: bitemporal EAVT facts, taxonomy prefix cones, ACL + `act-as` delegation, epistemic guards, O(1) incremental 256-bucket snapshot digests, Ed25519 receipts |
 | `crates/geometerdb-verify` | Standalone zero-I/O offline verifier (Rust + WASM-ready) |
 | `crates/geometerdb-storage` | Local cryptographic envelope and per-subject `AES-256-GCM` key-shredding primitives |
-| `crates/geometerdb-sql` | Interchangeable SQLite WAL and PostgreSQL 17 (`FORCE ROW LEVEL SECURITY`) stores with ordered `v1 -> v3` migrations |
+| `crates/geometerdb-sql` | Interchangeable SQLite WAL and PostgreSQL (`FORCE ROW LEVEL SECURITY`, `rustls` TLS, pooled) stores with ordered `v1 -> v4` migrations |
 | `crates/geometerdb-index` | Restart-hydrated BM25 lexical index and bounded k-hop Personalized PageRank |
 | `crates/geometerdb-query` | Low-level `GeometerDb` engine for scoped recall, durable `prepare_action` / `commit_action` / `reconcile_action`, task proposals, and 7-table erasure |
 | `crates/geometerdb-cli` | `geometerdb` binary: `demo`, `serve` (REST + Studio), `mcp`, daily & advanced commands, and `bench` |
@@ -182,4 +188,4 @@ Measured holding 1 target customer (3 customer facts + 2 India Retail branch pol
 - [docs/plan.md](docs/plan.md) — Full phased implementation plan, architecture, and benchmark methodology.
 - [docs/Deferred.md](docs/Deferred.md) — Intentionally deferred capabilities (`GDB-D1`–`GDB-D11`) with revisit conditions.
 - [docs/adr/README.md](docs/adr/README.md) — Architecture Decision Records (`0001`–`0003`).
-- [CONTRIBUTING.md](CONTRIBUTING.md) · [SECURITY.md](SECURITY.md) · [LICENSE](LICENSE)
+- [CHANGELOG.md](CHANGELOG.md) · [CONTRIBUTING.md](CONTRIBUTING.md) · [SECURITY.md](SECURITY.md) · [LICENSE](LICENSE)

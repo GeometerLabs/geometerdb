@@ -10,7 +10,7 @@ export function binary(allowPath = true) {
   if (process.env.GEOMETERDB_BIN) return process.env.GEOMETERDB_BIN;
   try {
     return createRequire(import.meta.url).resolve(
-      `@geometerdb/cli-${process.platform}-${process.arch}/geometerdb`,
+      `@geometer/geometerdb-cli-${process.platform}-${process.arch}/geometerdb`,
     );
   } catch (err) {
     if (allowPath) return "geometerdb";

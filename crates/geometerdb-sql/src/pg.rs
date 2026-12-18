@@ -310,22 +310,45 @@ impl<'a> AcquiredConn<'a> {
     }
 }
 
+fn is_pg_connection_error(err: &tokio_postgres::Error, client_closed: bool) -> bool {
+    if err.is_closed() || client_closed {
+        return true;
+    }
+    err.code().is_some_and(|code| {
+        matches!(
+            code.code(),
+            "57P01" // admin_shutdown (e.g. pg_terminate_backend)
+                | "57P02" // crash_shutdown
+                | "57P03" // cannot_connect_now
+                | "08000" // connection_exception
+                | "08003" // connection_does_not_exist
+                | "08006" // connection_failure
+        )
+    })
+}
+
 /// Open a PostgreSQL transaction on a pooled (or single) connection, retrying once with a fresh
-/// connection if `BEGIN` fails because the idle connection was closed by the server.
+/// connection if `BEGIN` fails because the idle connection was closed or terminated by the server.
 macro_rules! with_pg_tx {
     ($self:expr, |$tx:ident| $body:block) => {{
         let mut __conn = $self.acquire().await?;
         let mut __attempt = 0u8;
         loop {
-            match __conn.client_mut().transaction().await {
+            let __err = match __conn.client_mut().transaction().await {
                 Ok($tx) => break $body,
-                Err(__err) if __attempt == 0 && __err.is_closed() && $self.is_pooled() => {}
-                Err(__err) => return Err(StoreError::Postgres(__err)),
+                Err(__err) => __err,
             };
-            __attempt = 1;
-            __conn.discard();
-            drop(__conn);
-            __conn = $self.acquire_fresh_reconnect().await?;
+            if __attempt == 0
+                && $self.is_pooled()
+                && is_pg_connection_error(&__err, __conn.client().is_closed())
+            {
+                __attempt = 1;
+                __conn.discard();
+                drop(__conn);
+                __conn = $self.acquire_fresh_reconnect().await?;
+                continue;
+            }
+            return Err(StoreError::Postgres(__err));
         }
     }};
 }
@@ -477,7 +500,11 @@ impl PostgresStore {
                 .await;
             match res {
                 Ok(row) => return Ok(row.get(0)),
-                Err(err) if attempt == 0 && err.is_closed() && self.is_pooled() => {
+                Err(err)
+                    if attempt == 0
+                        && self.is_pooled()
+                        && is_pg_connection_error(&err, conn.client().is_closed()) =>
+                {
                     attempt = 1;
                     conn.discard();
                     drop(conn);
@@ -503,7 +530,11 @@ impl PostgresStore {
                 .await;
             let exists_row = match exists_res {
                 Ok(row) => row,
-                Err(err) if attempt == 0 && err.is_closed() && self.is_pooled() => {
+                Err(err)
+                    if attempt == 0
+                        && self.is_pooled()
+                        && is_pg_connection_error(&err, conn.client().is_closed()) =>
+                {
                     attempt = 1;
                     conn.discard();
                     drop(conn);
@@ -4846,6 +4877,46 @@ fn decode_pg_task_proposal(row: &Row) -> Result<StoredTaskProposal, StoreError> 
 }
 
 #[cfg(test)]
+impl PostgresStore {
+    async fn current_backend_pid(&self) -> Result<i32, StoreError> {
+        let conn = self.acquire().await?;
+        let row = conn
+            .client()
+            .query_one("SELECT pg_backend_pid()", &[])
+            .await?;
+        Ok(row.get(0))
+    }
+
+    async fn terminate_backend(&self, pid: i32) -> Result<bool, StoreError> {
+        let conn = self.acquire().await?;
+        let row = conn
+            .client()
+            .query_one("SELECT pg_terminate_backend($1)", &[&pid])
+            .await?;
+        let terminated: bool = row.get(0);
+        if terminated {
+            // Wait until PostgreSQL removes the terminated backend so the server-side
+            // disconnect has definitely been emitted before returning.
+            for _ in 0..100 {
+                let alive_row = conn
+                    .client()
+                    .query_one(
+                        "SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE pid = $1)",
+                        &[&pid],
+                    )
+                    .await?;
+                let alive: bool = alive_row.get(0);
+                if !alive {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }
+        Ok(terminated)
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::schema::{
@@ -5015,5 +5086,168 @@ mod tests {
             .await
             .expect("query tenant B");
         assert!(b_seen.is_empty(), "tenant B must see zero rows from tenant A");
+    }
+
+    #[tokio::test]
+    async fn postgres_pool_reconnects_after_backend_termination() {
+        let Ok(url) = std::env::var("GEOMETERDB_TEST_POSTGRES_URL") else {
+            // Skipped when live Postgres is not configured in local environment.
+            return;
+        };
+
+        let admin = PostgresStore::connect_with_config(
+            &url,
+            PostgresPoolConfig {
+                max_connections: 1,
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("connect admin store");
+        admin
+            .apply_migrations()
+            .await
+            .expect("apply postgres RLS migrations");
+
+        let store = PostgresStore::connect_with_config(
+            &url,
+            PostgresPoolConfig {
+                max_connections: 1,
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("connect pooled store");
+
+        let initial_stats = store.pool_stats();
+        assert_eq!(initial_stats.max_connections, 1);
+        assert_eq!(initial_stats.total_connects, 1);
+        assert_eq!(initial_stats.total_reconnects, 0);
+
+        let pid_before = store.current_backend_pid().await.expect("pid before");
+        let admin_pid = admin.current_backend_pid().await.expect("admin pid");
+        assert_ne!(
+            pid_before, admin_pid,
+            "admin and pooled store must use distinct PostgreSQL backends"
+        );
+
+        let run_tag = uuid::Uuid::new_v4().simple().to_string();
+        let tenant = format!("tenant_reconnect_{run_tag}");
+
+        // Phase 1: terminate the pooled backend and give the background connection task
+        // a brief window to receive Postgres FATAL 57P01 / TCP FIN (idle-eviction path).
+        let terminated_first = admin
+            .terminate_backend(pid_before)
+            .await
+            .expect("terminate first pooled backend");
+        assert!(
+            terminated_first,
+            "pg_terminate_backend({pid_before}) must terminate the pooled backend"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        let token_before = store
+            .tenant_freshness_token(&tenant)
+            .await
+            .expect("tenant_freshness_token must transparently reconnect after backend termination");
+        assert_eq!(token_before.snapshot_seq, 0);
+
+        let pid_after_first = store
+            .current_backend_pid()
+            .await
+            .expect("pid after first reconnect");
+        assert_ne!(
+            pid_after_first, pid_before,
+            "pooled store must establish a brand-new backend PID after termination"
+        );
+
+        let stats_after_first = store.pool_stats();
+        assert!(
+            stats_after_first.total_reconnects >= 1,
+            "expected total_reconnects >= 1 after backend termination, got {stats_after_first:?}"
+        );
+        assert!(
+            stats_after_first.total_connects >= 2,
+            "expected total_connects >= 2 after backend termination, got {stats_after_first:?}"
+        );
+        assert_eq!(stats_after_first.in_use_connections, 0);
+        assert_eq!(stats_after_first.idle_connections, 1);
+
+        // Phase 2: terminate the reconnected backend and immediately run a real write + read
+        // without sleeping, verifying transparent recovery across acquire-eviction and
+        // transaction-open retry paths.
+        let terminated_second = admin
+            .terminate_backend(pid_after_first)
+            .await
+            .expect("terminate second pooled backend");
+        assert!(
+            terminated_second,
+            "pg_terminate_backend({pid_after_first}) must terminate the reconnected backend"
+        );
+
+        let fact = StoredFact {
+            tenant_id: tenant.clone(),
+            fact_id: format!("fact_reconnect_{run_tag}"),
+            plane: EpistemicPlane::World,
+            entity_id: "ent_reconnect".into(),
+            predicate: "pool.reconnect_verified".into(),
+            value_json: Some(json!(true)),
+            value_cipher: None,
+            authority_tier: AuthorityTier::Supplied,
+            sensitivity: Sensitivity::Internal,
+            subject_id: None,
+            branch_prefix_hex: Some("00".into()),
+            episode_id: None,
+            episode_sha256: None,
+            span_start: None,
+            span_end: None,
+            extractor_id: None,
+            confidence: 1.0,
+            valid_from: 100,
+            valid_to: INFINITY_TS,
+            recorded_at: 100,
+            superseded_at: INFINITY_TS,
+            fact_digest: "bb".repeat(32),
+            erased: false,
+            search_text: None,
+        };
+        store
+            .insert_fact(&fact)
+            .await
+            .expect("insert_fact must transparently reconnect after immediate backend termination");
+
+        let seen = store
+            .query_facts(&tenant, &FactQueryFilter::live(200))
+            .await
+            .expect("query_facts after reconnect");
+        assert_eq!(seen.len(), 1);
+        assert_eq!(seen[0].fact_id, fact.fact_id);
+
+        let token_after = store
+            .tenant_freshness_token(&tenant)
+            .await
+            .expect("tenant_freshness_token after insert");
+        assert!(token_after.snapshot_seq >= 1);
+
+        let pid_after_second = store
+            .current_backend_pid()
+            .await
+            .expect("pid after second reconnect");
+        assert_ne!(
+            pid_after_second, pid_after_first,
+            "pooled store must establish another fresh backend PID after second termination"
+        );
+
+        let final_stats = store.pool_stats();
+        assert!(
+            final_stats.total_reconnects >= 2,
+            "expected total_reconnects >= 2 after two backend terminations, got {final_stats:?}"
+        );
+        assert!(
+            final_stats.total_connects >= 3,
+            "expected total_connects >= 3 after two backend terminations, got {final_stats:?}"
+        );
+        assert_eq!(final_stats.in_use_connections, 0);
+        assert_eq!(final_stats.idle_connections, 1);
     }
 }

@@ -1,7 +1,7 @@
 # Deferred Items — GeometerDB
 
 **Date:** 2026-12-10
-**Status:** Public alpha (v0.1.0-alpha, Apache-2.0)
+**Status:** v0.1.0 (Apache-2.0)
 **Convention:** Every intentionally omitted feature is recorded here with the reason it is deferred and the exact measurable condition that re-opens it. Nothing is silently dropped, and nothing is built prematurely on hype.
 
 | ID | Item | Why deferred | Exact revisit condition |

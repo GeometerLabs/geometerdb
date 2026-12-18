@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "geometerdb"
-version = "0.1.0a1"
+version = "0.1.0"
 description = "Local agent memory, scoped facts, guarded actions and signed receipts"
 license = "Apache-2.0"
 requires-python = ">=3.9"

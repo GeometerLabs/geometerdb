@@ -254,6 +254,11 @@ jobs:
           GEOMETERDB_TEST_POSTGRES_URL: postgres://postgres:postgres@127.0.0.1:5432/geometerdb_test
         run: cargo test -p geometerdb-sql postgres_rls_integration -- --nocapture
 
+      - name: Run PostgreSQL pool auto-reconnect integration test
+        env:
+          GEOMETERDB_TEST_POSTGRES_URL: postgres://postgres:postgres@127.0.0.1:5432/geometerdb_test
+        run: cargo test -p geometerdb-sql postgres_pool_reconnects_after_backend_termination -- --nocapture
+
       - name: Run PostgreSQL end-to-end backend parity suite
         env:
           GEOMETERDB_TEST_POSTGRES_URL: postgres://memory_app:memory_app_pw@127.0.0.1:5432/geometerdb_test
