@@ -1,0 +1,52 @@
+name: Publish npm packages
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing verified GitHub Release tag to publish to npm (e.g. v0.1.0)
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  publish-npm:
+    runs-on: ubuntu-24.04
+    environment:
+      name: npm
+      url: https://www.npmjs.com/package/geometerdb
+    permissions:
+      id-token: write
+      contents: read
+    steps:
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          registry-url: https://registry.npmjs.org
+      - name: Download verified release tarballs and checksums
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          mkdir -p release-assets
+          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" \
+            --pattern "*.tgz" --pattern "SHA256SUMS.txt" --dir release-assets
+          cd release-assets
+          grep -E '\.tgz$' SHA256SUMS.txt > TGZ_SUMS.txt
+          test -s TGZ_SUMS.txt
+          sha256sum --check TGZ_SUMS.txt
+      - name: Publish native CLI packages then geometerdb client to npm
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: |
+          set -euo pipefail
+          cd release-assets
+          # Supports either NPM_TOKEN (required for initial package creation on npm)
+          # or npm OIDC Trusted Publishing once the packages exist on npmjs.com.
+          for tgz in ./geometer-geometerdb-cli-*.tgz; do
+            npm publish --access public --provenance "$tgz"
+          done
+          npm publish --access public --provenance ./geometerdb-[0-9]*.tgz

@@ -87,19 +87,32 @@ def main():
         pack_wheel(stage / "wheel", args.binary, wheel_platform, dest)
         client = stage / "client"
         client.mkdir()
-        meta = json.loads((SDK / "typescript/package.json").read_text())
+        meta = json.loads((SDK / "typescript/package.json").read_text(encoding="utf-8"))
         for name in ["package.json", *meta["files"]]:
             shutil.copy2(SDK / "typescript" / name, client)
-        shutil.copy2(ROOT / "README.md", client)
+        (client / "README.md").write_text(
+            pypi_readme("https://github.com/GeometerLabs/geometerdb"),
+            encoding="utf-8",
+        )
         pack_npm(client, dest)
         native = stage / "native"
         native.mkdir()
         package = f"@geometer/geometerdb-cli-{platform}-{cpu}"
         if meta["optionalDependencies"][package] != meta["version"]:
             raise ValueError("CLI and SDK package versions differ")
-        native_meta = {"name": package, "version": meta["version"], "os": [platform],
-                       "cpu": [cpu], "files": ["geometerdb"], "license": meta["license"],
-                       "repository": meta["repository"]}
+        native_meta = {
+            "name": package,
+            "version": meta["version"],
+            "description": f"Prebuilt GeometerDB CLI binary for {platform}/{cpu}",
+            "author": meta.get("author", "Geometer Labs"),
+            "homepage": meta.get("homepage", "https://memory.geometer.dev/db"),
+            "os": [platform],
+            "cpu": [cpu],
+            "files": ["geometerdb"],
+            "license": meta["license"],
+            "repository": meta["repository"],
+            "publishConfig": {"access": "public"},
+        }
         if platform == "linux":
             native_meta["libc"] = ["glibc"]
         (native / "package.json").write_text(json.dumps(native_meta, indent=2))

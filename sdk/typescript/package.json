@@ -2,8 +2,27 @@
   "name": "geometerdb",
   "version": "0.1.0",
   "description": "Local agent memory, scoped facts, guarded actions and signed receipts",
+  "author": "Geometer Labs",
+  "homepage": "https://memory.geometer.dev/db",
+  "bugs": "https://github.com/GeometerLabs/geometerdb/issues",
   "license": "Apache-2.0",
-  "repository": "github:GeometerLabs/geometerdb",
+  "keywords": [
+    "ai-agents",
+    "database",
+    "mcp",
+    "policy",
+    "receipts",
+    "bitemporal",
+    "sqlite",
+    "postgres"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/GeometerLabs/geometerdb.git"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
   "type": "module",
   "exports": { ".": { "types": "./geometerdb.d.mts", "import": "./geometerdb.mjs" } },
   "types": "./geometerdb.d.mts",
