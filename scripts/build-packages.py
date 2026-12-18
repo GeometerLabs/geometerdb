@@ -6,6 +6,7 @@ import argparse
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -28,8 +29,18 @@ def pack_npm(directory, dest):
                    cwd=directory, env={**os.environ, "npm_config_cache": str(directory.parent / "npm-cache")}, check=True)
 
 
+def pypi_readme(source_url):
+    text = (ROOT / "README.md").read_text(encoding="utf-8")
+    base = source_url.rstrip("/")
+    return re.sub(
+        r"\]\((?!https?://|#|mailto:)([^)]+)\)",
+        lambda m: f"]({base}/blob/main/{m.group(1).lstrip('./')})",
+        text,
+    )
+
+
 def pack_wheel(directory, binary, platform, dest):
-    meta = tomllib.loads((SDK / "python/pyproject.toml").read_text())["project"]
+    meta = tomllib.loads((SDK / "python/pyproject.toml").read_text(encoding="utf-8"))["project"]
     version = meta["version"]
     dist = directory / f"geometerdb-{version}.dist-info"
     dist.mkdir(parents=True)
@@ -40,10 +51,20 @@ def pack_wheel(directory, binary, platform, dest):
     (package / "geometerdb").chmod(0o755)
     shutil.copy2(SDK / "python/geometerdb.py", directory)
     shutil.copy2(ROOT / "LICENSE", dist)
+    authors = ", ".join(a["name"] for a in meta.get("authors", []) if a.get("name")) or "Geometer Labs"
+    url_headers = "".join(f"Project-URL: {label}, {url}\n" for label, url in meta.get("urls", {}).items())
+    readme_body = pypi_readme(meta["urls"]["Source"])
     (dist / "METADATA").write_text(
-        f"Metadata-Version: 2.2\nName: geometerdb\nVersion: {version}\n"
-        f"Summary: {meta['description']}\nLicense: Apache-2.0\n"
-        f"Requires-Python: {meta['requires-python']}\nProject-URL: Source, {meta['urls']['Source']}\n\n"
+        f"Metadata-Version: 2.1\nName: geometerdb\nVersion: {version}\n"
+        f"Summary: {meta['description']}\nAuthor: {authors}\nLicense: Apache-2.0\n"
+        f"Requires-Python: {meta['requires-python']}\n"
+        f"{url_headers}"
+        "Classifier: License :: OSI Approved :: Apache Software License\n"
+        "Classifier: Programming Language :: Python :: 3\n"
+        "Classifier: Programming Language :: Rust\n"
+        "Description-Content-Type: text/markdown\n\n"
+        f"{readme_body}",
+        encoding="utf-8",
     )
     (dist / "WHEEL").write_text(
         f"Wheel-Version: 1.0\nGenerator: geometerdb\nRoot-Is-Purelib: false\nTag: py3-none-{platform}\n"

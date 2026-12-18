@@ -6,11 +6,15 @@ build-backend = "setuptools.build_meta"
 name = "geometerdb"
 version = "0.1.0"
 description = "Local agent memory, scoped facts, guarded actions and signed receipts"
+authors = [{ name = "Geometer Labs" }]
 license = "Apache-2.0"
 requires-python = ">=3.9"
 
 [project.urls]
+Homepage = "https://memory.geometer.dev/db"
+Documentation = "https://docs.geometer.dev/memory/geometerdb/"
 Source = "https://github.com/GeometerLabs/geometerdb"
+Changelog = "https://github.com/GeometerLabs/geometerdb/blob/main/CHANGELOG.md"
 
 [tool.setuptools]
 py-modules = ["geometerdb"]

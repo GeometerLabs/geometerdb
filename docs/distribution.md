@@ -43,7 +43,7 @@ Open http://127.0.0.1:7432 and enter your token. This container runs as a non-ro
 
 ## Release engineering
 
-The Release GeometerDB workflow builds `v0.1.0` archives for macOS Apple Silicon and Intel and Linux x64 and ARM64, CLI-equipped Python wheels (`geometerdb-0.1.0-*.whl`), npm packages (`geometerdb` with `.d.mts` TypeScript declarations plus the four `@geometer/geometerdb-cli-*` native binary packages), a checksum file, a Homebrew formula, and a Docker smoke test. Version tags (`v0.1.0`, etc.) additionally publish GitHub Release assets and the tagged `ghcr.io/geometerlabs/geometerdb:v0.1.0` image. The workflow does not publish to npm, PyPI, crates.io, or a Homebrew tap.
+The Release GeometerDB workflow builds `v0.1.0` archives for macOS Apple Silicon and Intel and Linux x64 and ARM64, CLI-equipped Python wheels (`geometerdb-0.1.0-*.whl`), npm packages (`geometerdb` with `.d.mts` TypeScript declarations plus the four `@geometer/geometerdb-cli-*` native binary packages), a checksum file, a Homebrew formula, and a Docker smoke test. Version tags (`v0.1.0`, etc.) additionally publish GitHub Release assets, the tagged `ghcr.io/geometerlabs/geometerdb:v0.1.0` image, and the verified platform wheels to PyPI via OIDC Trusted Publishing (`pypi` GitHub environment). The workflow does not publish to npm, crates.io, or a Homebrew tap.
 
 To build locally with Python 3.11+, `wheel`, `packaging`, and `npm`, substitute your native target and platform as appropriate:
 
