@@ -2,7 +2,7 @@
 
 ## Prebuilt releases (`v0.1.0`)
 
-Tagged GitHub Releases (`v0.1.0` and later) publish prebuilt standalone binaries for macOS (Apple Silicon and Intel) and Linux (`x86_64` and `aarch64`), CLI-equipped Python wheels (`geometerdb`), npm tarballs (`geometerdb` and `@geometer/geometerdb-cli-*`), a SHA-256 checksum file, and a Homebrew formula.
+Install `v0.1.0` directly from [PyPI](https://pypi.org/project/geometerdb/) (`pip install geometerdb`), [npm](https://www.npmjs.com/package/geometerdb) (`npm install geometerdb`), or the tagged [GitHub Release](https://github.com/GeometerLabs/geometerdb/releases/tag/v0.1.0) archives (standalone binaries for macOS Apple Silicon/Intel and Linux `x86_64`/`aarch64`, CLI-equipped Python wheels, npm tarballs, `SHA256SUMS.txt`, and a Homebrew formula `geometerdb.rb`).
 
 To build from source instead, use Rust 1.89 or newer and run `cargo install --locked --path crates/geometerdb-cli` from the repository root. To embed Rust directly, add `geometerdb` as a local path dependency pointing to `crates/geometerdb` (the workspace is not yet published to crates.io; see `GDB-D11` in [docs/Deferred.md](Deferred.md)).
 
@@ -43,7 +43,7 @@ Open http://127.0.0.1:7432 and enter your token. This container runs as a non-ro
 
 ## Release engineering
 
-The Release GeometerDB workflow builds `v0.1.0` archives for macOS Apple Silicon and Intel and Linux x64 and ARM64, CLI-equipped Python wheels (`geometerdb-0.1.0-*.whl`), npm packages (`geometerdb` with `.d.mts` TypeScript declarations plus the four `@geometer/geometerdb-cli-*` native binary packages), a checksum file, a Homebrew formula, and a Docker smoke test. Version tags (`v0.1.0`, etc.) additionally publish GitHub Release assets, the tagged `ghcr.io/geometerlabs/geometerdb:v0.1.0` image, the verified platform wheels to PyPI via OIDC Trusted Publishing (`pypi` GitHub environment), and (when `NPM_TOKEN` is configured in the `npm` GitHub environment) the five npm packages with provenance attestations (`--access public --provenance`). To publish an already-tagged GitHub Release to npm afterward (for example after adding `NPM_TOKEN` or enabling npm Trusted Publishing on existing packages), run the manual `Publish npm packages` workflow (`publish-npm.yml`) with the release tag. The workflow does not publish to crates.io or a Homebrew tap.
+The Release GeometerDB workflow builds release archives for macOS Apple Silicon and Intel and Linux x64 and ARM64, CLI-equipped Python wheels (`geometerdb`), npm packages (`geometerdb` with `.d.mts` TypeScript declarations plus the four `@geometer/geometerdb-cli-*` native binary packages), a checksum file, a Homebrew formula, and a Docker smoke test. Version tags (`v0.1.0`, etc.) additionally publish GitHub Release assets, the tagged `ghcr.io/geometerlabs/geometerdb:<tag>` image, the verified platform wheels to PyPI via OIDC Trusted Publishing (`pypi` GitHub environment), and all five npm packages with Sigstore provenance attestations via OIDC Trusted Publishing (`npm` GitHub environment, zero static tokens). The workflow does not publish to crates.io or a Homebrew tap.
 
 To build locally with Python 3.11+, `wheel`, `packaging`, and `npm`, substitute your native target and platform as appropriate:
 

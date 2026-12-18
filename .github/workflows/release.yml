@@ -188,18 +188,12 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 24
-          registry-url: https://registry.npmjs.org
-      - name: Publish verified npm packages (native binaries first, then client)
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+      - name: Publish verified npm packages via OIDC Trusted Publishing
         run: |
           set -euo pipefail
+          npm --version
           cd release-assets
           sha256sum --check SHA256SUMS.txt
-          if [[ -z "${NODE_AUTH_TOKEN:-}" ]]; then
-            echo "::notice::NPM_TOKEN is not configured yet. Skipping automated npm publish in release.yml; run the 'Publish npm packages' workflow (publish-npm.yml) after configuring NPM_TOKEN or npm Trusted Publishing on existing packages."
-            exit 0
-          fi
           for tgz in ./geometer-geometerdb-cli-*.tgz; do
             npm publish --access public --provenance "$tgz"
           done

@@ -18,14 +18,19 @@ Open [the standalone playground](crates/geometerdb-cli/src/playground.html) from
 
 ## Install locally
 
-Install from a prebuilt `v0.1.0` [GitHub Release](https://github.com/GeometerLabs/geometerdb/releases/tag/v0.1.0) archive (macOS Apple Silicon/Intel and Linux x64/ARM64 binaries, Python wheels, and npm tarballs), run the container image, or build from source with Rust 1.89+:
+Install the prebuilt CLI and SDK from [PyPI](https://pypi.org/project/geometerdb/), [npm](https://www.npmjs.com/package/geometerdb), a `v0.1.0` [GitHub Release](https://github.com/GeometerLabs/geometerdb/releases/tag/v0.1.0) archive (macOS Apple Silicon/Intel and Linux x64/ARM64), the container image, or build from source with Rust 1.89+:
 
 ```sh
-# Container image (no Rust toolchain required)
+# Python (bundles the native geometerdb binary)
+pip install geometerdb
+
+# Node.js / TypeScript (bundles the native geometerdb binary)
+npm install geometerdb
+
+# Container image (no local toolchain required)
 docker run --rm ghcr.io/geometerlabs/geometerdb:v0.1.0 demo
 
-# Or build from a checkout (first build can take a few minutes)
-cargo install --locked --path crates/geometerdb-cli
+# Run the demo, safety test suite, and local Studio
 geometerdb demo
 geometerdb test --template support
 geometerdb serve --demo
@@ -41,7 +46,7 @@ With the CLI installed, run `python3 examples/python_agent.py` or `node --experi
 
 ### Python
 
-From a source checkout use `PYTHONPATH=sdk/python` or install the client with `python3 -m pip install ./sdk/python`.
+Install with `pip install geometerdb` (or from a source checkout with `PYTHONPATH=sdk/python`).
 
 ```python
 from geometerdb import GeometerDB, GeometerDBError
@@ -63,8 +68,10 @@ with GeometerDB.local() as db:
 
 ### JavaScript and TypeScript
 
+Install with `npm install geometerdb` (or import `./sdk/typescript/geometerdb.mjs` from a source checkout).
+
 ```js
-import { GeometerDB } from "./sdk/typescript/geometerdb.mjs";
+import { GeometerDB } from "geometerdb";
 
 const db = await GeometerDB.local();
 try {
