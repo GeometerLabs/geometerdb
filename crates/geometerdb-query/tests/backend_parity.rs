@@ -31,8 +31,8 @@ use geometerdb_query::{
     ProposalInput, QueryError, RecallRequest, ReconciliationResolution,
 };
 use geometerdb_sql::{
-    StoredAclGrant, StoredEdge, StoredEntity, StoredEpisode, StoredExperience, StoredFact,
-    StoredTaxonomy, SubjectKeyRecord, SubjectKeyStatus, LATEST_SCHEMA_VERSION,
+    PostgresPoolConfig, StoredAclGrant, StoredEdge, StoredEntity, StoredEpisode, StoredExperience,
+    StoredFact, StoredTaxonomy, SubjectKeyRecord, SubjectKeyStatus, LATEST_SCHEMA_VERSION,
 };
 use rusqlite::{params, Connection};
 use serde_json::{json, Value};
@@ -1741,6 +1741,238 @@ fn verify_post_restart_parity(db: &GeometerDb, tenant_id: &str, expected_top_hit
     assert!(victim_post.facts.is_empty());
 }
 
+/// Backend-agnostic multi-replica BM25 freshness and erasure synchronization suite.
+///
+/// Verifies that writes, supersedes, and subject erasures committed on `replica_a` become
+/// immediately visible on an already-warm `replica_b` without restarting `replica_b` or calling
+/// any manual `hydrate_bm25_for_tenant` helper.
+fn run_multi_replica_freshness_suite(
+    replica_a: &GeometerDb,
+    replica_b: &GeometerDb,
+    tenant_id: &str,
+) {
+    let skel = build_parity_taxonomy();
+    let ops_prefix = skel.get("ops").unwrap().prefix.clone();
+    let hr_prefix = skel.get("restricted_hr").unwrap().prefix.clone();
+    let subject_id = "subj_multi_1";
+
+    // 1. Seed taxonomy, ACL grant, and active subject key on replica_a.
+    replica_a
+        .store()
+        .save_taxonomy(&StoredTaxonomy {
+            tenant_id: tenant_id.into(),
+            taxonomy_snapshot_id: skel.taxonomy_snapshot_id.clone(),
+            skeleton_json: serde_json::to_string(&skel).unwrap(),
+            node_count: skel.nodes().len(),
+            created_at: 100,
+        })
+        .expect("save multi-replica taxonomy");
+
+    replica_a
+        .store()
+        .upsert_acl_grant(&StoredAclGrant {
+            tenant_id: tenant_id.into(),
+            rule_id: "r_multi_ops_agent".into(),
+            principal_id: "agent_ops_1".into(),
+            branch_prefix_hex: ops_prefix.to_hex(),
+            branch_label: "Operations".into(),
+            effect: GrantEffect::Allow,
+            max_sensitivity: Sensitivity::Confidential,
+            operations: vec![Operation::ReadFact, Operation::ProposeMemory],
+            roles: vec![Role::AgentRuntime],
+            allowed_planes: vec![
+                EpistemicPlane::World,
+                EpistemicPlane::Observation,
+                EpistemicPlane::Opinion,
+            ],
+            allowed_blocks: vec!["active_policy".into(), "working_notes".into()],
+            subject_scope: None,
+            revoked_at: None,
+            created_at: 100,
+        })
+        .expect("seed multi-replica acl grant");
+
+    replica_a
+        .store()
+        .upsert_subject_key(&SubjectKeyRecord {
+            tenant_id: tenant_id.into(),
+            subject_id: subject_id.into(),
+            key_epoch: 1,
+            wrapped_key: Some(vec![11, 22, 33, 44]),
+            status: SubjectKeyStatus::Active,
+            created_at: 100,
+            destroyed_at: None,
+        })
+        .expect("seed multi-replica subject key");
+
+    let agent = ops_agent_context(tenant_id, ops_prefix.clone(), hr_prefix.clone());
+    let subject_ctx =
+        delegated_subject_context(tenant_id, ops_prefix.clone(), hr_prefix, subject_id);
+    let admin = privacy_officer_context(tenant_id);
+
+    // 2. Warm replica_b so its tenant_sync_tokens map is already populated for tenant_id.
+    let warm_recall = replica_b
+        .recall(
+            &agent,
+            &RecallRequest::action_grade("cobalt meridian quota", 1_500),
+        )
+        .expect("initial warm recall on replica_b");
+    assert!(warm_recall.facts.is_empty());
+    assert!(
+        replica_b.index_readiness(tenant_id).hydrated,
+        "replica_b must record hydration token after initial warm recall"
+    );
+
+    // 3. Insert f_v1 with unique lexical token on replica_a.
+    let f_v1 = make_fact(
+        tenant_id,
+        "f_v1",
+        EpistemicPlane::World,
+        "ent_multi_quota",
+        "policy.multi_quota",
+        json!({"quota": 100, "rev": "v1"}),
+        AuthorityTier::Supplied,
+        Sensitivity::CustomerVisible,
+        Some(subject_id),
+        Some(ops_prefix.to_hex()),
+        1_000,
+        INFINITY_TS,
+        1_000,
+    );
+    replica_a
+        .insert_fact(&f_v1, Some("cobalt meridian quota"))
+        .expect("insert f_v1 on replica_a");
+
+    // 4. Immediately recall on replica_b without restart or manual hydration -> returns f_v1.
+    let after_v1 = replica_b
+        .recall(
+            &agent,
+            &RecallRequest::action_grade("cobalt meridian quota", 2_000),
+        )
+        .expect("recall f_v1 on replica_b");
+    assert!(
+        after_v1
+            .facts
+            .iter()
+            .any(|f| f.fact_id == "f_v1" && f.bm25_score > 0.0),
+        "replica_b must auto-sync BM25 and return f_v1: {:?}",
+        after_v1.facts
+    );
+
+    // 5. Supersede f_v1 and insert f_v2 with "titanium aurora quota" on replica_a ->
+    //    immediately recall on replica_b -> f_v2 returned, superseded f_v1 evicted.
+    assert!(
+        replica_a
+            .store()
+            .supersede_fact(tenant_id, "f_v1", 2_500)
+            .expect("supersede f_v1 on replica_a")
+    );
+    let f_v2 = make_fact(
+        tenant_id,
+        "f_v2",
+        EpistemicPlane::World,
+        "ent_multi_quota",
+        "policy.multi_quota",
+        json!({"quota": 250, "rev": "v2"}),
+        AuthorityTier::Supplied,
+        Sensitivity::CustomerVisible,
+        Some(subject_id),
+        Some(ops_prefix.to_hex()),
+        2_500,
+        INFINITY_TS,
+        2_500,
+    );
+    replica_a
+        .insert_fact(&f_v2, Some("titanium aurora quota"))
+        .expect("insert f_v2 on replica_a");
+
+    let after_v2 = replica_b
+        .recall(
+            &agent,
+            &RecallRequest::action_grade("titanium aurora quota", 3_000),
+        )
+        .expect("recall f_v2 on replica_b");
+    assert!(
+        after_v2
+            .facts
+            .iter()
+            .any(|f| f.fact_id == "f_v2" && f.bm25_score > 0.0),
+        "replica_b must auto-sync and return f_v2: {:?}",
+        after_v2.facts
+    );
+    assert!(
+        !after_v2.facts.iter().any(|f| f.fact_id == "f_v1"),
+        "replica_b must not return superseded f_v1: {:?}",
+        after_v2.facts
+    );
+
+    let stale_v1_recall = replica_b
+        .recall(
+            &agent,
+            &RecallRequest::action_grade("cobalt meridian quota", 3_000),
+        )
+        .expect("recall old lexical token on replica_b");
+    assert!(
+        !stale_v1_recall.facts.iter().any(|f| f.fact_id == "f_v1"),
+        "superseded f_v1 must not be returned when querying its old token: {:?}",
+        stale_v1_recall.facts
+    );
+    assert!(
+        replica_b
+            .index()
+            .read()
+            .query_bm25(tenant_id, "cobalt meridian", 10)
+            .is_empty(),
+        "stale superseded BM25 document f_v1 must be cleared on replica_b"
+    );
+
+    // 6. Forget subject on replica_a -> immediately recall on replica_b -> zero hits & erased mask synced.
+    let erase_rcpt = replica_a
+        .forget_subject(&admin, subject_id, "replica-gdpr", 3_500)
+        .expect("forget_subject on replica_a");
+    assert!(erase_rcpt.payload.all_probes_zero());
+    assert_eq!(erase_rcpt.payload.key_epoch_destroyed, 1);
+
+    let post_erase_agent = replica_b
+        .recall(
+            &agent,
+            &RecallRequest::action_grade("titanium aurora quota", 4_000),
+        )
+        .expect("post-erasure agent recall on replica_b");
+    assert!(
+        post_erase_agent.facts.is_empty(),
+        "replica_b must return zero hits for erased subject's fact: {:?}",
+        post_erase_agent.facts
+    );
+
+    let mut post_erase_subj_req = RecallRequest::action_grade(subject_id, 4_000);
+    post_erase_subj_req.include_global_policies = false;
+    let post_erase_subj = replica_b
+        .recall(&subject_ctx, &post_erase_subj_req)
+        .expect("post-erasure subject recall on replica_b");
+    assert!(
+        post_erase_subj.facts.is_empty(),
+        "replica_b must return zero hits for erased subject_id: {:?}",
+        post_erase_subj.facts
+    );
+    assert!(
+        replica_b
+            .index()
+            .read()
+            .erased_subjects()
+            .is_erased(tenant_id, subject_id),
+        "replica_b must synchronize ErasedSubjects tombstone mask after cross-replica erasure"
+    );
+    assert!(
+        replica_b
+            .index()
+            .read()
+            .query_bm25(tenant_id, "titanium aurora quota", 10)
+            .is_empty(),
+        "replica_b BM25 index must have zero hits for forgotten subject"
+    );
+}
+
 #[test]
 fn sqlite_full_backend_parity() {
     let dir = tempfile::tempdir().expect("create tempdir");
@@ -1764,6 +1996,20 @@ fn sqlite_full_backend_parity() {
 }
 
 #[test]
+fn sqlite_multi_replica_freshness_and_erasure_sync() {
+    let dir = tempfile::tempdir().expect("create tempdir");
+    let db_path = dir.path().join("multi_replica.sqlite");
+    let tenant_id = "t_multi_replica_sqlite";
+
+    let replica_a = GeometerDb::open_sqlite(&db_path, parity_signing_key())
+        .expect("open SQLite replica_a");
+    let replica_b = GeometerDb::open_sqlite(&db_path, parity_signing_key())
+        .expect("open SQLite replica_b");
+
+    run_multi_replica_freshness_suite(&replica_a, &replica_b, tenant_id);
+}
+
+#[test]
 fn postgres_full_backend_parity() {
     let Ok(url) = std::env::var("GEOMETERDB_TEST_POSTGRES_URL") else {
         eprintln!(
@@ -1784,6 +2030,216 @@ fn postgres_full_backend_parity() {
     let reconnected = GeometerDb::open_postgres(&url, parity_signing_key())
         .expect("reconnect PostgreSQL RLS GeometerDb");
     verify_post_restart_parity(&reconnected, &tenant_id, &expected_top_hit);
+
+    // Multi-replica freshness & erasure synchronization across two independent Postgres handles.
+    let replica_b = GeometerDb::open_postgres(&url, parity_signing_key())
+        .expect("connect second PostgreSQL RLS GeometerDb replica");
+    let multi_tenant_id = format!("t_multi_pg_{}", Uuid::new_v4().simple());
+    run_multi_replica_freshness_suite(&reconnected, &replica_b, &multi_tenant_id);
+}
+
+#[test]
+fn postgres_pooled_concurrent_rls_isolation() {
+    let Ok(url) = std::env::var("GEOMETERDB_TEST_POSTGRES_URL") else {
+        eprintln!(
+            "Skipping postgres_pooled_concurrent_rls_isolation: set GEOMETERDB_TEST_POSTGRES_URL to run live pooled PostgreSQL RLS isolation checks."
+        );
+        return;
+    };
+
+    let db = GeometerDb::open_postgres_with_config(
+        &url,
+        PostgresPoolConfig {
+            max_connections: 8,
+            ..Default::default()
+        },
+        parity_signing_key(),
+    )
+    .expect("open pooled PostgreSQL RLS GeometerDb");
+
+    let skel = build_parity_taxonomy();
+    let ops_prefix = skel.get("ops").unwrap().prefix.clone();
+    let hr_prefix = skel.get("restricted_hr").unwrap().prefix.clone();
+    let run_tag = Uuid::new_v4().simple().to_string();
+    let tenants: Vec<String> = (0..4)
+        .map(|i| format!("t_pool_{i}_{run_tag}"))
+        .collect();
+
+    for tenant_id in &tenants {
+        db.store()
+            .save_taxonomy(&StoredTaxonomy {
+                tenant_id: tenant_id.clone(),
+                taxonomy_snapshot_id: skel.taxonomy_snapshot_id.clone(),
+                skeleton_json: serde_json::to_string(&skel).unwrap(),
+                node_count: skel.nodes().len(),
+                created_at: 100,
+            })
+            .expect("seed pool tenant taxonomy");
+
+        db.store()
+            .upsert_acl_grant(&StoredAclGrant {
+                tenant_id: tenant_id.clone(),
+                rule_id: "r_pool_ops".into(),
+                principal_id: "agent_ops_1".into(),
+                branch_prefix_hex: ops_prefix.to_hex(),
+                branch_label: "Operations".into(),
+                effect: GrantEffect::Allow,
+                max_sensitivity: Sensitivity::Confidential,
+                operations: vec![Operation::ReadFact, Operation::ProposeMemory],
+                roles: vec![Role::AgentRuntime],
+                allowed_planes: vec![
+                    EpistemicPlane::World,
+                    EpistemicPlane::Observation,
+                    EpistemicPlane::Opinion,
+                ],
+                allowed_blocks: vec!["active_policy".into(), "working_notes".into()],
+                subject_scope: None,
+                revoked_at: None,
+                created_at: 100,
+            })
+            .expect("seed pool tenant acl grant");
+    }
+
+    // Spawn 8 threads across 4 distinct tenants behind a Barrier:
+    // - 4 writer threads (workers 0..4, one per tenant) execute concurrent insert_fact + recall.
+    // - 4 reader threads (workers 4..8, one per tenant) execute concurrent recall against the same
+    //   pooled connections using a shared lexical token ("shared_pool_rls_token") to verify zero
+    //   cross-tenant leakage.
+    let rounds = 3usize;
+    let barrier = Barrier::new(8);
+    std::thread::scope(|s| {
+        let mut handles = Vec::with_capacity(8);
+        for worker_idx in 0..8 {
+            let tenant_idx = worker_idx % 4;
+            let tenant_id = &tenants[tenant_idx];
+            let ops_p = ops_prefix.clone();
+            let hr_p = hr_prefix.clone();
+            let db_ref = &db;
+            let barrier_ref = &barrier;
+            handles.push(s.spawn(move || {
+                let agent = ops_agent_context(tenant_id, ops_p.clone(), hr_p);
+                let expected_prefix = format!("f_pool_t{tenant_idx}_");
+                barrier_ref.wait();
+
+                if worker_idx < 4 {
+                    for round in 0..rounds {
+                        let fact_id = format!("f_pool_t{tenant_idx}_w{worker_idx}_r{round}");
+                        let search_text = format!(
+                            "shared_pool_rls_token tenant_scope_{tenant_idx} worker_{worker_idx}_r{round}"
+                        );
+                        let fact = make_fact(
+                            tenant_id,
+                            &fact_id,
+                            EpistemicPlane::World,
+                            &format!("ent_pool_t{tenant_idx}_r{round}"),
+                            "pool.isolation_marker",
+                            json!({
+                                "tenant": tenant_id,
+                                "tenant_idx": tenant_idx,
+                                "worker": worker_idx,
+                                "round": round,
+                            }),
+                            AuthorityTier::Supplied,
+                            Sensitivity::CustomerVisible,
+                            None,
+                            Some(ops_p.to_hex()),
+                            1_000 + round as i64,
+                            INFINITY_TS,
+                            1_000 + round as i64,
+                        );
+                        db_ref
+                            .insert_fact(&fact, Some(&search_text))
+                            .expect("pooled concurrent insert_fact");
+
+                        let mut req = RecallRequest::action_grade(
+                            &format!("shared_pool_rls_token worker_{worker_idx}_r{round}"),
+                            5_000,
+                        );
+                        req.top_k = 32;
+                        let resp = db_ref
+                            .recall(&agent, &req)
+                            .expect("pooled concurrent writer recall");
+                        assert!(
+                            resp.facts.iter().any(|h| h.fact_id == fact_id),
+                            "tenant {tenant_id} writer must observe its own fact {fact_id}: {:?}",
+                            resp.facts
+                        );
+                        for hit in &resp.facts {
+                            assert!(
+                                hit.fact_id.starts_with(&expected_prefix),
+                                "cross-tenant fact_id leak for {tenant_id}: got {}",
+                                hit.fact_id
+                            );
+                            assert_eq!(
+                                hit.value.get("tenant").and_then(Value::as_str),
+                                Some(tenant_id.as_str()),
+                                "cross-tenant value leak for {tenant_id}: got {:?}",
+                                hit.value
+                            );
+                        }
+                    }
+                } else {
+                    for _ in 0..rounds {
+                        let mut req =
+                            RecallRequest::action_grade("shared_pool_rls_token", 5_000);
+                        req.top_k = 32;
+                        let resp = db_ref
+                            .recall(&agent, &req)
+                            .expect("pooled concurrent reader recall");
+                        for hit in &resp.facts {
+                            assert!(
+                                hit.fact_id.starts_with(&expected_prefix),
+                                "cross-tenant fact_id leak on reader for {tenant_id}: got {}",
+                                hit.fact_id
+                            );
+                            assert_eq!(
+                                hit.value.get("tenant").and_then(Value::as_str),
+                                Some(tenant_id.as_str()),
+                                "cross-tenant value leak on reader for {tenant_id}: got {:?}",
+                                hit.value
+                            );
+                        }
+                    }
+                }
+            }));
+        }
+        for handle in handles {
+            handle.join().expect("pooled RLS worker thread panicked");
+        }
+    });
+
+    // Final verification: each tenant observes all of its own facts and zero foreign facts.
+    for (tenant_idx, tenant_id) in tenants.iter().enumerate() {
+        let agent = ops_agent_context(tenant_id, ops_prefix.clone(), hr_prefix.clone());
+        let expected_prefix = format!("f_pool_t{tenant_idx}_");
+        let mut req = RecallRequest::action_grade("shared_pool_rls_token", 5_000);
+        req.top_k = 32;
+        let resp = db
+            .recall(&agent, &req)
+            .expect("final pooled tenant isolation recall");
+        assert_eq!(
+            resp.facts.len(),
+            rounds,
+            "tenant {tenant_id} must observe exactly {rounds} own facts, got {:?}",
+            resp.facts
+        );
+        for hit in &resp.facts {
+            assert!(hit.fact_id.starts_with(&expected_prefix));
+            assert_eq!(
+                hit.value.get("tenant").and_then(Value::as_str),
+                Some(tenant_id.as_str())
+            );
+        }
+    }
+
+    let stats = db
+        .pool_stats()
+        .expect("Postgres-backed GeometerDb must expose pool_stats");
+    assert_eq!(stats.max_connections, 8);
+    assert!(
+        stats.total_connects >= 1,
+        "expected at least 1 established pool connection, got {stats:?}"
+    );
 }
 
 #[test]

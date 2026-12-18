@@ -122,21 +122,31 @@ Keep your application database and search stack. Use GeometerDB alongside them w
 
 GeometerDB includes the engine, local Studio, SDKs, CLI, local MCP, templates and safety checks. [Geometer Memory](https://memory.geometer.dev/) adds team identity, enterprise connectors, guided onboarding, operational administration and confidential deployment options.
 
-## Verified Benchmarks (SQLite WAL 1x/10x/100x)
+## Verified Benchmarks (1x / 10x / 100x)
 
-Measured on local SQLite WAL (warm page cache, 3 warmup runs + 25 timed iterations per arm, Apple Silicon macOS) holding 1 target customer (3 customer facts + 2 India Retail branch policy facts = 5 authorized facts) constant while scaling unrelated tenant facts from 1,000 to 100,000:
+Measured holding 1 target customer (3 customer facts + 2 India Retail branch policy facts = 5 authorized facts) constant while scaling unrelated tenant facts from 1,000 to 100,000 (warm cache / shared buffers, 3 warmup runs + 25 timed iterations per arm, Apple Silicon macOS, full multi-replica freshness checks enabled):
 
-| Scale | Unrelated Facts | Legacy Full-Scan p95 (ms) | GeometerDB Scoped p95 (ms) | Speedup (p95) | Parity |
-| --- | ---: | ---: | ---: | ---: | --- |
-| 1x | 1,000 | 2.12 | 0.28 | 7.7x | PASS (5/5) |
-| 10x | 10,000 | 28.25 | 0.24 | 118.8x | PASS (5/5) |
-| 100x | 100,000 | 343.91 | 0.24 | 1,418.7x | PASS (5/5) |
+### SQLite WAL (local disk)
 
-- **Flat scaling:** **`0.87x`** p95 growth from 1x to 100x for GeometerDB Scoped (`0.28 ms` -> `0.24 ms`) vs. **`161.91x`** for legacy full-scan (**`1,418.7x`** speedup at 100k facts).
-- **Exact parity:** `PASS (5/5)` matched fact IDs, fact digests, and snapshot roots across every scale, including full ACL evaluation, bitemporal filtering, BM25, bounded k-hop PPR, Ed25519 signing, and audit-chain persistence.
+| Scale | Unrelated Facts | Legacy Full-Scan p95 (ms) | GeometerDB Scoped p95 (ms) | Speedup (p95) | Write-to-Visible p50 (ms) | Parity |
+| --- | ---: | ---: | ---: | ---: | ---: | --- |
+| 1x | 1,000 | 2.47 | 0.33 | 7.4x | 0.57 | PASS (5/5) |
+| 10x | 10,000 | 31.34 | 0.34 | 92.3x | 0.57 | PASS (5/5) |
+| 100x | 100,000 | 458.75 | 0.26 | 1,746.8x | 2.33 | PASS (5/5) |
+
+### PostgreSQL TLS (`sslmode=verify-full`, `FORCE ROW LEVEL SECURITY`, pooled)
+
+| Scale | Unrelated Facts | Legacy Full-Scan p95 (ms) | GeometerDB Scoped p95 (ms) | Speedup (p95) | Write-to-Visible p50 (ms) | Parity |
+| --- | ---: | ---: | ---: | ---: | ---: | --- |
+| 1x | 1,000 | 7.20 | 3.16 | 2.3x | 4.92 | PASS (5/5) |
+| 10x | 10,000 | 64.23 | 4.51 | 14.2x | 5.26 | PASS (5/5) |
+| 100x | 100,000 | 528.64 | 3.18 | 166.0x | 6.12 | PASS (5/5) |
+
+- **Flat scaling on both backends:** **`0.79x`** p95 growth on SQLite WAL (`0.33 ms` -> `0.26 ms`, **`1,746.8x`** faster at 100k facts) and **`1.01x`** p95 growth on PostgreSQL TLS with `FORCE ROW LEVEL SECURITY` (`3.16 ms` -> `3.18 ms`, **`166.0x`** faster at 100k facts).
+- **Exact parity:** `PASS (5/5)` matched fact IDs, fact digests, and snapshot roots across every scale on both backends, including full ACL evaluation, bitemporal filtering, BM25, bounded k-hop PPR, Ed25519 signing, and audit-chain persistence.
+- **PostgreSQL production readiness:** Supports pure-Rust `rustls` TLS (`sslmode=disable|prefer|require|verify-ca|verify-full`, `sslrootcert` / `GEOMETERDB_POSTGRES_CA_CERT`), bounded async connection pooling (`GEOMETERDB_POSTGRES_MAX_CONNS`) with automatic reconnect, per-tenant advisory locks, incremental cross-replica BM25/erasure freshness (`v4` migrations), fail-closed `GEOMETERDB_SIGNING_KEY_HEX` (`geometerdb keygen`), and `TrustedKeyRing` active/retired/revoked offline verification (`geometerdb verify --keyring`).
 - **Untested boundaries (tracked openly in [bench/scoped-read/RESULTS.md](bench/scoped-read/RESULTS.md)):**
-  - Table numbers above were measured on local SQLite WAL with a warm page cache; forced cold-cache eviction trials and multi-host network write contention have not yet been benchmarked.
-  - Live PostgreSQL 17 `FORCE ROW LEVEL SECURITY` ordered migrations (`v1 -> v3`), populated previous-release upgrade checks, tenant isolation, and full SQLite/PostgreSQL public-API parity run end-to-end in CI (`postgres:17`). Measure live PostgreSQL latency on your own host with `geometerdb bench scoped-read --postgres-url "$GEOMETERDB_POSTGRES_URL"`.
+  - Warm page cache / shared buffers on localhost; forced cold-cache disk eviction and multi-host WAN write contention have not yet been benchmarked. Measure live PostgreSQL latency on your own host with `geometerdb bench scoped-read --postgres-url "$GEOMETERDB_POSTGRES_URL"`.
 
 ---
 

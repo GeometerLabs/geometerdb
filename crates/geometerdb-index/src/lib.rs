@@ -139,6 +139,12 @@ impl MultiTenantIndex {
         self.bm25.purge_subject(tenant_id, subject_id)
     }
 
+    /// Clear all BM25 documents and postings for `tenant_id` without affecting other tenants,
+    /// allowing multi-replica re-hydration to rebuild the tenant index with zero stale documents.
+    pub fn reset_tenant_bm25(&mut self, tenant_id: &str) {
+        self.bm25.clear_tenant(tenant_id);
+    }
+
     /// Count all live BM25 documents tagged with `(tenant_id, subject_id)` directly from document
     /// metadata (independent of tokenized text contents).
     pub fn count_bm25_docs_for_subject(&self, tenant_id: &str, subject_id: &str) -> u64 {
@@ -186,5 +192,21 @@ mod tests {
         let after = idx.query_bm25("t1", "billing credit", 10);
         assert_eq!(after.len(), 1);
         assert_eq!(after[0].doc_id, "doc_b");
+    }
+
+    #[test]
+    fn multi_tenant_index_reset_tenant_bm25_isolates_tenants() {
+        let mut idx = MultiTenantIndex::new();
+        idx.index_bm25_doc("tenant_a", "doc_a1", "refund ledger entry", None, None);
+        idx.index_bm25_doc("tenant_b", "doc_b1", "refund ledger entry", None, None);
+
+        idx.reset_tenant_bm25("tenant_a");
+
+        assert!(idx.query_bm25("tenant_a", "refund", 10).is_empty());
+        assert_eq!(idx.bm25().doc_count("tenant_a"), 0);
+
+        let b_hits = idx.query_bm25("tenant_b", "refund", 10);
+        assert_eq!(b_hits.len(), 1);
+        assert_eq!(b_hits[0].doc_id, "doc_b1");
     }
 }

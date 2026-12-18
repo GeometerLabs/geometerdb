@@ -3,26 +3,32 @@
 
 pub mod models;
 pub mod pg;
+pub mod pg_tls;
 pub mod quarantine;
 pub mod schema;
 pub mod store;
 
 pub use models::{
     prefix_hex_range, ActionCommitTxOutcome, ActionReconcileTxOutcome, AuditChainEntry,
-    FactQueryFilter, PreparedActionStatus, QuarantineItem, QuarantineKind, QuarantineStatus,
-    ScopedFactQuery, SnapshotState, StoreError, StoredAclGrant, StoredActionCommit,
-    StoredAgentTask, StoredEdge, StoredEntity, StoredEpisode, StoredExperience, StoredFact,
-    StoredPreparedAction, StoredTaskProposal, StoredTaxonomy, SubjectKeyRecord, SubjectKeyStatus,
-    SubjectResidualCounts, TaskMergeItemWrite,
+    FactQueryFilter, PostgresPoolConfig, PostgresPoolStats, PostgresSslMode, PreparedActionStatus,
+    QuarantineItem, QuarantineKind, QuarantineStatus, ScopedFactQuery, SnapshotState, StoreError,
+    StoredAclGrant, StoredActionCommit, StoredAgentTask, StoredEdge, StoredEntity, StoredEpisode,
+    StoredExperience, StoredFact, StoredPreparedAction, StoredTaskProposal, StoredTaxonomy,
+    SubjectKeyRecord, SubjectKeyStatus, SubjectResidualCounts, TaskMergeItemWrite,
+    TenantFreshnessToken,
 };
 pub use pg::{apply_postgres_migrations, bind_tenant_local, PostgresStore, SyncPostgresStore};
+pub use pg_tls::{
+    build_client_config, parse_postgres_url_tls, ParsedPostgresTlsUrl, RustlsMakeTlsConnect,
+    RustlsTlsConnect, RustlsTlsStream, ENV_POSTGRES_CA_CERT, ENV_POSTGRES_SSLMODE,
+};
 pub use quarantine::{
     promote_quarantine_item, reject_quarantine_item, validate_taxonomy_promotion, PromotionOutcome,
     ProposedFactSpec, QuarantineError,
 };
 pub use schema::{
-    ALL_TENANT_TABLES, LATEST_SCHEMA_VERSION, POSTGRES_MIGRATIONS, POSTGRES_SCHEMA_SQL,
-    SQLITE_SCHEMA_SQL,
+    ALL_TENANT_TABLES, LATEST_SCHEMA_VERSION, POSTGRES_MIGRATIONS, POSTGRES_MIGRATION_V4_SQL,
+    POSTGRES_SCHEMA_SQL, SQLITE_MIGRATION_V4_INDEXES_SQL, SQLITE_SCHEMA_SQL,
 };
 pub use store::{migrate_sqlite, GeometerSqlStore, SqliteStore};
 
@@ -1931,5 +1937,57 @@ mod tests {
             .map(|e| e.envelope_json)
             .collect();
         verify_hash_chain(&envelopes).expect("audit chain after reconciliation must verify");
+    }
+
+    #[test]
+    fn sqlite_v4_freshness_token_tracks_snapshots_facts_and_destroyed_subjects() {
+        let store = SqliteStore::open_in_memory().expect("open in-memory");
+        assert_eq!(store.current_schema_version().unwrap(), 4);
+        assert_eq!(LATEST_SCHEMA_VERSION, 4);
+        assert!(store.pool_stats().is_none());
+
+        let tenant = "t_fresh";
+        let initial = store.tenant_freshness_token(tenant).unwrap();
+        assert_eq!(initial.snapshot_seq, 0);
+        assert_eq!(initial.snapshot_root, "");
+        assert_eq!(initial.destroyed_subject_count, 0);
+        assert_eq!(initial.latest_fact_recorded_at, 0);
+
+        store
+            .insert_fact(&sample_fact(
+                tenant,
+                "f_fresh_1",
+                "ent_1",
+                "policy.cap",
+                json!(250),
+                AuthorityTier::Supplied,
+                100,
+                150,
+            ))
+            .unwrap();
+        let after_insert = store.tenant_freshness_token(tenant).unwrap();
+        assert_eq!(after_insert.snapshot_seq, 1);
+        assert!(!after_insert.snapshot_root.is_empty());
+        assert_eq!(after_insert.destroyed_subject_count, 0);
+        assert_eq!(after_insert.latest_fact_recorded_at, 150);
+
+        store
+            .upsert_subject_key(&SubjectKeyRecord {
+                tenant_id: tenant.into(),
+                subject_id: "sub_fresh".into(),
+                key_epoch: 1,
+                wrapped_key: Some(vec![1, 2, 3]),
+                status: SubjectKeyStatus::Active,
+                created_at: 200,
+                destroyed_at: None,
+            })
+            .unwrap();
+        store.destroy_subject_key(tenant, "sub_fresh", 250).unwrap();
+
+        let after_destroy = store.tenant_freshness_token(tenant).unwrap();
+        assert_eq!(after_destroy.snapshot_seq, 1);
+        assert_eq!(after_destroy.snapshot_root, after_insert.snapshot_root);
+        assert_eq!(after_destroy.destroyed_subject_count, 1);
+        assert_eq!(after_destroy.latest_fact_recorded_at, 150);
     }
 }

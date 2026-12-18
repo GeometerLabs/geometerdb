@@ -24,7 +24,7 @@ jobs:
       - name: Package the native binaries and clients
         run: |
           set -euo pipefail
-          for target in aarch64-apple-darwin x86_64-apple-darwin x86_64-unknown-linux-gnu; do
+          for target in aarch64-apple-darwin x86_64-apple-darwin x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu; do
             tar -xzf "archives/geometerdb-$target.tar.gz" -C archives
             python3 scripts/build-packages.py --target "$target" --binary "archives/geometerdb-$target/geometerdb"
           done

@@ -14,18 +14,23 @@ use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::Semaphore;
 use uuid::Uuid;
 
 const STUDIO_HTML: &str = include_str!("studio.html");
 const MAX_HEADER_BYTES: usize = 64 * 1024;
 const MAX_BODY_BYTES: usize = 4 * 1024 * 1024;
 const IO_TIMEOUT: Duration = Duration::from_secs(30);
+const DEFAULT_MAX_CONCURRENT_CONNS: usize = 256;
+const SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_secs(10);
+const BUSY_RESPONSE_TIMEOUT: Duration = Duration::from_millis(500);
 
 /// Shared immutable server state passed to every HTTP connection task.
 #[derive(Clone)]
 pub struct ServerState {
     pub db: GeometerDb,
     pub backend: String,
+    pub max_conns: usize,
     demo: bool,
     credentials: Credentials,
 }
@@ -186,7 +191,47 @@ fn status_reason(code: u16) -> &'static str {
         409 => "Conflict",
         413 => "Payload Too Large",
         500 => "Internal Server Error",
+        503 => "Service Unavailable",
         _ => "Error",
+    }
+}
+
+fn configured_max_conns() -> usize {
+    std::env::var("GEOMETERDB_MAX_CONNS")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .unwrap_or(DEFAULT_MAX_CONCURRENT_CONNS)
+        .clamp(1, 4096)
+}
+
+async fn shutdown_signal() {
+    let ctrl_c = async {
+        let _ = tokio::signal::ctrl_c().await;
+    };
+
+    #[cfg(unix)]
+    let terminate = async {
+        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            Ok(mut sig) => {
+                sig.recv().await;
+            }
+            Err(err) => {
+                eprintln!("Warning: failed to install SIGTERM handler: {err}");
+                std::future::pending::<()>().await;
+            }
+        }
+    };
+
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+
+    tokio::select! {
+        _ = ctrl_c => {
+            eprintln!("\nReceived SIGINT; shutting down GeometerDB server.");
+        }
+        _ = terminate => {
+            eprintln!("\nReceived SIGTERM; shutting down GeometerDB server.");
+        }
     }
 }
 
@@ -225,9 +270,11 @@ pub fn run_server(
         .build()
         .map_err(|e| format!("Failed to initialize Tokio runtime: {e}"))?;
 
+    let max_conns = configured_max_conns();
     let state = Arc::new(ServerState {
         db,
         backend,
+        max_conns,
         demo,
         credentials,
     });
@@ -246,6 +293,7 @@ async fn serve_loop(
     let local_addr = listener.local_addr().unwrap_or(addr);
     let pubkey = state.db.verifying_key_hex();
     let short_pk = &pubkey[..16.min(pubkey.len())];
+    let key_id = state.db.key_id();
 
     println!("GeometerDB Server & Studio");
     if let Some(token) = generated {
@@ -258,31 +306,80 @@ async fn serve_loop(
     println!("  Backend:     {}", state.backend);
     println!("  Tenant:      {}", state.db.tenant_id());
     println!("  Public Key:  {short_pk}...");
+    println!("  Key ID:      {key_id}");
+    println!("  Max Conns:   {}", state.max_conns);
     println!("  Press Ctrl-C to stop.");
     std::io::Write::flush(&mut std::io::stdout()).map_err(|e| e.to_string())?;
 
-    let shutdown = tokio::signal::ctrl_c();
+    let max_conns = state.max_conns;
+    let conn_limit = Arc::new(Semaphore::new(max_conns));
+    let shutdown = shutdown_signal();
     tokio::pin!(shutdown);
 
     loop {
         tokio::select! {
             _ = &mut shutdown => {
-                eprintln!("\nShutting down GeometerDB server.");
                 break;
             }
             accepted = listener.accept() => {
                 match accepted {
-                    Ok((stream, _peer)) => {
-                        let st = Arc::clone(&state);
-                        tokio::spawn(async move {
-                            handle_connection(stream, st).await;
-                        });
+                    Ok((mut stream, _peer)) => {
+                        match conn_limit.clone().try_acquire_owned() {
+                            Ok(permit) => {
+                                let st = Arc::clone(&state);
+                                tokio::spawn(async move {
+                                    let _permit = permit;
+                                    handle_connection(stream, st).await;
+                                });
+                            }
+                            Err(_) => {
+                                let bytes = HttpResponse::error(
+                                    503,
+                                    "Server busy: too many concurrent connections",
+                                )
+                                .to_wire_bytes();
+                                let _ = tokio::time::timeout(BUSY_RESPONSE_TIMEOUT, async {
+                                    let _ = stream.write_all(&bytes).await;
+                                    let _ = stream.shutdown().await;
+                                })
+                                .await;
+                            }
+                        }
                     }
                     Err(err) => {
                         eprintln!("Accept error: {err}");
                     }
                 }
             }
+        }
+    }
+
+    drop(listener);
+    let in_flight = max_conns.saturating_sub(conn_limit.available_permits());
+    if in_flight > 0 {
+        eprintln!(
+            "Waiting up to {}s for {in_flight} in-flight connection(s) to drain...",
+            SHUTDOWN_DRAIN_TIMEOUT.as_secs()
+        );
+    }
+    match tokio::time::timeout(
+        SHUTDOWN_DRAIN_TIMEOUT,
+        conn_limit.acquire_many(max_conns as u32),
+    )
+    .await
+    {
+        Ok(Ok(_permits)) => {
+            eprintln!("GeometerDB server drained all connections cleanly.");
+        }
+        Ok(Err(_)) => {
+            eprintln!("GeometerDB server shutdown complete.");
+        }
+        Err(_) => {
+            let remaining = max_conns.saturating_sub(conn_limit.available_permits());
+            eprintln!(
+                "Shutdown drain timeout ({}s) reached with {remaining} connection(s) still active; exiting.",
+                SHUTDOWN_DRAIN_TIMEOUT.as_secs()
+            );
         }
     }
 
@@ -663,6 +760,8 @@ struct VerifyReq {
     receipt: Value,
     #[serde(default)]
     pubkey: Option<String>,
+    #[serde(default)]
+    keyring: Option<geometerdb::TrustedKeyRing>,
 }
 
 // ---------------------------------------------------------------------------
@@ -836,25 +935,27 @@ fn handle_health(state: &ServerState) -> HttpResponse {
         Ok(v) => v,
         Err(err) => return query_error_response(err),
     };
-    HttpResponse::json(
-        200,
-        &json!({
-            "ok": true,
-            "version": env!("CARGO_PKG_VERSION"),
-            "schema_version": schema_version,
-            "tenant": state.db.tenant_id(),
-            "verifying_key_hex": state.db.verifying_key_hex(),
-            "backend": state.backend,
-            "demo": state.demo,
-        }),
-    )
+    let mut payload = json!({
+        "ok": true,
+        "version": env!("CARGO_PKG_VERSION"),
+        "schema_version": schema_version,
+        "tenant": state.db.tenant_id(),
+        "verifying_key_hex": state.db.verifying_key_hex(),
+        "key_id": state.db.key_id(),
+        "backend": state.backend,
+        "demo": state.demo,
+        "max_conns": state.max_conns,
+    });
+    if let Some(pool) = state.db.pool_stats() {
+        payload["postgres_pool"] = json!(pool);
+    }
+    HttpResponse::json(200, &payload)
 }
 
 fn handle_status(state: &ServerState) -> HttpResponse {
     match state.db.status() {
-        Ok(st) => HttpResponse::json(
-            200,
-            &json!({
+        Ok(st) => {
+            let mut payload = json!({
                 "tenant": st.tenant_id,
                 "schema_version": st.schema_version,
                 "active_facts": st.active_facts,
@@ -863,11 +964,16 @@ fn handle_status(state: &ServerState) -> HttpResponse {
                 "acl_revision": st.acl_revision,
                 "snapshot_root": st.snapshot_root,
                 "verifying_key_hex": st.verifying_key_hex,
+                "key_id": state.db.key_id(),
                 "bm25_docs": st.bm25_docs,
                 "hydrated": st.hydrated,
                 "backend": state.backend,
-            }),
-        ),
+            });
+            if let Some(pool) = state.db.pool_stats() {
+                payload["postgres_pool"] = json!(pool);
+            }
+            HttpResponse::json(200, &payload)
+        }
         Err(err) => query_error_response(err),
     }
 }
@@ -1353,7 +1459,19 @@ fn handle_verify(body: &[u8]) -> HttpResponse {
         .map(str::trim)
         .filter(|s| !s.is_empty());
 
-    let report = GeometerDb::verify_receipt_json(&receipt_json, pubkey_opt);
+    let report = if let Some(mut kr) = input.keyring {
+        if let Err(err) = kr.validate() {
+            return HttpResponse::error(400, format!("Invalid trusted keyring: {err}"));
+        }
+        if let Some(pk) = pubkey_opt {
+            if let Err(err) = kr.add_active(pk.to_ascii_lowercase(), None) {
+                return HttpResponse::error(400, format!("Invalid pubkey for keyring: {err}"));
+            }
+        }
+        geometerdb_verify::verify_any_json_with_keyring(&receipt_json, &kr)
+    } else {
+        GeometerDb::verify_receipt_json(&receipt_json, pubkey_opt)
+    };
     let status_str = if report.status.is_verified() {
         "ok"
     } else {
@@ -1424,6 +1542,7 @@ mod tests {
         ServerState {
             db: GeometerDb::in_memory().expect("in-memory db"),
             backend: "sqlite".to_string(),
+            max_conns: DEFAULT_MAX_CONCURRENT_CONNS,
             demo,
             credentials: Credentials::new("test-admin", Some("test-agent"), "support_bot").unwrap(),
         }
@@ -1587,6 +1706,9 @@ mod tests {
         assert_eq!(hjson["ok"], true);
         assert_eq!(hjson["tenant"], "default");
         assert_eq!(hjson["backend"], "sqlite");
+        assert!(hjson["key_id"].as_str().unwrap().starts_with("gdbk_"));
+        assert_eq!(hjson["max_conns"], DEFAULT_MAX_CONCURRENT_CONNS);
+        assert!(hjson.get("postgres_pool").is_none());
 
         // POST /v1/facts + POST /v1/allow + POST /v1/ask.
         let put = dispatch_request(
@@ -1724,5 +1846,115 @@ mod tests {
         assert_eq!(forget.status, 200);
         let fjson: Value = serde_json::from_slice(&forget.body).unwrap();
         assert_eq!(fjson["receipt"]["payload"]["kind"], "erasure_receipt");
+    }
+
+    #[test]
+    fn verify_endpoint_supports_keyring_active_retired_revoked_and_rejects_invalid() {
+        let state = state(false);
+        state
+            .db
+            .put_fact("policy_k", "policy.limit", json!(1000))
+            .save()
+            .unwrap();
+        state.db.allow("bot_k").save().unwrap();
+
+        let ask = dispatch_request(
+            &state,
+            &req(
+                "POST",
+                "/v1/ask",
+                Some(json!({"agent": "bot_k", "question": "policy limit"})),
+            ),
+        );
+        assert_eq!(ask.status, 200);
+        let ask_json: Value = serde_json::from_slice(&ask.body).unwrap();
+        let receipt = ask_json["receipt"].clone();
+        let pk = state.db.verifying_key_hex();
+
+        // Active key in keyring -> ok.
+        let active_resp = dispatch_request(
+            &state,
+            &req(
+                "POST",
+                "/v1/verify",
+                Some(json!({
+                    "receipt": &receipt,
+                    "keyring": {
+                        "keys": [{ "pubkey_hex": &pk, "status": "active", "label": "primary" }]
+                    }
+                })),
+            ),
+        );
+        assert_eq!(active_resp.status, 200);
+        let active_json: Value = serde_json::from_slice(&active_resp.body).unwrap();
+        assert_eq!(active_json["status"], "ok");
+        assert_eq!(active_json["raw_status"], "proved_for_model");
+
+        // Retired key in keyring -> ok (rotation continuity).
+        let retired_resp = dispatch_request(
+            &state,
+            &req(
+                "POST",
+                "/v1/verify",
+                Some(json!({
+                    "receipt": &receipt,
+                    "keyring": {
+                        "keys": [{ "pubkey_hex": &pk, "status": "retired", "label": "rotated-q1" }]
+                    }
+                })),
+            ),
+        );
+        assert_eq!(retired_resp.status, 200);
+        let retired_json: Value = serde_json::from_slice(&retired_resp.body).unwrap();
+        assert_eq!(retired_json["status"], "ok");
+
+        // Revoked key in keyring -> invalid / counterexample.
+        let revoked_resp = dispatch_request(
+            &state,
+            &req(
+                "POST",
+                "/v1/verify",
+                Some(json!({
+                    "receipt": &receipt,
+                    "keyring": {
+                        "keys": [{ "pubkey_hex": &pk, "status": "revoked", "label": "compromised" }]
+                    }
+                })),
+            ),
+        );
+        assert_eq!(revoked_resp.status, 200);
+        let revoked_json: Value = serde_json::from_slice(&revoked_resp.body).unwrap();
+        assert_eq!(revoked_json["status"], "invalid");
+        assert_eq!(revoked_json["raw_status"], "counterexample");
+
+        // Invalid empty keyring -> 400 Bad Request.
+        let invalid_resp = dispatch_request(
+            &state,
+            &req(
+                "POST",
+                "/v1/verify",
+                Some(json!({
+                    "receipt": &receipt,
+                    "keyring": { "keys": [] }
+                })),
+            ),
+        );
+        assert_eq!(invalid_resp.status, 400);
+    }
+
+    #[test]
+    fn service_unavailable_503_wire_encoding() {
+        let resp = HttpResponse::error(503, "Server busy: too many concurrent connections");
+        assert_eq!(resp.status, 503);
+        assert_eq!(resp.reason, "Service Unavailable");
+        let wire = String::from_utf8(resp.to_wire_bytes()).expect("valid utf8 wire bytes");
+        assert!(wire.starts_with("HTTP/1.1 503 Service Unavailable\r\n"));
+        assert!(wire.contains("Content-Type: application/json; charset=utf-8\r\n"));
+        let (_, body) = wire.split_once("\r\n\r\n").expect("header/body separator");
+        let parsed: Value = serde_json::from_str(body).expect("valid json error body");
+        assert_eq!(
+            parsed["error"],
+            "Server busy: too many concurrent connections"
+        );
     }
 }

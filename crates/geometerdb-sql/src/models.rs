@@ -24,6 +24,10 @@ pub enum StoreError {
     Sqlite(#[from] rusqlite::Error),
     #[error("postgres error: {0}")]
     Postgres(#[from] tokio_postgres::Error),
+    #[error("tls error: {0}")]
+    Tls(String),
+    #[error("connection pool error: {0}")]
+    Pool(String),
     #[error("json serialization error: {0}")]
     Serialization(#[from] serde_json::Error),
     #[error("bitemporal window invalid: {0}")]
@@ -905,4 +909,101 @@ pub(crate) fn merge_disposition_from_str(s: &str) -> Result<MergeDisposition, St
             "invalid merge disposition '{other}'"
         ))),
     }
+}
+
+// ---------------------------------------------------------------------------
+// PostgreSQL TLS, bounded pooling, and multi-tenant freshness token models
+// ---------------------------------------------------------------------------
+
+/// PostgreSQL client TLS verification mode matching `libpq` `sslmode` semantics.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum PostgresSslMode {
+    Disable,
+    #[default]
+    Prefer,
+    Require,
+    VerifyCa,
+    VerifyFull,
+}
+
+impl PostgresSslMode {
+    /// Return the canonical `libpq`-compatible string form of this SSL mode.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Disable => "disable",
+            Self::Prefer => "prefer",
+            Self::Require => "require",
+            Self::VerifyCa => "verify-ca",
+            Self::VerifyFull => "verify-full",
+        }
+    }
+
+    /// Parse a `libpq`-compatible `sslmode` value (case-insensitive).
+    pub fn parse(s: &str) -> Result<Self, StoreError> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "disable" => Ok(Self::Disable),
+            "prefer" => Ok(Self::Prefer),
+            "require" => Ok(Self::Require),
+            "verify-ca" => Ok(Self::VerifyCa),
+            "verify-full" => Ok(Self::VerifyFull),
+            _ => Err(StoreError::Tls(format!(
+                "invalid postgres sslmode '{s}'; expected one of disable, prefer, require, verify-ca, verify-full"
+            ))),
+        }
+    }
+}
+
+/// Configuration for `PostgresStore` bounded async connection pooling and TLS transport.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PostgresPoolConfig {
+    /// Maximum concurrent PostgreSQL connections in the pool (clamped to `1..=128`).
+    pub max_connections: usize,
+    /// Timeout in milliseconds for establishing a single TCP + TLS + PostgreSQL connection.
+    pub connect_timeout_ms: u64,
+    /// Timeout in milliseconds to wait for an available connection permit when the pool is saturated.
+    pub acquire_timeout_ms: u64,
+    /// Optional explicit SSL mode override when not specified in the connection URL.
+    pub ssl_mode: Option<PostgresSslMode>,
+    /// Optional path to a PEM CA certificate bundle when not specified via `sslrootcert`.
+    pub ca_cert_path: Option<String>,
+}
+
+impl Default for PostgresPoolConfig {
+    fn default() -> Self {
+        let max_connections = std::env::var("GEOMETERDB_POSTGRES_MAX_CONNS")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .unwrap_or(16)
+            .clamp(1, 128);
+        Self {
+            max_connections,
+            connect_timeout_ms: 10_000,
+            acquire_timeout_ms: 15_000,
+            ssl_mode: None,
+            ca_cert_path: None,
+        }
+    }
+}
+
+/// Runtime observability snapshot of a `PostgresStore` connection pool.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PostgresPoolStats {
+    pub max_connections: usize,
+    pub idle_connections: usize,
+    pub in_use_connections: usize,
+    pub total_connects: u64,
+    pub total_reconnects: u64,
+    pub ssl_mode: String,
+}
+
+/// Lightweight per-tenant freshness token used to detect cross-node index staleness without scanning facts.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TenantFreshnessToken {
+    pub snapshot_seq: u64,
+    pub snapshot_root: String,
+    pub destroyed_subject_count: u64,
+    pub latest_fact_recorded_at: i64,
+    #[serde(default)]
+    pub latest_fact_superseded_at: i64,
 }

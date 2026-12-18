@@ -8,6 +8,7 @@ use serde::Serialize;
 use serde_json::Value;
 
 use crate::jcs::{to_jcs_bytes, JcsError};
+use crate::keyring::{key_id_for_pubkey_hex, KeyStatus, TrustedKeyRing};
 use crate::merkle::{compute_memory_snapshot_id, sha256_hex};
 use crate::types::{
     ActionOutcome, ActionPrecondition, ActionReceipt, ClockSource, ConditionalWriteSupport,
@@ -453,6 +454,249 @@ pub fn verify_any_json_with_policy(
         }
     };
     verify_any_value(&value, expected_pubkey_hex, policy)
+}
+
+/// Auto-dispatch verification against a multi-key [`TrustedKeyRing`] (supporting active,
+/// rotated retired, and explicitly revoked keys, as well as optional validity windows).
+pub fn verify_any_json_with_keyring(
+    json_str: &str,
+    keyring: &TrustedKeyRing,
+) -> VerificationResult {
+    verify_any_json_with_keyring_and_policy(json_str, keyring, &OpenPrivacyModePolicy)
+}
+
+/// Auto-dispatch verification against a [`TrustedKeyRing`] under a custom [`PrivacyModePolicy`].
+pub fn verify_any_json_with_keyring_and_policy(
+    json_str: &str,
+    keyring: &TrustedKeyRing,
+    policy: &dyn PrivacyModePolicy,
+) -> VerificationResult {
+    let mut result = verify_any_json_with_policy(json_str, None, policy);
+    apply_keyring_to_document_result(&mut result, json_str, keyring);
+    result
+}
+
+/// Verify an Ed25519-signed `ActionReceipt` JSON document (optionally cross-checking against
+/// a paired `ContextReceipt` JSON document) using a multi-key [`TrustedKeyRing`].
+///
+/// Supports key rotation across paired receipts (for example, when the context receipt was signed
+/// by a `retired` key and the action receipt was signed by the current `active` key).
+pub fn verify_action_receipt_with_context_and_keyring(
+    action_json: &str,
+    context_json: Option<&str>,
+    keyring: &TrustedKeyRing,
+) -> VerificationResult {
+    verify_action_receipt_with_context_and_keyring_and_policy(
+        action_json,
+        context_json,
+        keyring,
+        &OpenPrivacyModePolicy,
+    )
+}
+
+/// Verify an Ed25519-signed `ActionReceipt` JSON document (optionally cross-checking against
+/// a paired `ContextReceipt` JSON document) using a [`TrustedKeyRing`] and custom
+/// [`PrivacyModePolicy`].
+pub fn verify_action_receipt_with_context_and_keyring_and_policy(
+    action_json: &str,
+    context_json: Option<&str>,
+    keyring: &TrustedKeyRing,
+    policy: &dyn PrivacyModePolicy,
+) -> VerificationResult {
+    let mut result =
+        verify_action_receipt_with_context_json_with_policy(action_json, context_json, None, policy);
+    if matches!(result.status, VerifyStatus::Error | VerifyStatus::Refused) {
+        return result;
+    }
+
+    let mut signers = Vec::new();
+    if let Ok(action_val) = serde_json::from_str::<Value>(action_json) {
+        extract_signers_from_object(&action_val, None, &mut signers);
+    }
+    if let Some(ctx_str) = context_json {
+        if let Ok(ctx_val) = serde_json::from_str::<Value>(ctx_str) {
+            extract_signers_from_object(&ctx_val, Some("paired_context_receipt"), &mut signers);
+        }
+    }
+
+    apply_keyring_to_signers(&mut result, &signers, keyring);
+    result
+}
+
+struct ExtractedSigner {
+    label: Option<String>,
+    pubkey_hex: String,
+    timestamp: Option<(&'static str, i64)>,
+}
+
+pub(crate) fn apply_keyring_to_document_result(
+    result: &mut VerificationResult,
+    json_str: &str,
+    keyring: &TrustedKeyRing,
+) {
+    if matches!(result.status, VerifyStatus::Error | VerifyStatus::Refused) {
+        return;
+    }
+    let Ok(value) = serde_json::from_str::<Value>(json_str) else {
+        return;
+    };
+    let mut signers = Vec::new();
+    match &value {
+        Value::Array(items) => {
+            for (idx, item) in items.iter().enumerate() {
+                let label = format!("chain[{idx}]");
+                extract_signers_from_object(item, Some(label.as_str()), &mut signers);
+            }
+        }
+        Value::Object(_) => {
+            extract_signers_from_object(&value, None, &mut signers);
+        }
+        _ => {}
+    }
+    apply_keyring_to_signers(result, &signers, keyring);
+}
+
+fn extract_signers_from_object(
+    obj: &Value,
+    label: Option<&str>,
+    out: &mut Vec<ExtractedSigner>,
+) {
+    if let Some(pk) = obj.get("signer_public_key_hex").and_then(Value::as_str) {
+        out.push(ExtractedSigner {
+            label: label.map(ToOwned::to_owned),
+            pubkey_hex: pk.to_owned(),
+            timestamp: extract_receipt_timestamp_ms(obj),
+        });
+    }
+}
+
+fn extract_receipt_timestamp_ms(doc: &Value) -> Option<(&'static str, i64)> {
+    let payload = doc.get("payload")?;
+    for field in ["committed_at_ms", "recorded_as_of", "erased_at"] {
+        if let Some(ts) = payload.get(field).and_then(Value::as_i64) {
+            return Some((field, ts));
+        }
+    }
+    None
+}
+
+fn push_unique(vec: &mut Vec<String>, item: String) {
+    if !vec.iter().any(|existing| existing == &item) {
+        vec.push(item);
+    }
+}
+
+fn apply_keyring_to_signers(
+    result: &mut VerificationResult,
+    signers: &[ExtractedSigner],
+    keyring: &TrustedKeyRing,
+) {
+    // Caller supplied a keyring snapshot, so key pinning and snapshot revocation checks ran.
+    result
+        .untested_boundaries
+        .retain(|b| b != "signer_public_key_not_pinned_by_caller");
+    if let Some(pos) = result
+        .untested_boundaries
+        .iter()
+        .position(|b| b == "signer_key_revocation_not_checked_offline")
+    {
+        result.untested_boundaries[pos] =
+            "keyring_checked_against_supplied_snapshot".to_string();
+    } else {
+        push_unique(
+            &mut result.untested_boundaries,
+            "keyring_checked_against_supplied_snapshot".to_string(),
+        );
+    }
+
+    if !keyring.keys.is_empty() {
+        if let Err(err) = keyring.validate() {
+            result.failures.push(format!("invalid trusted keyring: {err}"));
+            result.status = VerifyStatus::Counterexample;
+            return;
+        }
+    }
+
+    if signers.is_empty() && result.status.is_verified() {
+        result
+            .failures
+            .push("no signer_public_key_hex found for trusted keyring verification".to_string());
+        result.status = VerifyStatus::Counterexample;
+        return;
+    }
+
+    for signer in signers {
+        let prefix = signer
+            .label
+            .as_deref()
+            .map(|l| format!("{l}: "))
+            .unwrap_or_default();
+        let pk_norm = signer.pubkey_hex.to_ascii_lowercase();
+        let kid = match key_id_for_pubkey_hex(&pk_norm) {
+            Ok(k) => k,
+            Err(err) => {
+                result.failures.push(format!(
+                    "{prefix}invalid signer_public_key_hex for keyring check: {err}"
+                ));
+                result.status = VerifyStatus::Counterexample;
+                continue;
+            }
+        };
+
+        match keyring.lookup(&pk_norm) {
+            Some(entry) => match entry.status {
+                KeyStatus::Active | KeyStatus::Retired => {
+                    push_unique(&mut result.checked_claims, format!("signer_key_id({kid})"));
+                    push_unique(
+                        &mut result.checked_claims,
+                        format!("keyring_key_trusted({kid}:{})", entry.status.as_str()),
+                    );
+
+                    if let Some((ts_field, ts)) = signer.timestamp {
+                        let mut window_ok = true;
+                        if let Some(not_before) = entry.not_before_ms {
+                            if ts < not_before {
+                                result.failures.push(format!(
+                                    "{prefix}signer key {kid} ({pk_norm}) not yet valid at {ts_field}={ts} (not_before_ms={not_before})"
+                                ));
+                                result.status = VerifyStatus::Counterexample;
+                                window_ok = false;
+                            }
+                        }
+                        if let Some(not_after) = entry.not_after_ms {
+                            if ts > not_after {
+                                result.failures.push(format!(
+                                    "{prefix}signer key {kid} ({pk_norm}) expired at {ts_field}={ts} (not_after_ms={not_after})"
+                                ));
+                                result.status = VerifyStatus::Counterexample;
+                                window_ok = false;
+                            }
+                        }
+                        if window_ok
+                            && (entry.not_before_ms.is_some() || entry.not_after_ms.is_some())
+                        {
+                            push_unique(
+                                &mut result.checked_claims,
+                                format!("keyring_key_validity_window_ok({kid})"),
+                            );
+                        }
+                    }
+                }
+                KeyStatus::Revoked => {
+                    result.failures.push(format!(
+                        "{prefix}signer key {kid} ({pk_norm}) is REVOKED in supplied keyring"
+                    ));
+                    result.status = VerifyStatus::Counterexample;
+                }
+            },
+            None => {
+                result.failures.push(format!(
+                    "{prefix}signer key {kid} ({pk_norm}) is not present in supplied trusted keyring"
+                ));
+                result.status = VerifyStatus::Counterexample;
+            }
+        }
+    }
 }
 
 fn verify_any_value(
@@ -2016,5 +2260,307 @@ fn finalize_result(
         checked_claims,
         failures,
         untested_boundaries,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use ed25519_dalek::{Signer, SigningKey};
+
+    use super::*;
+    use crate::keyring::TrustedKeyEntry;
+    use crate::types::{ActionReceiptPayload, ContextReceiptPayload, PRIVACY_MODE_STANDARD_VPC};
+
+    fn sign_receipt_payload<T: Serialize>(sk: &SigningKey, payload: &T) -> (String, String) {
+        let preimage = signing_preimage(payload).expect("JCS preimage");
+        let sig = sk.sign(&preimage);
+        (
+            hex::encode(sk.verifying_key().to_bytes()),
+            hex::encode(sig.to_bytes()),
+        )
+    }
+
+    fn make_context_receipt(
+        sk: &SigningKey,
+        receipt_id: &str,
+        recorded_as_of: i64,
+        prev_receipt_hash: Option<String>,
+    ) -> ContextReceipt {
+        let tax = sha256_hex(b"keyring-test/tax");
+        let snap = compute_memory_snapshot_id(&tax, &[] as &[&str]);
+        let payload = ContextReceiptPayload {
+            schema_version: SCHEMA_VERSION.to_string(),
+            kind: KIND_CONTEXT_RECEIPT.to_string(),
+            receipt_id: receipt_id.to_string(),
+            tenant_id: "tenant_keyring".to_string(),
+            principal_id: "svc_agent".to_string(),
+            delegated_subject_id: Some("sub_01".to_string()),
+            as_of: recorded_as_of,
+            recorded_as_of,
+            taxonomy_snapshot_id: tax,
+            memory_snapshot_id: snap,
+            prev_receipt_hash,
+            min_authority: 1,
+            planes: vec!["world".to_string()],
+            facts: Vec::new(),
+            unverified_proposals: Vec::new(),
+            query_digest: sha256_hex(b"keyring-test/query"),
+            privacy_mode: PRIVACY_MODE_STANDARD_VPC.to_string(),
+            privacy_note: None,
+            sealed_attestation_digest: None,
+        };
+        let (pk, sig) = sign_receipt_payload(sk, &payload);
+        ContextReceipt {
+            payload,
+            signer_public_key_hex: pk,
+            signature_hex: sig,
+        }
+    }
+
+    fn make_paired_action_receipt(
+        sk: &SigningKey,
+        receipt_id: &str,
+        ctx: &ContextReceipt,
+        committed_at_ms: i64,
+    ) -> ActionReceipt {
+        let ctx_hash = receipt_chain_hash(ctx).expect("context receipt hash");
+        let payload = ActionReceiptPayload {
+            schema_version: SCHEMA_VERSION.to_string(),
+            kind: KIND_ACTION_RECEIPT.to_string(),
+            receipt_id: receipt_id.to_string(),
+            prepared_action_id: Some("prep_01".to_string()),
+            tenant_id: ctx.payload.tenant_id.clone(),
+            principal_id: ctx.payload.principal_id.clone(),
+            delegated_subject_id: ctx.payload.delegated_subject_id.clone(),
+            action_kind: "issue_refund".to_string(),
+            args_digest: Some(sha256_hex(b"keyring-test/args")),
+            target_entity_ids: vec!["ent_order_1".to_string()],
+            context_receipt_id: ctx.payload.receipt_id.clone(),
+            context_receipt_hash: ctx_hash,
+            acl_revision_prepared: 1,
+            acl_revision_committed: 1,
+            taxonomy_snapshot_id: ctx.payload.taxonomy_snapshot_id.clone(),
+            memory_snapshot_id: ctx.payload.memory_snapshot_id.clone(),
+            preconditions: Vec::new(),
+            valid_until_ms: committed_at_ms + 60_000,
+            committed_at_ms,
+            source_enforcement_mode: ConditionalWriteSupport::EnforcedCas,
+            outcome: ActionOutcome::Committed,
+            external_commit_ref: Some("ext_commit_1".to_string()),
+            abort_reason: None,
+            reconciliation_note: None,
+            received_at_ms: None,
+            executed_at_ms: None,
+            clock_source: None,
+            supersedes_receipt_id: None,
+            prev_receipt_hash: None,
+            privacy_mode: PRIVACY_MODE_STANDARD_VPC.to_string(),
+        };
+        let (pk, sig) = sign_receipt_payload(sk, &payload);
+        ActionReceipt {
+            payload,
+            signer_public_key_hex: pk,
+            signature_hex: sig,
+        }
+    }
+
+    #[test]
+    fn keyring_verifies_active_and_retired_and_rejects_revoked_or_unknown() {
+        let sk_active = SigningKey::from_bytes(&[0x11u8; 32]);
+        let sk_retired = SigningKey::from_bytes(&[0x22u8; 32]);
+        let sk_revoked = SigningKey::from_bytes(&[0x33u8; 32]);
+        let sk_unknown = SigningKey::from_bytes(&[0x44u8; 32]);
+
+        let pk_active = hex::encode(sk_active.verifying_key().to_bytes());
+        let pk_retired = hex::encode(sk_retired.verifying_key().to_bytes());
+        let pk_revoked = hex::encode(sk_revoked.verifying_key().to_bytes());
+
+        let kid_active = key_id_for_pubkey_hex(&pk_active).unwrap();
+        let kid_retired = key_id_for_pubkey_hex(&pk_retired).unwrap();
+
+        let mut keyring = TrustedKeyRing::with_active(pk_active.clone()).unwrap();
+        keyring
+            .add_retired(pk_retired.clone(), Some("prev-quarter".to_string()))
+            .unwrap()
+            .add_revoked(pk_revoked.clone(), Some("incident-42".to_string()))
+            .unwrap();
+
+        // 1. Active key passes
+        let rcpt_active = make_context_receipt(&sk_active, "rcpt_active", 1_765_100_000_000, None);
+        let res_active = verify_any_json_with_keyring(
+            &serde_json::to_string(&rcpt_active).unwrap(),
+            &keyring,
+        );
+        assert_eq!(res_active.status, VerifyStatus::ProvedForModel, "failures: {:?}", res_active.failures);
+        assert!(res_active
+            .checked_claims
+            .contains(&format!("signer_key_id({kid_active})")));
+        assert!(res_active
+            .checked_claims
+            .contains(&format!("keyring_key_trusted({kid_active}:active)")));
+        assert!(!res_active
+            .untested_boundaries
+            .iter()
+            .any(|b| b == "signer_key_revocation_not_checked_offline"));
+        assert!(!res_active
+            .untested_boundaries
+            .iter()
+            .any(|b| b == "signer_public_key_not_pinned_by_caller"));
+        assert!(res_active
+            .untested_boundaries
+            .iter()
+            .any(|b| b == "keyring_checked_against_supplied_snapshot"));
+
+        // 2. Retired rotated key passes
+        let rcpt_retired =
+            make_context_receipt(&sk_retired, "rcpt_retired", 1_765_000_000_000, None);
+        let res_retired = verify_any_json_with_keyring(
+            &serde_json::to_string(&rcpt_retired).unwrap(),
+            &keyring,
+        );
+        assert_eq!(res_retired.status, VerifyStatus::ProvedForModel, "failures: {:?}", res_retired.failures);
+        assert!(res_retired
+            .checked_claims
+            .contains(&format!("signer_key_id({kid_retired})")));
+        assert!(res_retired
+            .checked_claims
+            .contains(&format!("keyring_key_trusted({kid_retired}:retired)")));
+
+        // 3. Revoked key fails with Counterexample
+        let rcpt_revoked =
+            make_context_receipt(&sk_revoked, "rcpt_revoked", 1_765_100_000_000, None);
+        let res_revoked = verify_any_json_with_keyring(
+            &serde_json::to_string(&rcpt_revoked).unwrap(),
+            &keyring,
+        );
+        assert_eq!(res_revoked.status, VerifyStatus::Counterexample);
+        assert!(res_revoked
+            .failures
+            .iter()
+            .any(|f| f.contains("REVOKED in supplied keyring")));
+
+        // 4. Unknown key fails with Counterexample
+        let rcpt_unknown =
+            make_context_receipt(&sk_unknown, "rcpt_unknown", 1_765_100_000_000, None);
+        let res_unknown = verify_any_json_with_keyring(
+            &serde_json::to_string(&rcpt_unknown).unwrap(),
+            &keyring,
+        );
+        assert_eq!(res_unknown.status, VerifyStatus::Counterexample);
+        assert!(res_unknown
+            .failures
+            .iter()
+            .any(|f| f.contains("not present in supplied trusted keyring")));
+    }
+
+    #[test]
+    fn keyring_verifies_receipt_chain_spanning_key_rotation() {
+        let sk_old = SigningKey::from_bytes(&[0x51u8; 32]);
+        let sk_new = SigningKey::from_bytes(&[0x52u8; 32]);
+        let pk_old = hex::encode(sk_old.verifying_key().to_bytes());
+        let pk_new = hex::encode(sk_new.verifying_key().to_bytes());
+        let kid_old = key_id_for_pubkey_hex(&pk_old).unwrap();
+        let kid_new = key_id_for_pubkey_hex(&pk_new).unwrap();
+
+        let mut keyring = TrustedKeyRing::with_active(pk_new).unwrap();
+        keyring.add_retired(pk_old, Some("rotated".to_string())).unwrap();
+
+        let r1 = make_context_receipt(&sk_old, "rcpt_chain_1", 1_765_100_000_000, None);
+        let r1_hash = receipt_chain_hash(&r1).unwrap();
+        let r2 = make_context_receipt(&sk_new, "rcpt_chain_2", 1_765_200_000_000, Some(r1_hash));
+
+        let chain_json = serde_json::to_string(&vec![r1, r2]).unwrap();
+        let res = verify_any_json_with_keyring(&chain_json, &keyring);
+        assert_eq!(res.status, VerifyStatus::ProvedForModel, "failures: {:?}", res.failures);
+        assert!(res
+            .checked_claims
+            .contains(&format!("keyring_key_trusted({kid_old}:retired)")));
+        assert!(res
+            .checked_claims
+            .contains(&format!("keyring_key_trusted({kid_new}:active)")));
+    }
+
+    #[test]
+    fn keyring_verifies_paired_action_and_context_across_key_rotation() {
+        let sk_retired = SigningKey::from_bytes(&[0x61u8; 32]);
+        let sk_active = SigningKey::from_bytes(&[0x62u8; 32]);
+        let pk_retired = hex::encode(sk_retired.verifying_key().to_bytes());
+        let pk_active = hex::encode(sk_active.verifying_key().to_bytes());
+        let kid_retired = key_id_for_pubkey_hex(&pk_retired).unwrap();
+        let kid_active = key_id_for_pubkey_hex(&pk_active).unwrap();
+
+        let mut keyring = TrustedKeyRing::with_active(pk_active.clone()).unwrap();
+        keyring
+            .add_retired(pk_retired.clone(), Some("pre-rotation".to_string()))
+            .unwrap();
+
+        let ctx = make_context_receipt(&sk_retired, "rcpt_ctx_rot", 1_765_100_000_000, None);
+        let act = make_paired_action_receipt(&sk_active, "rcpt_act_rot", &ctx, 1_765_100_005_000);
+
+        let ctx_json = serde_json::to_string(&ctx).unwrap();
+        let act_json = serde_json::to_string(&act).unwrap();
+
+        let res = verify_action_receipt_with_context_and_keyring(
+            &act_json,
+            Some(&ctx_json),
+            &keyring,
+        );
+        assert_eq!(res.status, VerifyStatus::ProvedForModel, "failures: {:?}", res.failures);
+        assert!(res
+            .checked_claims
+            .contains(&format!("keyring_key_trusted({kid_retired}:retired)")));
+        assert!(res
+            .checked_claims
+            .contains(&format!("keyring_key_trusted({kid_active}:active)")));
+
+        // If the paired context key is revoked, verification must fail.
+        let mut revoked_ring = TrustedKeyRing::with_active(pk_active).unwrap();
+        revoked_ring.add_revoked(pk_retired, None).unwrap();
+        let res_rev = verify_action_receipt_with_context_and_keyring(
+            &act_json,
+            Some(&ctx_json),
+            &revoked_ring,
+        );
+        assert_eq!(res_rev.status, VerifyStatus::Counterexample);
+        assert!(res_rev
+            .failures
+            .iter()
+            .any(|f| f.contains("paired_context_receipt") && f.contains("REVOKED")));
+    }
+
+    #[test]
+    fn keyring_enforces_optional_validity_window() {
+        let sk = SigningKey::from_bytes(&[0x71u8; 32]);
+        let pk = hex::encode(sk.verifying_key().to_bytes());
+        let keyring = TrustedKeyRing {
+            keys: vec![TrustedKeyEntry {
+                kid: None,
+                pubkey_hex: pk,
+                status: KeyStatus::Active,
+                label: Some("windowed".to_string()),
+                not_before_ms: Some(1_000_000),
+                not_after_ms: Some(2_000_000),
+            }],
+        };
+
+        let in_window = make_context_receipt(&sk, "rcpt_ok", 1_500_000, None);
+        let res_ok =
+            verify_any_json_with_keyring(&serde_json::to_string(&in_window).unwrap(), &keyring);
+        assert_eq!(res_ok.status, VerifyStatus::ProvedForModel, "failures: {:?}", res_ok.failures);
+
+        let too_early = make_context_receipt(&sk, "rcpt_early", 999_999, None);
+        let res_early =
+            verify_any_json_with_keyring(&serde_json::to_string(&too_early).unwrap(), &keyring);
+        assert_eq!(res_early.status, VerifyStatus::Counterexample);
+        assert!(res_early
+            .failures
+            .iter()
+            .any(|f| f.contains("not yet valid")));
+
+        let too_late = make_context_receipt(&sk, "rcpt_late", 2_000_001, None);
+        let res_late =
+            verify_any_json_with_keyring(&serde_json::to_string(&too_late).unwrap(), &keyring);
+        assert_eq!(res_late.status, VerifyStatus::Counterexample);
+        assert!(res_late.failures.iter().any(|f| f.contains("expired")));
     }
 }

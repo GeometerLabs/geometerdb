@@ -1,8 +1,10 @@
-// Purpose: Production PostgreSQL Row-Level Security (RLS) store using transaction-local `set_config('memory.tenant_id', $1, true)`.
+// Purpose: Production PostgreSQL Row-Level Security (RLS) store with rustls TLS, bounded async pooling, auto-reconnect, and transaction-local `set_config('memory.tenant_id', $1, true)`.
 // Architectural layer: crates/geometerdb-sql (PostgreSQL RLS persistence backend).
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
 
 use geometerdb_core::bitemporal::{validate_window, BitemporalError, INFINITY_TS};
 use geometerdb_core::incremental_snapshot::{
@@ -12,7 +14,7 @@ use geometerdb_core::incremental_snapshot::{
 use geometerdb_core::receipt::receipt_envelope_hash;
 use geometerdb_core::task::{MergeDisposition, TaskStatus};
 use serde_json::Value;
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, MutexGuard, OwnedSemaphorePermit, Semaphore};
 use tokio_postgres::types::ToSql;
 use tokio_postgres::{Client, Row, Transaction};
 
@@ -23,12 +25,14 @@ use crate::models::{
     merge_disposition_from_str, opt_i64_to_u64, opt_u64_to_i64, plane_from_str,
     prepared_action_matches_intent, sensitivity_from_i64, task_status_as_str, task_status_from_str,
     u64_to_i64, validate_audit_prev_hash, ActionCommitTxOutcome, ActionReconcileTxOutcome,
-    AuditChainEntry, FactQueryFilter, PreparedActionStatus, QuarantineItem, QuarantineKind,
-    QuarantineStatus, ScopedFactQuery, SnapshotState, StoreError, StoredAclGrant,
-    StoredActionCommit, StoredAgentTask, StoredEdge, StoredEntity, StoredEpisode, StoredExperience,
-    StoredFact, StoredPreparedAction, StoredTaskProposal, StoredTaxonomy, SubjectKeyRecord,
-    SubjectKeyStatus, SubjectResidualCounts, TaskMergeItemWrite,
+    AuditChainEntry, FactQueryFilter, PostgresPoolConfig, PostgresPoolStats, PostgresSslMode,
+    PreparedActionStatus, QuarantineItem, QuarantineKind, QuarantineStatus, ScopedFactQuery,
+    SnapshotState, StoreError, StoredAclGrant, StoredActionCommit, StoredAgentTask, StoredEdge,
+    StoredEntity, StoredEpisode, StoredExperience, StoredFact, StoredPreparedAction,
+    StoredTaskProposal, StoredTaxonomy, SubjectKeyRecord, SubjectKeyStatus, SubjectResidualCounts,
+    TaskMergeItemWrite, TenantFreshnessToken,
 };
+use crate::pg_tls::{parse_postgres_url_tls, RustlsMakeTlsConnect};
 use crate::schema::POSTGRES_MIGRATIONS;
 use crate::store::GeometerSqlStore;
 
@@ -99,70 +103,428 @@ pub async fn bind_tenant_local(tx: &Transaction<'_>, tenant_id: &str) -> Result<
     Ok(())
 }
 
-/// Async PostgreSQL store enforcing transaction-local RLS tenant isolation on every operation.
+/// Internal bounded PostgreSQL connection pool state with TLS connector and reconnect counters.
+struct PostgresPoolInner {
+    pg_config: tokio_postgres::Config,
+    tls_connector: Option<RustlsMakeTlsConnect>,
+    ssl_mode: PostgresSslMode,
+    max_connections: usize,
+    connect_timeout: Duration,
+    acquire_timeout: Duration,
+    semaphore: Arc<Semaphore>,
+    idle: parking_lot::Mutex<Vec<Client>>,
+    in_use: AtomicUsize,
+    total_connects: AtomicU64,
+    total_reconnects: AtomicU64,
+}
+
+impl PostgresPoolInner {
+    async fn connect_single_client(&self, is_reconnect: bool) -> Result<Client, StoreError> {
+        let client = if let Some(ref connector) = self.tls_connector {
+            let (client, connection) = tokio::time::timeout(
+                self.connect_timeout,
+                self.pg_config.connect(connector.clone()),
+            )
+            .await
+            .map_err(|_| {
+                StoreError::Pool(format!(
+                    "postgres TLS connection timed out after {}ms",
+                    self.connect_timeout.as_millis()
+                ))
+            })??;
+            tokio::spawn(async move {
+                if let Err(err) = connection.await {
+                    tracing::warn!(error = %err, "postgres TLS connection task terminated");
+                }
+            });
+            client
+        } else {
+            let (client, connection) = tokio::time::timeout(
+                self.connect_timeout,
+                self.pg_config.connect(tokio_postgres::NoTls),
+            )
+            .await
+            .map_err(|_| {
+                StoreError::Pool(format!(
+                    "postgres connection timed out after {}ms",
+                    self.connect_timeout.as_millis()
+                ))
+            })??;
+            tokio::spawn(async move {
+                if let Err(err) = connection.await {
+                    tracing::warn!(error = %err, "postgres connection task terminated");
+                }
+            });
+            client
+        };
+
+        self.total_connects.fetch_add(1, Ordering::AcqRel);
+        if is_reconnect {
+            self.total_reconnects.fetch_add(1, Ordering::AcqRel);
+        }
+        Ok(client)
+    }
+
+    async fn acquire(self: &Arc<Self>) -> Result<PooledConn, StoreError> {
+        let permit = tokio::time::timeout(
+            self.acquire_timeout,
+            Arc::clone(&self.semaphore).acquire_owned(),
+        )
+        .await
+        .map_err(|_| {
+            StoreError::Pool(format!(
+                "timed out after {}ms waiting for a postgres connection (max_connections={})",
+                self.acquire_timeout.as_millis(),
+                self.max_connections
+            ))
+        })?
+        .map_err(|_| StoreError::Pool("postgres connection pool semaphore closed".into()))?;
+
+        let mut discarded_dead = false;
+        let existing = {
+            let mut idle = self.idle.lock();
+            let mut found = None;
+            while let Some(client) = idle.pop() {
+                if !client.is_closed() {
+                    found = Some(client);
+                    break;
+                }
+                discarded_dead = true;
+            }
+            found
+        };
+
+        let client = match existing {
+            Some(c) => c,
+            None => self.connect_single_client(discarded_dead).await?,
+        };
+
+        self.in_use.fetch_add(1, Ordering::AcqRel);
+        Ok(PooledConn {
+            pool: Arc::clone(self),
+            client: Some(client),
+            _permit: permit,
+            discarded: false,
+        })
+    }
+
+    async fn acquire_fresh_reconnect(self: &Arc<Self>) -> Result<PooledConn, StoreError> {
+        let permit = tokio::time::timeout(
+            self.acquire_timeout,
+            Arc::clone(&self.semaphore).acquire_owned(),
+        )
+        .await
+        .map_err(|_| {
+            StoreError::Pool(format!(
+                "timed out after {}ms waiting for a postgres reconnect slot (max_connections={})",
+                self.acquire_timeout.as_millis(),
+                self.max_connections
+            ))
+        })?
+        .map_err(|_| StoreError::Pool("postgres connection pool semaphore closed".into()))?;
+
+        let client = self.connect_single_client(true).await?;
+        self.in_use.fetch_add(1, Ordering::AcqRel);
+        Ok(PooledConn {
+            pool: Arc::clone(self),
+            client: Some(client),
+            _permit: permit,
+            discarded: false,
+        })
+    }
+
+    fn stats(&self) -> PostgresPoolStats {
+        PostgresPoolStats {
+            max_connections: self.max_connections,
+            idle_connections: self.idle.lock().len(),
+            in_use_connections: self.in_use.load(Ordering::Acquire),
+            total_connects: self.total_connects.load(Ordering::Acquire),
+            total_reconnects: self.total_reconnects.load(Ordering::Acquire),
+            ssl_mode: self.ssl_mode.as_str().to_string(),
+        }
+    }
+}
+
+/// RAII guard for a checked-out pooled PostgreSQL client. Returns live clients synchronously on drop.
+struct PooledConn {
+    pool: Arc<PostgresPoolInner>,
+    client: Option<Client>,
+    _permit: OwnedSemaphorePermit,
+    discarded: bool,
+}
+
+impl PooledConn {
+    fn client(&self) -> &Client {
+        self.client
+            .as_ref()
+            .expect("PooledConn client alive until drop")
+    }
+
+    fn client_mut(&mut self) -> &mut Client {
+        self.client
+            .as_mut()
+            .expect("PooledConn client alive until drop")
+    }
+}
+
+impl Drop for PooledConn {
+    fn drop(&mut self) {
+        if let Some(client) = self.client.take() {
+            if !self.discarded && !client.is_closed() {
+                self.pool.idle.lock().push(client);
+            }
+        }
+        self.pool.in_use.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+enum PoolBackend {
+    Pooled(Arc<PostgresPoolInner>),
+    SingleClient(Arc<Mutex<Client>>),
+}
+
+enum AcquiredConn<'a> {
+    Pooled(PooledConn),
+    Single(MutexGuard<'a, Client>),
+}
+
+impl<'a> AcquiredConn<'a> {
+    fn client(&self) -> &Client {
+        match self {
+            Self::Pooled(conn) => conn.client(),
+            Self::Single(guard) => guard,
+        }
+    }
+
+    fn client_mut(&mut self) -> &mut Client {
+        match self {
+            Self::Pooled(conn) => conn.client_mut(),
+            Self::Single(guard) => guard,
+        }
+    }
+
+    fn discard(&mut self) {
+        if let Self::Pooled(conn) = self {
+            conn.discarded = true;
+        }
+    }
+}
+
+/// Open a PostgreSQL transaction on a pooled (or single) connection, retrying once with a fresh
+/// connection if `BEGIN` fails because the idle connection was closed by the server.
+macro_rules! with_pg_tx {
+    ($self:expr, |$tx:ident| $body:block) => {{
+        let mut __conn = $self.acquire().await?;
+        let mut __attempt = 0u8;
+        loop {
+            match __conn.client_mut().transaction().await {
+                Ok($tx) => break $body,
+                Err(__err) if __attempt == 0 && __err.is_closed() && $self.is_pooled() => {}
+                Err(__err) => return Err(StoreError::Postgres(__err)),
+            };
+            __attempt = 1;
+            __conn.discard();
+            drop(__conn);
+            __conn = $self.acquire_fresh_reconnect().await?;
+        }
+    }};
+}
+
+/// Async PostgreSQL store enforcing transaction-local RLS tenant isolation on every operation,
+/// with pure-Rust rustls TLS and bounded async connection pooling.
 #[derive(Clone)]
 pub struct PostgresStore {
-    client: Arc<Mutex<Client>>,
+    backend: PoolBackend,
+}
+
+impl Clone for PoolBackend {
+    fn clone(&self) -> Self {
+        match self {
+            Self::Pooled(p) => Self::Pooled(Arc::clone(p)),
+            Self::SingleClient(c) => Self::SingleClient(Arc::clone(c)),
+        }
+    }
 }
 
 impl std::fmt::Debug for PostgresStore {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("PostgresStore").finish_non_exhaustive()
+        f.debug_struct("PostgresStore")
+            .field("pool_stats", &self.pool_stats())
+            .finish()
     }
 }
 
 impl PostgresStore {
+    /// Connect to PostgreSQL with default bounded pooling and TLS configuration.
+    pub async fn connect(url: &str) -> Result<Self, StoreError> {
+        Self::connect_with_config(url, PostgresPoolConfig::default()).await
+    }
+
+    /// Connect to PostgreSQL with explicit pool and TLS configuration, eagerly validating
+    /// one initial connection before returning.
+    pub async fn connect_with_config(
+        url: &str,
+        config: PostgresPoolConfig,
+    ) -> Result<Self, StoreError> {
+        let parsed_tls =
+            parse_postgres_url_tls(url, config.ssl_mode, config.ca_cert_path.as_deref())?;
+        let mut pg_config: tokio_postgres::Config = parsed_tls.sanitized_url.parse()?;
+        let connect_timeout = Duration::from_millis(config.connect_timeout_ms.max(1));
+        let acquire_timeout = Duration::from_millis(config.acquire_timeout_ms.max(1));
+        pg_config.connect_timeout(connect_timeout);
+        pg_config.ssl_mode(match parsed_tls.ssl_mode {
+            PostgresSslMode::Disable => tokio_postgres::config::SslMode::Disable,
+            PostgresSslMode::Prefer => tokio_postgres::config::SslMode::Prefer,
+            PostgresSslMode::Require
+            | PostgresSslMode::VerifyCa
+            | PostgresSslMode::VerifyFull => tokio_postgres::config::SslMode::Require,
+        });
+
+        let tls_connector = RustlsMakeTlsConnect::from_ssl_mode(
+            parsed_tls.ssl_mode,
+            parsed_tls.ca_cert_path.as_deref(),
+        )?;
+        let max_connections = config.max_connections.clamp(1, 128);
+
+        let pool = Arc::new(PostgresPoolInner {
+            pg_config,
+            tls_connector,
+            ssl_mode: parsed_tls.ssl_mode,
+            max_connections,
+            connect_timeout,
+            acquire_timeout,
+            semaphore: Arc::new(Semaphore::new(max_connections)),
+            idle: parking_lot::Mutex::new(Vec::with_capacity(max_connections)),
+            in_use: AtomicUsize::new(0),
+            total_connects: AtomicU64::new(0),
+            total_reconnects: AtomicU64::new(0),
+        });
+
+        let initial_client = pool.connect_single_client(false).await?;
+        pool.idle.lock().push(initial_client);
+
+        Ok(Self {
+            backend: PoolBackend::Pooled(pool),
+        })
+    }
+
     /// Wrap a connected `tokio_postgres::Client` (connected as non-owner role `memory_app`).
     pub fn new(client: Client) -> Self {
         Self {
-            client: Arc::new(Mutex::new(client)),
+            backend: PoolBackend::SingleClient(Arc::new(Mutex::new(client))),
         }
     }
 
     /// Wrap an existing shared mutex-guarded `tokio_postgres::Client`.
     pub fn from_shared(client: Arc<Mutex<Client>>) -> Self {
-        Self { client }
+        Self {
+            backend: PoolBackend::SingleClient(client),
+        }
+    }
+
+    /// Return live connection pool statistics (or single-client stats when wrapped externally).
+    pub fn pool_stats(&self) -> PostgresPoolStats {
+        match &self.backend {
+            PoolBackend::Pooled(pool) => pool.stats(),
+            PoolBackend::SingleClient(_) => PostgresPoolStats {
+                max_connections: 1,
+                idle_connections: 0,
+                in_use_connections: 1,
+                total_connects: 1,
+                total_reconnects: 0,
+                ssl_mode: "external".to_string(),
+            },
+        }
+    }
+
+    fn is_pooled(&self) -> bool {
+        matches!(self.backend, PoolBackend::Pooled(_))
+    }
+
+    async fn acquire(&self) -> Result<AcquiredConn<'_>, StoreError> {
+        match &self.backend {
+            PoolBackend::Pooled(pool) => Ok(AcquiredConn::Pooled(pool.acquire().await?)),
+            PoolBackend::SingleClient(client) => Ok(AcquiredConn::Single(client.lock().await)),
+        }
+    }
+
+    async fn acquire_fresh_reconnect(&self) -> Result<AcquiredConn<'_>, StoreError> {
+        match &self.backend {
+            PoolBackend::Pooled(pool) => {
+                Ok(AcquiredConn::Pooled(pool.acquire_fresh_reconnect().await?))
+            }
+            PoolBackend::SingleClient(client) => Ok(AcquiredConn::Single(client.lock().await)),
+        }
     }
 
     /// Apply the idempotent PostgreSQL schema and `FORCE ROW LEVEL SECURITY` migration.
     pub async fn apply_migrations(&self) -> Result<(), StoreError> {
-        let client = self.client.lock().await;
-        apply_postgres_migrations(&client).await
+        let conn = self.acquire().await?;
+        apply_postgres_migrations(conn.client()).await
     }
 
     /// Return `true` if the core GeometerDB tables (including `prepared_actions`) are already present.
     pub async fn schema_is_initialized(&self) -> Result<bool, StoreError> {
-        let client = self.client.lock().await;
-        let row = client
-            .query_one(
-                "SELECT to_regclass('public.prepared_actions') IS NOT NULL",
-                &[],
-            )
-            .await?;
-        Ok(row.get(0))
+        let mut conn = self.acquire().await?;
+        let mut attempt = 0u8;
+        loop {
+            let res = conn
+                .client()
+                .query_one(
+                    "SELECT to_regclass('public.prepared_actions') IS NOT NULL",
+                    &[],
+                )
+                .await;
+            match res {
+                Ok(row) => return Ok(row.get(0)),
+                Err(err) if attempt == 0 && err.is_closed() && self.is_pooled() => {
+                    attempt = 1;
+                    conn.discard();
+                    drop(conn);
+                    conn = self.acquire_fresh_reconnect().await?;
+                }
+                Err(err) => return Err(StoreError::Postgres(err)),
+            }
+        }
     }
 
     /// Return the highest applied schema version recorded in `schema_migrations`, or `0`
     /// if `schema_migrations` does not exist yet.
     pub async fn current_schema_version(&self) -> Result<i32, StoreError> {
-        let client = self.client.lock().await;
-        let exists_row = client
-            .query_one(
-                "SELECT to_regclass('public.schema_migrations') IS NOT NULL",
-                &[],
-            )
-            .await?;
-        let exists: bool = exists_row.get(0);
-        if !exists {
-            return Ok(0);
+        let mut conn = self.acquire().await?;
+        let mut attempt = 0u8;
+        loop {
+            let exists_res = conn
+                .client()
+                .query_one(
+                    "SELECT to_regclass('public.schema_migrations') IS NOT NULL",
+                    &[],
+                )
+                .await;
+            let exists_row = match exists_res {
+                Ok(row) => row,
+                Err(err) if attempt == 0 && err.is_closed() && self.is_pooled() => {
+                    attempt = 1;
+                    conn.discard();
+                    drop(conn);
+                    conn = self.acquire_fresh_reconnect().await?;
+                    continue;
+                }
+                Err(err) => return Err(StoreError::Postgres(err)),
+            };
+            let exists: bool = exists_row.get(0);
+            if !exists {
+                return Ok(0);
+            }
+            let ver_row = conn
+                .client()
+                .query_one(
+                    "SELECT COALESCE(MAX(version), 0) FROM schema_migrations",
+                    &[],
+                )
+                .await?;
+            return Ok(ver_row.get(0));
         }
-        let ver_row = client
-            .query_one(
-                "SELECT COALESCE(MAX(version), 0) FROM schema_migrations",
-                &[],
-            )
-            .await?;
-        Ok(ver_row.get(0))
     }
 
     // -----------------------------------------------------------------------
@@ -170,63 +532,63 @@ impl PostgresStore {
     // -----------------------------------------------------------------------
 
     pub async fn save_taxonomy(&self, record: &StoredTaxonomy) -> Result<(), StoreError> {
-        let mut client = self.client.lock().await;
-        let tx = client.transaction().await?;
-        bind_tenant_local(&tx, &record.tenant_id).await?;
-        let node_count = i64::try_from(record.node_count)
-            .map_err(|_| StoreError::InvalidData("node_count exceeds i64::MAX".into()))?;
-        tx.execute(
-            "INSERT INTO taxonomies (tenant_id, taxonomy_snapshot_id, skeleton_json, node_count, created_at)
-             VALUES ($1, $2, $3, $4, $5)
-             ON CONFLICT (tenant_id, taxonomy_snapshot_id) DO NOTHING",
-            &[
-                &record.tenant_id,
-                &record.taxonomy_snapshot_id,
-                &record.skeleton_json,
-                &node_count,
-                &record.created_at,
-            ],
-        )
-        .await?;
-        apply_pg_snapshot_delta(&tx, &record.tenant_id, &[], &[], record.created_at).await?;
-        tx.commit().await?;
-        Ok(())
+        with_pg_tx!(self, |tx| {
+            bind_tenant_local(&tx, &record.tenant_id).await?;
+            let node_count = i64::try_from(record.node_count)
+                .map_err(|_| StoreError::InvalidData("node_count exceeds i64::MAX".into()))?;
+            tx.execute(
+                "INSERT INTO taxonomies (tenant_id, taxonomy_snapshot_id, skeleton_json, node_count, created_at)
+                 VALUES ($1, $2, $3, $4, $5)
+                 ON CONFLICT (tenant_id, taxonomy_snapshot_id) DO NOTHING",
+                &[
+                    &record.tenant_id,
+                    &record.taxonomy_snapshot_id,
+                    &record.skeleton_json,
+                    &node_count,
+                    &record.created_at,
+                ],
+            )
+            .await?;
+            apply_pg_snapshot_delta(&tx, &record.tenant_id, &[], &[], record.created_at).await?;
+            tx.commit().await?;
+            Ok(())
+        })
     }
 
     pub async fn get_latest_taxonomy(
         &self,
         tenant_id: &str,
     ) -> Result<Option<StoredTaxonomy>, StoreError> {
-        let mut client = self.client.lock().await;
-        let tx = client.transaction().await?;
-        bind_tenant_local(&tx, tenant_id).await?;
-        let row_opt = tx
-            .query_opt(
-                "SELECT tenant_id, taxonomy_snapshot_id, skeleton_json, node_count, created_at
-                 FROM taxonomies
-                 WHERE tenant_id = $1
-                 ORDER BY created_at DESC, taxonomy_snapshot_id DESC
-                 LIMIT 1",
-                &[&tenant_id],
-            )
-            .await?;
-        tx.commit().await?;
-        match row_opt {
-            None => Ok(None),
-            Some(row) => {
-                let node_count_i64: i64 = row.get(3);
-                let node_count = usize::try_from(node_count_i64).map_err(|_| {
-                    StoreError::InvalidData(format!("negative node_count: {node_count_i64}"))
-                })?;
-                Ok(Some(StoredTaxonomy {
-                    tenant_id: row.get(0),
-                    taxonomy_snapshot_id: row.get(1),
-                    skeleton_json: row.get(2),
-                    node_count,
-                    created_at: row.get(4),
-                }))
+        with_pg_tx!(self, |tx| {
+            bind_tenant_local(&tx, tenant_id).await?;
+            let row_opt = tx
+                .query_opt(
+                    "SELECT tenant_id, taxonomy_snapshot_id, skeleton_json, node_count, created_at
+                     FROM taxonomies
+                     WHERE tenant_id = $1
+                     ORDER BY created_at DESC, taxonomy_snapshot_id DESC
+                     LIMIT 1",
+                    &[&tenant_id],
+                )
+                .await?;
+            tx.commit().await?;
+            match row_opt {
+                None => Ok(None),
+                Some(row) => {
+                    let node_count_i64: i64 = row.get(3);
+                    let node_count = usize::try_from(node_count_i64).map_err(|_| {
+                        StoreError::InvalidData(format!("negative node_count: {node_count_i64}"))
+                    })?;
+                    Ok(Some(StoredTaxonomy {
+                        tenant_id: row.get(0),
+                        taxonomy_snapshot_id: row.get(1),
+                        skeleton_json: row.get(2),
+                        node_count,
+                        created_at: row.get(4),
+                    }))
+                }
             }
-        }
+        })
     }
 
     // -----------------------------------------------------------------------
@@ -234,61 +596,61 @@ impl PostgresStore {
     // -----------------------------------------------------------------------
 
     pub async fn upsert_acl_grant(&self, grant: &StoredAclGrant) -> Result<(), StoreError> {
-        let mut client = self.client.lock().await;
-        let tx = client.transaction().await?;
-        bind_tenant_local(&tx, &grant.tenant_id).await?;
-        let effect = effect_as_str(grant.effect);
-        let max_sens = i32::from(grant.max_sensitivity.rank());
-        let operations_json = serde_json::to_string(&grant.operations)?;
-        let roles_json = serde_json::to_string(&grant.roles)?;
-        let allowed_planes_json = serde_json::to_string(&grant.allowed_planes)?;
-        let allowed_blocks_json = serde_json::to_string(&grant.allowed_blocks)?;
+        with_pg_tx!(self, |tx| {
+            bind_tenant_local(&tx, &grant.tenant_id).await?;
+            let effect = effect_as_str(grant.effect);
+            let max_sens = i32::from(grant.max_sensitivity.rank());
+            let operations_json = serde_json::to_string(&grant.operations)?;
+            let roles_json = serde_json::to_string(&grant.roles)?;
+            let allowed_planes_json = serde_json::to_string(&grant.allowed_planes)?;
+            let allowed_blocks_json = serde_json::to_string(&grant.allowed_blocks)?;
 
-        tx.execute(
-            "INSERT INTO acl_grants (
-                tenant_id, rule_id, principal_id, branch_prefix_hex, branch_label,
-                effect, max_sensitivity, operations_json, roles_json,
-                allowed_planes_json, allowed_blocks_json, subject_scope,
-                revoked_at, created_at
-             ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)
-             ON CONFLICT (tenant_id, rule_id) DO UPDATE SET
-                principal_id = EXCLUDED.principal_id,
-                branch_prefix_hex = EXCLUDED.branch_prefix_hex,
-                branch_label = EXCLUDED.branch_label,
-                effect = EXCLUDED.effect,
-                max_sensitivity = EXCLUDED.max_sensitivity,
-                operations_json = EXCLUDED.operations_json,
-                roles_json = EXCLUDED.roles_json,
-                allowed_planes_json = EXCLUDED.allowed_planes_json,
-                allowed_blocks_json = EXCLUDED.allowed_blocks_json,
-                subject_scope = EXCLUDED.subject_scope,
-                revoked_at = EXCLUDED.revoked_at",
-            &[
+            tx.execute(
+                "INSERT INTO acl_grants (
+                    tenant_id, rule_id, principal_id, branch_prefix_hex, branch_label,
+                    effect, max_sensitivity, operations_json, roles_json,
+                    allowed_planes_json, allowed_blocks_json, subject_scope,
+                    revoked_at, created_at
+                 ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)
+                 ON CONFLICT (tenant_id, rule_id) DO UPDATE SET
+                    principal_id = EXCLUDED.principal_id,
+                    branch_prefix_hex = EXCLUDED.branch_prefix_hex,
+                    branch_label = EXCLUDED.branch_label,
+                    effect = EXCLUDED.effect,
+                    max_sensitivity = EXCLUDED.max_sensitivity,
+                    operations_json = EXCLUDED.operations_json,
+                    roles_json = EXCLUDED.roles_json,
+                    allowed_planes_json = EXCLUDED.allowed_planes_json,
+                    allowed_blocks_json = EXCLUDED.allowed_blocks_json,
+                    subject_scope = EXCLUDED.subject_scope,
+                    revoked_at = EXCLUDED.revoked_at",
+                &[
+                    &grant.tenant_id,
+                    &grant.rule_id,
+                    &grant.principal_id,
+                    &grant.branch_prefix_hex,
+                    &grant.branch_label,
+                    &effect,
+                    &max_sens,
+                    &operations_json,
+                    &roles_json,
+                    &allowed_planes_json,
+                    &allowed_blocks_json,
+                    &grant.subject_scope,
+                    &grant.revoked_at,
+                    &grant.created_at,
+                ],
+            )
+            .await?;
+            bump_pg_acl_revision(
+                &tx,
                 &grant.tenant_id,
-                &grant.rule_id,
-                &grant.principal_id,
-                &grant.branch_prefix_hex,
-                &grant.branch_label,
-                &effect,
-                &max_sens,
-                &operations_json,
-                &roles_json,
-                &allowed_planes_json,
-                &allowed_blocks_json,
-                &grant.subject_scope,
-                &grant.revoked_at,
-                &grant.created_at,
-            ],
-        )
-        .await?;
-        bump_pg_acl_revision(
-            &tx,
-            &grant.tenant_id,
-            grant.revoked_at.unwrap_or(grant.created_at),
-        )
-        .await?;
-        tx.commit().await?;
-        Ok(())
+                grant.revoked_at.unwrap_or(grant.created_at),
+            )
+            .await?;
+            tx.commit().await?;
+            Ok(())
+        })
     }
 
     pub async fn revoke_acl_grant(
@@ -297,22 +659,22 @@ impl PostgresStore {
         rule_id: &str,
         revoked_at: i64,
     ) -> Result<bool, StoreError> {
-        let mut client = self.client.lock().await;
-        let tx = client.transaction().await?;
-        bind_tenant_local(&tx, tenant_id).await?;
-        let changed = tx
-            .execute(
-                "UPDATE acl_grants
-                 SET revoked_at = $1
-                 WHERE tenant_id = $2 AND rule_id = $3 AND revoked_at IS NULL",
-                &[&revoked_at, &tenant_id, &rule_id],
-            )
-            .await?;
-        if changed > 0 {
-            bump_pg_acl_revision(&tx, tenant_id, revoked_at).await?;
-        }
-        tx.commit().await?;
-        Ok(changed > 0)
+        with_pg_tx!(self, |tx| {
+            bind_tenant_local(&tx, tenant_id).await?;
+            let changed = tx
+                .execute(
+                    "UPDATE acl_grants
+                     SET revoked_at = $1
+                     WHERE tenant_id = $2 AND rule_id = $3 AND revoked_at IS NULL",
+                    &[&revoked_at, &tenant_id, &rule_id],
+                )
+                .await?;
+            if changed > 0 {
+                bump_pg_acl_revision(&tx, tenant_id, revoked_at).await?;
+            }
+            tx.commit().await?;
+            Ok(changed > 0)
+        })
     }
 
     pub async fn list_acl_grants(
@@ -321,32 +683,36 @@ impl PostgresStore {
         principal_id: Option<&str>,
         include_revoked: bool,
     ) -> Result<Vec<StoredAclGrant>, StoreError> {
-        let mut client = self.client.lock().await;
-        let tx = client.transaction().await?;
-        bind_tenant_local(&tx, tenant_id).await?;
+        with_pg_tx!(self, |tx| {
+            bind_tenant_local(&tx, tenant_id).await?;
 
-        let mut sql = String::from(
-            "SELECT tenant_id, rule_id, principal_id, branch_prefix_hex, branch_label,
-                    effect, max_sensitivity, operations_json, roles_json,
-                    allowed_planes_json, allowed_blocks_json, subject_scope,
-                    revoked_at, created_at
-             FROM acl_grants
-             WHERE tenant_id = $1",
-        );
-        let mut params: Vec<Box<dyn ToSql + Sync + Send>> = vec![Box::new(tenant_id.to_string())];
-        if let Some(pid) = principal_id {
-            params.push(Box::new(pid.to_string()));
-            sql.push_str(&format!(" AND principal_id = ${}", params.len()));
-        }
-        if !include_revoked {
-            sql.push_str(" AND revoked_at IS NULL");
-        }
-        sql.push_str(" ORDER BY created_at ASC, rule_id ASC");
+            let mut sql = String::from(
+                "SELECT tenant_id, rule_id, principal_id, branch_prefix_hex, branch_label,
+                        effect, max_sensitivity, operations_json, roles_json,
+                        allowed_planes_json, allowed_blocks_json, subject_scope,
+                        revoked_at, created_at
+                 FROM acl_grants
+                 WHERE tenant_id = $1",
+            );
+            let mut params: Vec<Box<dyn ToSql + Sync + Send>> =
+                vec![Box::new(tenant_id.to_string())];
+            if let Some(pid) = principal_id {
+                params.push(Box::new(pid.to_string()));
+                sql.push_str(&format!(" AND principal_id = ${}", params.len()));
+            }
+            if !include_revoked {
+                sql.push_str(" AND revoked_at IS NULL");
+            }
+            sql.push_str(" ORDER BY created_at ASC, rule_id ASC");
 
-        let refs: Vec<&(dyn ToSql + Sync)> = params.iter().map(|b| b.as_ref() as &(dyn ToSql + Sync)).collect();
-        let rows = tx.query(&sql, &refs).await?;
-        tx.commit().await?;
-        rows.iter().map(decode_pg_acl_grant).collect()
+            let refs: Vec<&(dyn ToSql + Sync)> = params
+                .iter()
+                .map(|b| b.as_ref() as &(dyn ToSql + Sync))
+                .collect();
+            let rows = tx.query(&sql, &refs).await?;
+            tx.commit().await?;
+            rows.iter().map(decode_pg_acl_grant).collect()
+        })
     }
 
     // -----------------------------------------------------------------------
@@ -354,35 +720,35 @@ impl PostgresStore {
     // -----------------------------------------------------------------------
 
     pub async fn upsert_entity(&self, entity: &StoredEntity) -> Result<(), StoreError> {
-        let mut client = self.client.lock().await;
-        let tx = client.transaction().await?;
-        bind_tenant_local(&tx, &entity.tenant_id).await?;
-        let aliases_json = serde_json::to_string(&entity.aliases)?;
-        tx.execute(
-            "INSERT INTO entities (
-                tenant_id, entity_id, canonical_name, aliases_json,
-                taxonomy_node_uuid, branch_prefix_hex, entity_kind, created_at
-             ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
-             ON CONFLICT (tenant_id, entity_id) DO UPDATE SET
-                canonical_name = EXCLUDED.canonical_name,
-                aliases_json = EXCLUDED.aliases_json,
-                taxonomy_node_uuid = EXCLUDED.taxonomy_node_uuid,
-                branch_prefix_hex = EXCLUDED.branch_prefix_hex,
-                entity_kind = EXCLUDED.entity_kind",
-            &[
-                &entity.tenant_id,
-                &entity.entity_id,
-                &entity.canonical_name,
-                &aliases_json,
-                &entity.taxonomy_node_uuid,
-                &entity.branch_prefix_hex,
-                &entity.entity_kind,
-                &entity.created_at,
-            ],
-        )
-        .await?;
-        tx.commit().await?;
-        Ok(())
+        with_pg_tx!(self, |tx| {
+            bind_tenant_local(&tx, &entity.tenant_id).await?;
+            let aliases_json = serde_json::to_string(&entity.aliases)?;
+            tx.execute(
+                "INSERT INTO entities (
+                    tenant_id, entity_id, canonical_name, aliases_json,
+                    taxonomy_node_uuid, branch_prefix_hex, entity_kind, created_at
+                 ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+                 ON CONFLICT (tenant_id, entity_id) DO UPDATE SET
+                    canonical_name = EXCLUDED.canonical_name,
+                    aliases_json = EXCLUDED.aliases_json,
+                    taxonomy_node_uuid = EXCLUDED.taxonomy_node_uuid,
+                    branch_prefix_hex = EXCLUDED.branch_prefix_hex,
+                    entity_kind = EXCLUDED.entity_kind",
+                &[
+                    &entity.tenant_id,
+                    &entity.entity_id,
+                    &entity.canonical_name,
+                    &aliases_json,
+                    &entity.taxonomy_node_uuid,
+                    &entity.branch_prefix_hex,
+                    &entity.entity_kind,
+                    &entity.created_at,
+                ],
+            )
+            .await?;
+            tx.commit().await?;
+            Ok(())
+        })
     }
 
     pub async fn get_entity(
@@ -390,38 +756,38 @@ impl PostgresStore {
         tenant_id: &str,
         entity_id: &str,
     ) -> Result<Option<StoredEntity>, StoreError> {
-        let mut client = self.client.lock().await;
-        let tx = client.transaction().await?;
-        bind_tenant_local(&tx, tenant_id).await?;
-        let row_opt = tx
-            .query_opt(
-                "SELECT tenant_id, entity_id, canonical_name, aliases_json,
-                        taxonomy_node_uuid, branch_prefix_hex, entity_kind, created_at
-                 FROM entities
-                 WHERE tenant_id = $1 AND entity_id = $2",
-                &[&tenant_id, &entity_id],
-            )
-            .await?;
-        tx.commit().await?;
-        row_opt.as_ref().map(decode_pg_entity).transpose()
+        with_pg_tx!(self, |tx| {
+            bind_tenant_local(&tx, tenant_id).await?;
+            let row_opt = tx
+                .query_opt(
+                    "SELECT tenant_id, entity_id, canonical_name, aliases_json,
+                            taxonomy_node_uuid, branch_prefix_hex, entity_kind, created_at
+                     FROM entities
+                     WHERE tenant_id = $1 AND entity_id = $2",
+                    &[&tenant_id, &entity_id],
+                )
+                .await?;
+            tx.commit().await?;
+            row_opt.as_ref().map(decode_pg_entity).transpose()
+        })
     }
 
     pub async fn list_entities(&self, tenant_id: &str) -> Result<Vec<StoredEntity>, StoreError> {
-        let mut client = self.client.lock().await;
-        let tx = client.transaction().await?;
-        bind_tenant_local(&tx, tenant_id).await?;
-        let rows = tx
-            .query(
-                "SELECT tenant_id, entity_id, canonical_name, aliases_json,
-                        taxonomy_node_uuid, branch_prefix_hex, entity_kind, created_at
-                 FROM entities
-                 WHERE tenant_id = $1
-                 ORDER BY entity_id ASC",
-                &[&tenant_id],
-            )
-            .await?;
-        tx.commit().await?;
-        rows.iter().map(decode_pg_entity).collect()
+        with_pg_tx!(self, |tx| {
+            bind_tenant_local(&tx, tenant_id).await?;
+            let rows = tx
+                .query(
+                    "SELECT tenant_id, entity_id, canonical_name, aliases_json,
+                            taxonomy_node_uuid, branch_prefix_hex, entity_kind, created_at
+                     FROM entities
+                     WHERE tenant_id = $1
+                     ORDER BY entity_id ASC",
+                    &[&tenant_id],
+                )
+                .await?;
+            tx.commit().await?;
+            rows.iter().map(decode_pg_entity).collect()
+        })
     }
 
     pub async fn find_entity_by_alias(
@@ -454,23 +820,23 @@ impl PostgresStore {
 
     pub async fn insert_fact(&self, fact: &StoredFact) -> Result<(), StoreError> {
         validate_window(&fact.bitemporal_window())?;
-        let mut client = self.client.lock().await;
-        let tx = client.transaction().await?;
-        bind_tenant_local(&tx, &fact.tenant_id).await?;
+        with_pg_tx!(self, |tx| {
+            bind_tenant_local(&tx, &fact.tenant_id).await?;
 
-        insert_pg_fact_tx(&tx, fact, false).await?;
-        if !fact.erased && fact.superseded_at == INFINITY_TS {
-            apply_pg_snapshot_delta(
-                &tx,
-                &fact.tenant_id,
-                &[(&fact.fact_id, &fact.fact_digest)],
-                &[],
-                fact.recorded_at,
-            )
-            .await?;
-        }
-        tx.commit().await?;
-        Ok(())
+            insert_pg_fact_tx(&tx, fact, false).await?;
+            if !fact.erased && fact.superseded_at == INFINITY_TS {
+                apply_pg_snapshot_delta(
+                    &tx,
+                    &fact.tenant_id,
+                    &[(&fact.fact_id, &fact.fact_digest)],
+                    &[],
+                    fact.recorded_at,
+                )
+                .await?;
+            }
+            tx.commit().await?;
+            Ok(())
+        })
     }
 
     pub async fn supersede_fact(
@@ -479,51 +845,51 @@ impl PostgresStore {
         fact_id: &str,
         superseded_at: i64,
     ) -> Result<bool, StoreError> {
-        let mut client = self.client.lock().await;
-        let tx = client.transaction().await?;
-        bind_tenant_local(&tx, tenant_id).await?;
+        with_pg_tx!(self, |tx| {
+            bind_tenant_local(&tx, tenant_id).await?;
 
-        let existing = tx
-            .query_opt(
-                "SELECT recorded_at, superseded_at, erased FROM facts_eavt
-                 WHERE tenant_id = $1 AND fact_id = $2",
-                &[&tenant_id, &fact_id],
-            )
-            .await?;
+            let existing = tx
+                .query_opt(
+                    "SELECT recorded_at, superseded_at, erased FROM facts_eavt
+                     WHERE tenant_id = $1 AND fact_id = $2",
+                    &[&tenant_id, &fact_id],
+                )
+                .await?;
 
-        let Some(row) = existing else {
+            let Some(row) = existing else {
+                tx.commit().await?;
+                return Ok(false);
+            };
+            let recorded_at: i64 = row.get(0);
+            let current_superseded: i64 = row.get(1);
+            let erased: bool = row.get(2);
+            if current_superseded != INFINITY_TS {
+                tx.commit().await?;
+                return Ok(false);
+            }
+            if superseded_at < recorded_at {
+                return Err(StoreError::Bitemporal(
+                    BitemporalError::InvalidTransactionWindow {
+                        recorded_at,
+                        superseded_at,
+                    },
+                ));
+            }
+
+            let changed = tx
+                .execute(
+                    "UPDATE facts_eavt
+                     SET superseded_at = $1
+                     WHERE tenant_id = $2 AND fact_id = $3 AND superseded_at = $4",
+                    &[&superseded_at, &tenant_id, &fact_id, &INFINITY_TS],
+                )
+                .await?;
+            if changed > 0 && !erased {
+                apply_pg_snapshot_delta(&tx, tenant_id, &[], &[fact_id], superseded_at).await?;
+            }
             tx.commit().await?;
-            return Ok(false);
-        };
-        let recorded_at: i64 = row.get(0);
-        let current_superseded: i64 = row.get(1);
-        let erased: bool = row.get(2);
-        if current_superseded != INFINITY_TS {
-            tx.commit().await?;
-            return Ok(false);
-        }
-        if superseded_at < recorded_at {
-            return Err(StoreError::Bitemporal(
-                BitemporalError::InvalidTransactionWindow {
-                    recorded_at,
-                    superseded_at,
-                },
-            ));
-        }
-
-        let changed = tx
-            .execute(
-                "UPDATE facts_eavt
-                 SET superseded_at = $1
-                 WHERE tenant_id = $2 AND fact_id = $3 AND superseded_at = $4",
-                &[&superseded_at, &tenant_id, &fact_id, &INFINITY_TS],
-            )
-            .await?;
-        if changed > 0 && !erased {
-            apply_pg_snapshot_delta(&tx, tenant_id, &[], &[fact_id], superseded_at).await?;
-        }
-        tx.commit().await?;
-        Ok(changed > 0)
+            Ok(changed > 0)
+        })
     }
 
     pub async fn get_active_world_fact(
@@ -533,49 +899,54 @@ impl PostgresStore {
         predicate: &str,
         as_of: i64,
     ) -> Result<Option<StoredFact>, StoreError> {
-        let mut client = self.client.lock().await;
-        let tx = client.transaction().await?;
-        bind_tenant_local(&tx, tenant_id).await?;
+        with_pg_tx!(self, |tx| {
+            bind_tenant_local(&tx, tenant_id).await?;
 
-        let row_opt = tx
-            .query_opt(
-                "SELECT tenant_id, fact_id, plane, entity_id, predicate, value_json, value_cipher,
-                        authority_tier, sensitivity, subject_id, branch_prefix_hex,
-                        episode_id, episode_sha256, span_start, span_end, extractor_id,
-                        confidence, valid_from, valid_to, recorded_at, superseded_at,
-                        fact_digest, erased, search_text
-                 FROM facts_eavt
-                 WHERE tenant_id = $1
-                   AND entity_id = $2
-                   AND predicate = $3
-                   AND plane = 'world'
-                   AND erased = FALSE
-                   AND valid_from <= $4
-                   AND $4 < valid_to
-                   AND superseded_at = $5
-                 ORDER BY authority_tier DESC, recorded_at DESC, fact_id ASC
-                 LIMIT 1",
-                &[&tenant_id, &entity_id, &predicate, &as_of, &INFINITY_TS],
-            )
-            .await?;
-        tx.commit().await?;
-        row_opt.as_ref().map(decode_pg_fact).transpose()
+            let row_opt = tx
+                .query_opt(
+                    "SELECT tenant_id, fact_id, plane, entity_id, predicate, value_json, value_cipher,
+                            authority_tier, sensitivity, subject_id, branch_prefix_hex,
+                            episode_id, episode_sha256, span_start, span_end, extractor_id,
+                            confidence, valid_from, valid_to, recorded_at, superseded_at,
+                            fact_digest, erased, search_text
+                     FROM facts_eavt
+                     WHERE tenant_id = $1
+                       AND entity_id = $2
+                       AND predicate = $3
+                       AND plane = 'world'
+                       AND erased = FALSE
+                       AND valid_from <= $4
+                       AND $4 < valid_to
+                       AND superseded_at = $5
+                     ORDER BY authority_tier DESC, recorded_at DESC, fact_id ASC
+                     LIMIT 1",
+                    &[&tenant_id, &entity_id, &predicate, &as_of, &INFINITY_TS],
+                )
+                .await?;
+            tx.commit().await?;
+            row_opt.as_ref().map(decode_pg_fact).transpose()
+        })
     }
 
     async fn fact_history(&self, tenant_id: &str, limit: u32) -> Result<Vec<StoredFact>, StoreError> {
-        let mut client = self.client.lock().await;
-        let tx = client.transaction().await?;
-        bind_tenant_local(&tx, tenant_id).await?;
-        let rows = tx.query("SELECT tenant_id, fact_id, plane, entity_id, predicate, value_json, value_cipher,
-                    authority_tier, sensitivity, subject_id, branch_prefix_hex,
-                    episode_id, episode_sha256, span_start, span_end, extractor_id,
-                    confidence, valid_from, valid_to, recorded_at, superseded_at,
-                    fact_digest, erased, search_text
-             FROM facts_eavt
-             WHERE tenant_id = $1 AND erased = FALSE
-             ORDER BY recorded_at DESC, fact_id ASC LIMIT $2", &[&tenant_id, &i64::from(limit)]).await?;
-        tx.commit().await?;
-        rows.iter().map(decode_pg_fact).collect()
+        with_pg_tx!(self, |tx| {
+            bind_tenant_local(&tx, tenant_id).await?;
+            let rows = tx
+                .query(
+                    "SELECT tenant_id, fact_id, plane, entity_id, predicate, value_json, value_cipher,
+                            authority_tier, sensitivity, subject_id, branch_prefix_hex,
+                            episode_id, episode_sha256, span_start, span_end, extractor_id,
+                            confidence, valid_from, valid_to, recorded_at, superseded_at,
+                            fact_digest, erased, search_text
+                     FROM facts_eavt
+                     WHERE tenant_id = $1 AND erased = FALSE
+                     ORDER BY recorded_at DESC, fact_id ASC LIMIT $2",
+                    &[&tenant_id, &i64::from(limit)],
+                )
+                .await?;
+            tx.commit().await?;
+            rows.iter().map(decode_pg_fact).collect()
+        })
     }
 
     pub async fn query_facts(
@@ -583,98 +954,103 @@ impl PostgresStore {
         tenant_id: &str,
         filter: &FactQueryFilter,
     ) -> Result<Vec<StoredFact>, StoreError> {
-        let mut client = self.client.lock().await;
-        let tx = client.transaction().await?;
-        bind_tenant_local(&tx, tenant_id).await?;
+        with_pg_tx!(self, |tx| {
+            bind_tenant_local(&tx, tenant_id).await?;
 
-        let mut sql = String::from(
-            "SELECT tenant_id, fact_id, plane, entity_id, predicate, value_json, value_cipher,
-                    authority_tier, sensitivity, subject_id, branch_prefix_hex,
-                    episode_id, episode_sha256, span_start, span_end, extractor_id,
-                    confidence, valid_from, valid_to, recorded_at, superseded_at,
-                    fact_digest, erased, search_text
-             FROM facts_eavt
-             WHERE tenant_id = $1 AND erased = FALSE
-               AND valid_from <= $2 AND $2 < valid_to",
-        );
-        let mut params: Vec<Box<dyn ToSql + Sync + Send>> = vec![
-            Box::new(tenant_id.to_string()),
-            Box::new(filter.as_of),
-        ];
+            let mut sql = String::from(
+                "SELECT tenant_id, fact_id, plane, entity_id, predicate, value_json, value_cipher,
+                        authority_tier, sensitivity, subject_id, branch_prefix_hex,
+                        episode_id, episode_sha256, span_start, span_end, extractor_id,
+                        confidence, valid_from, valid_to, recorded_at, superseded_at,
+                        fact_digest, erased, search_text
+                 FROM facts_eavt
+                 WHERE tenant_id = $1 AND erased = FALSE
+                   AND valid_from <= $2 AND $2 < valid_to",
+            );
+            let mut params: Vec<Box<dyn ToSql + Sync + Send>> = vec![
+                Box::new(tenant_id.to_string()),
+                Box::new(filter.as_of),
+            ];
 
-        match filter.recorded_as_of {
-            None => {
-                params.push(Box::new(INFINITY_TS));
-                sql.push_str(&format!(" AND superseded_at = ${}", params.len()));
+            match filter.recorded_as_of {
+                None => {
+                    params.push(Box::new(INFINITY_TS));
+                    sql.push_str(&format!(" AND superseded_at = ${}", params.len()));
+                }
+                Some(rec_at) => {
+                    params.push(Box::new(rec_at));
+                    let idx = params.len();
+                    sql.push_str(&format!(
+                        " AND recorded_at <= ${idx} AND ${idx} < superseded_at"
+                    ));
+                }
             }
-            Some(rec_at) => {
-                params.push(Box::new(rec_at));
-                let idx = params.len();
-                sql.push_str(&format!(" AND recorded_at <= ${idx} AND ${idx} < superseded_at"));
+
+            if let Some(ref planes) = filter.planes {
+                if planes.is_empty() {
+                    tx.commit().await?;
+                    return Ok(Vec::new());
+                }
+                let mut placeholders = Vec::with_capacity(planes.len());
+                for p in planes {
+                    params.push(Box::new(p.as_str().to_string()));
+                    placeholders.push(format!("${}", params.len()));
+                }
+                sql.push_str(&format!(" AND plane IN ({})", placeholders.join(", ")));
             }
-        }
 
-        if let Some(ref planes) = filter.planes {
-            if planes.is_empty() {
-                tx.commit().await?;
-                return Ok(Vec::new());
+            if let Some(min_auth) = filter.min_authority {
+                params.push(Box::new(i32::from(min_auth.rank())));
+                sql.push_str(&format!(" AND authority_tier >= ${}", params.len()));
             }
-            let mut placeholders = Vec::with_capacity(planes.len());
-            for p in planes {
-                params.push(Box::new(p.as_str().to_string()));
-                placeholders.push(format!("${}", params.len()));
+
+            if let Some(ref entity_id) = filter.entity_id {
+                params.push(Box::new(entity_id.clone()));
+                sql.push_str(&format!(" AND entity_id = ${}", params.len()));
             }
-            sql.push_str(&format!(" AND plane IN ({})", placeholders.join(", ")));
-        }
 
-        if let Some(min_auth) = filter.min_authority {
-            params.push(Box::new(i32::from(min_auth.rank())));
-            sql.push_str(&format!(" AND authority_tier >= ${}", params.len()));
-        }
-
-        if let Some(ref entity_id) = filter.entity_id {
-            params.push(Box::new(entity_id.clone()));
-            sql.push_str(&format!(" AND entity_id = ${}", params.len()));
-        }
-
-        if let Some(ref predicate) = filter.predicate {
-            params.push(Box::new(predicate.clone()));
-            sql.push_str(&format!(" AND predicate = ${}", params.len()));
-        }
-
-        if let Some(ref subject_id) = filter.subject_id {
-            params.push(Box::new(subject_id.clone()));
-            sql.push_str(&format!(" AND subject_id = ${}", params.len()));
-        }
-
-        if let Some(ref prefix_hex) = filter.branch_prefix_hex {
-            if !prefix_hex.is_empty() {
-                let len_i32 = i32::try_from(prefix_hex.len()).map_err(|_| {
-                    StoreError::InvalidData("branch_prefix_hex length exceeds i32::MAX".into())
-                })?;
-                params.push(Box::new(len_i32));
-                let len_idx = params.len();
-                params.push(Box::new(prefix_hex.clone()));
-                let val_idx = params.len();
-                sql.push_str(&format!(
-                    " AND branch_prefix_hex IS NOT NULL AND substr(branch_prefix_hex, 1, ${len_idx}) = ${val_idx}"
-                ));
+            if let Some(ref predicate) = filter.predicate {
+                params.push(Box::new(predicate.clone()));
+                sql.push_str(&format!(" AND predicate = ${}", params.len()));
             }
-        }
 
-        sql.push_str(" ORDER BY authority_tier DESC, recorded_at DESC, fact_id ASC");
+            if let Some(ref subject_id) = filter.subject_id {
+                params.push(Box::new(subject_id.clone()));
+                sql.push_str(&format!(" AND subject_id = ${}", params.len()));
+            }
 
-        if let Some(limit) = filter.limit {
-            let lim_i64 = i64::try_from(limit)
-                .map_err(|_| StoreError::InvalidData("limit exceeds i64::MAX".into()))?;
-            params.push(Box::new(lim_i64));
-            sql.push_str(&format!(" LIMIT ${}", params.len()));
-        }
+            if let Some(ref prefix_hex) = filter.branch_prefix_hex {
+                if !prefix_hex.is_empty() {
+                    let len_i32 = i32::try_from(prefix_hex.len()).map_err(|_| {
+                        StoreError::InvalidData("branch_prefix_hex length exceeds i32::MAX".into())
+                    })?;
+                    params.push(Box::new(len_i32));
+                    let len_idx = params.len();
+                    params.push(Box::new(prefix_hex.clone()));
+                    let val_idx = params.len();
+                    sql.push_str(&format!(
+                        " AND branch_prefix_hex IS NOT NULL AND substr(branch_prefix_hex, 1, ${len_idx}) = ${val_idx}"
+                    ));
+                }
+            }
 
-        let refs: Vec<&(dyn ToSql + Sync)> = params.iter().map(|b| b.as_ref() as &(dyn ToSql + Sync)).collect();
-        let rows = tx.query(&sql, &refs).await?;
-        tx.commit().await?;
-        rows.iter().map(decode_pg_fact).collect()
+            sql.push_str(" ORDER BY authority_tier DESC, recorded_at DESC, fact_id ASC");
+
+            if let Some(limit) = filter.limit {
+                let lim_i64 = i64::try_from(limit)
+                    .map_err(|_| StoreError::InvalidData("limit exceeds i64::MAX".into()))?;
+                params.push(Box::new(lim_i64));
+                sql.push_str(&format!(" LIMIT ${}", params.len()));
+            }
+
+            let refs: Vec<&(dyn ToSql + Sync)> = params
+                .iter()
+                .map(|b| b.as_ref() as &(dyn ToSql + Sync))
+                .collect();
+            let rows = tx.query(&sql, &refs).await?;
+            tx.commit().await?;
+            rows.iter().map(decode_pg_fact).collect()
+        })
     }
 
     // -----------------------------------------------------------------------
@@ -683,46 +1059,46 @@ impl PostgresStore {
 
     pub async fn insert_edge(&self, edge: &StoredEdge) -> Result<(), StoreError> {
         validate_window(&edge.bitemporal_window())?;
-        let mut client = self.client.lock().await;
-        let tx = client.transaction().await?;
-        bind_tenant_local(&tx, &edge.tenant_id).await?;
-        let plane = edge.plane.as_str();
-        let authority = i32::from(edge.authority_tier.rank());
-        let sensitivity = i32::from(edge.sensitivity.rank());
+        with_pg_tx!(self, |tx| {
+            bind_tenant_local(&tx, &edge.tenant_id).await?;
+            let plane = edge.plane.as_str();
+            let authority = i32::from(edge.authority_tier.rank());
+            let sensitivity = i32::from(edge.sensitivity.rank());
 
-        tx.execute(
-            "INSERT INTO associative_edges (
-                tenant_id, edge_id, src_entity_id, dst_entity_id, relation, weight,
-                fact_id, plane, authority_tier, sensitivity, subject_id, branch_prefix_hex,
-                valid_from, valid_to, recorded_at, superseded_at, erased
-             ) VALUES (
-                $1, $2, $3, $4, $5, $6,
-                $7, $8, $9, $10, $11, $12,
-                $13, $14, $15, $16, $17
-             )",
-            &[
-                &edge.tenant_id,
-                &edge.edge_id,
-                &edge.src_entity_id,
-                &edge.dst_entity_id,
-                &edge.relation,
-                &edge.weight,
-                &edge.fact_id,
-                &plane,
-                &authority,
-                &sensitivity,
-                &edge.subject_id,
-                &edge.branch_prefix_hex,
-                &edge.valid_from,
-                &edge.valid_to,
-                &edge.recorded_at,
-                &edge.superseded_at,
-                &edge.erased,
-            ],
-        )
-        .await?;
-        tx.commit().await?;
-        Ok(())
+            tx.execute(
+                "INSERT INTO associative_edges (
+                    tenant_id, edge_id, src_entity_id, dst_entity_id, relation, weight,
+                    fact_id, plane, authority_tier, sensitivity, subject_id, branch_prefix_hex,
+                    valid_from, valid_to, recorded_at, superseded_at, erased
+                 ) VALUES (
+                    $1, $2, $3, $4, $5, $6,
+                    $7, $8, $9, $10, $11, $12,
+                    $13, $14, $15, $16, $17
+                 )",
+                &[
+                    &edge.tenant_id,
+                    &edge.edge_id,
+                    &edge.src_entity_id,
+                    &edge.dst_entity_id,
+                    &edge.relation,
+                    &edge.weight,
+                    &edge.fact_id,
+                    &plane,
+                    &authority,
+                    &sensitivity,
+                    &edge.subject_id,
+                    &edge.branch_prefix_hex,
+                    &edge.valid_from,
+                    &edge.valid_to,
+                    &edge.recorded_at,
+                    &edge.superseded_at,
+                    &edge.erased,
+                ],
+            )
+            .await?;
+            tx.commit().await?;
+            Ok(())
+        })
     }
 
     pub async fn list_edges(
@@ -731,42 +1107,42 @@ impl PostgresStore {
         as_of: i64,
         recorded_as_of: Option<i64>,
     ) -> Result<Vec<StoredEdge>, StoreError> {
-        let mut client = self.client.lock().await;
-        let tx = client.transaction().await?;
-        bind_tenant_local(&tx, tenant_id).await?;
+        with_pg_tx!(self, |tx| {
+            bind_tenant_local(&tx, tenant_id).await?;
 
-        let rows = match recorded_as_of {
-            None => {
-                tx.query(
-                    "SELECT tenant_id, edge_id, src_entity_id, dst_entity_id, relation, weight,
-                            fact_id, plane, authority_tier, sensitivity, subject_id, branch_prefix_hex,
-                            valid_from, valid_to, recorded_at, superseded_at, erased
-                     FROM associative_edges
-                     WHERE tenant_id = $1 AND erased = FALSE
-                       AND valid_from <= $2 AND $2 < valid_to
-                       AND superseded_at = $3
-                     ORDER BY src_entity_id ASC, dst_entity_id ASC, edge_id ASC",
-                    &[&tenant_id, &as_of, &INFINITY_TS],
-                )
-                .await?
-            }
-            Some(rec_at) => {
-                tx.query(
-                    "SELECT tenant_id, edge_id, src_entity_id, dst_entity_id, relation, weight,
-                            fact_id, plane, authority_tier, sensitivity, subject_id, branch_prefix_hex,
-                            valid_from, valid_to, recorded_at, superseded_at, erased
-                     FROM associative_edges
-                     WHERE tenant_id = $1 AND erased = FALSE
-                       AND valid_from <= $2 AND $2 < valid_to
-                       AND recorded_at <= $3 AND $3 < superseded_at
-                     ORDER BY src_entity_id ASC, dst_entity_id ASC, edge_id ASC",
-                    &[&tenant_id, &as_of, &rec_at],
-                )
-                .await?
-            }
-        };
-        tx.commit().await?;
-        rows.iter().map(decode_pg_edge).collect()
+            let rows = match recorded_as_of {
+                None => {
+                    tx.query(
+                        "SELECT tenant_id, edge_id, src_entity_id, dst_entity_id, relation, weight,
+                                fact_id, plane, authority_tier, sensitivity, subject_id, branch_prefix_hex,
+                                valid_from, valid_to, recorded_at, superseded_at, erased
+                         FROM associative_edges
+                         WHERE tenant_id = $1 AND erased = FALSE
+                           AND valid_from <= $2 AND $2 < valid_to
+                           AND superseded_at = $3
+                         ORDER BY src_entity_id ASC, dst_entity_id ASC, edge_id ASC",
+                        &[&tenant_id, &as_of, &INFINITY_TS],
+                    )
+                    .await?
+                }
+                Some(rec_at) => {
+                    tx.query(
+                        "SELECT tenant_id, edge_id, src_entity_id, dst_entity_id, relation, weight,
+                                fact_id, plane, authority_tier, sensitivity, subject_id, branch_prefix_hex,
+                                valid_from, valid_to, recorded_at, superseded_at, erased
+                         FROM associative_edges
+                         WHERE tenant_id = $1 AND erased = FALSE
+                           AND valid_from <= $2 AND $2 < valid_to
+                           AND recorded_at <= $3 AND $3 < superseded_at
+                         ORDER BY src_entity_id ASC, dst_entity_id ASC, edge_id ASC",
+                        &[&tenant_id, &as_of, &rec_at],
+                    )
+                    .await?
+                }
+            };
+            tx.commit().await?;
+            rows.iter().map(decode_pg_edge).collect()
+        })
     }
 
     // -----------------------------------------------------------------------
@@ -774,46 +1150,46 @@ impl PostgresStore {
     // -----------------------------------------------------------------------
 
     pub async fn append_experience(&self, exp: &StoredExperience) -> Result<(), StoreError> {
-        let mut client = self.client.lock().await;
-        let tx = client.transaction().await?;
-        bind_tenant_local(&tx, &exp.tenant_id).await?;
-        let sensitivity = i32::from(exp.sensitivity.rank());
-        let details_str = exp
-            .details_json
-            .as_ref()
-            .map(serde_json::to_string)
-            .transpose()?;
+        with_pg_tx!(self, |tx| {
+            bind_tenant_local(&tx, &exp.tenant_id).await?;
+            let sensitivity = i32::from(exp.sensitivity.rank());
+            let details_str = exp
+                .details_json
+                .as_ref()
+                .map(serde_json::to_string)
+                .transpose()?;
 
-        tx.execute(
-            "INSERT INTO experience_log (
-                tenant_id, experience_id, agent_id, session_id, action, outcome,
-                guard_code, receipt_digest, subject_id, branch_prefix_hex,
-                sensitivity, details_json, recorded_at, erased
-             ) VALUES (
-                $1, $2, $3, $4, $5, $6,
-                $7, $8, $9, $10,
-                $11, $12, $13, $14
-             )",
-            &[
-                &exp.tenant_id,
-                &exp.experience_id,
-                &exp.agent_id,
-                &exp.session_id,
-                &exp.action,
-                &exp.outcome,
-                &exp.guard_code,
-                &exp.receipt_digest,
-                &exp.subject_id,
-                &exp.branch_prefix_hex,
-                &sensitivity,
-                &details_str,
-                &exp.recorded_at,
-                &exp.erased,
-            ],
-        )
-        .await?;
-        tx.commit().await?;
-        Ok(())
+            tx.execute(
+                "INSERT INTO experience_log (
+                    tenant_id, experience_id, agent_id, session_id, action, outcome,
+                    guard_code, receipt_digest, subject_id, branch_prefix_hex,
+                    sensitivity, details_json, recorded_at, erased
+                 ) VALUES (
+                    $1, $2, $3, $4, $5, $6,
+                    $7, $8, $9, $10,
+                    $11, $12, $13, $14
+                 )",
+                &[
+                    &exp.tenant_id,
+                    &exp.experience_id,
+                    &exp.agent_id,
+                    &exp.session_id,
+                    &exp.action,
+                    &exp.outcome,
+                    &exp.guard_code,
+                    &exp.receipt_digest,
+                    &exp.subject_id,
+                    &exp.branch_prefix_hex,
+                    &sensitivity,
+                    &details_str,
+                    &exp.recorded_at,
+                    &exp.erased,
+                ],
+            )
+            .await?;
+            tx.commit().await?;
+            Ok(())
+        })
     }
 
     pub async fn list_experience(
@@ -822,43 +1198,43 @@ impl PostgresStore {
         session_or_agent: Option<&str>,
         limit: usize,
     ) -> Result<Vec<StoredExperience>, StoreError> {
-        let mut client = self.client.lock().await;
-        let tx = client.transaction().await?;
-        bind_tenant_local(&tx, tenant_id).await?;
-        let lim_i64 = i64::try_from(limit)
-            .map_err(|_| StoreError::InvalidData("limit exceeds i64::MAX".into()))?;
+        with_pg_tx!(self, |tx| {
+            bind_tenant_local(&tx, tenant_id).await?;
+            let lim_i64 = i64::try_from(limit)
+                .map_err(|_| StoreError::InvalidData("limit exceeds i64::MAX".into()))?;
 
-        let rows = match session_or_agent {
-            None => {
-                tx.query(
-                    "SELECT tenant_id, experience_id, agent_id, session_id, action, outcome,
-                            guard_code, receipt_digest, subject_id, branch_prefix_hex,
-                            sensitivity, details_json, recorded_at, erased
-                     FROM experience_log
-                     WHERE tenant_id = $1 AND erased = FALSE
-                     ORDER BY recorded_at DESC, experience_id ASC
-                     LIMIT $2",
-                    &[&tenant_id, &lim_i64],
-                )
-                .await?
-            }
-            Some(key) => {
-                tx.query(
-                    "SELECT tenant_id, experience_id, agent_id, session_id, action, outcome,
-                            guard_code, receipt_digest, subject_id, branch_prefix_hex,
-                            sensitivity, details_json, recorded_at, erased
-                     FROM experience_log
-                     WHERE tenant_id = $1 AND erased = FALSE
-                       AND (session_id = $2 OR agent_id = $2)
-                     ORDER BY recorded_at DESC, experience_id ASC
-                     LIMIT $3",
-                    &[&tenant_id, &key, &lim_i64],
-                )
-                .await?
-            }
-        };
-        tx.commit().await?;
-        rows.iter().map(decode_pg_experience).collect()
+            let rows = match session_or_agent {
+                None => {
+                    tx.query(
+                        "SELECT tenant_id, experience_id, agent_id, session_id, action, outcome,
+                                guard_code, receipt_digest, subject_id, branch_prefix_hex,
+                                sensitivity, details_json, recorded_at, erased
+                         FROM experience_log
+                         WHERE tenant_id = $1 AND erased = FALSE
+                         ORDER BY recorded_at DESC, experience_id ASC
+                         LIMIT $2",
+                        &[&tenant_id, &lim_i64],
+                    )
+                    .await?
+                }
+                Some(key) => {
+                    tx.query(
+                        "SELECT tenant_id, experience_id, agent_id, session_id, action, outcome,
+                                guard_code, receipt_digest, subject_id, branch_prefix_hex,
+                                sensitivity, details_json, recorded_at, erased
+                         FROM experience_log
+                         WHERE tenant_id = $1 AND erased = FALSE
+                           AND (session_id = $2 OR agent_id = $2)
+                         ORDER BY recorded_at DESC, experience_id ASC
+                         LIMIT $3",
+                        &[&tenant_id, &key, &lim_i64],
+                    )
+                    .await?
+                }
+            };
+            tx.commit().await?;
+            rows.iter().map(decode_pg_experience).collect()
+        })
     }
 
     // -----------------------------------------------------------------------
@@ -866,40 +1242,40 @@ impl PostgresStore {
     // -----------------------------------------------------------------------
 
     pub async fn insert_episode(&self, ep: &StoredEpisode) -> Result<(), StoreError> {
-        let mut client = self.client.lock().await;
-        let tx = client.transaction().await?;
-        bind_tenant_local(&tx, &ep.tenant_id).await?;
-        let subject_ids_json = serde_json::to_string(&ep.subject_ids)?;
-        let sensitivity = i32::from(ep.sensitivity.rank());
+        with_pg_tx!(self, |tx| {
+            bind_tenant_local(&tx, &ep.tenant_id).await?;
+            let subject_ids_json = serde_json::to_string(&ep.subject_ids)?;
+            let sensitivity = i32::from(ep.sensitivity.rank());
 
-        tx.execute(
-            "INSERT INTO episodes (
-                tenant_id, episode_id, episode_sha256, source_uri, content_type,
-                content_text, content_cipher, subject_ids_json, branch_prefix_hex,
-                sensitivity, recorded_at, erased
-             ) VALUES (
-                $1, $2, $3, $4, $5,
-                $6, $7, $8, $9,
-                $10, $11, $12
-             )",
-            &[
-                &ep.tenant_id,
-                &ep.episode_id,
-                &ep.episode_sha256,
-                &ep.source_uri,
-                &ep.content_type,
-                &ep.content_text,
-                &ep.content_cipher,
-                &subject_ids_json,
-                &ep.branch_prefix_hex,
-                &sensitivity,
-                &ep.recorded_at,
-                &ep.erased,
-            ],
-        )
-        .await?;
-        tx.commit().await?;
-        Ok(())
+            tx.execute(
+                "INSERT INTO episodes (
+                    tenant_id, episode_id, episode_sha256, source_uri, content_type,
+                    content_text, content_cipher, subject_ids_json, branch_prefix_hex,
+                    sensitivity, recorded_at, erased
+                 ) VALUES (
+                    $1, $2, $3, $4, $5,
+                    $6, $7, $8, $9,
+                    $10, $11, $12
+                 )",
+                &[
+                    &ep.tenant_id,
+                    &ep.episode_id,
+                    &ep.episode_sha256,
+                    &ep.source_uri,
+                    &ep.content_type,
+                    &ep.content_text,
+                    &ep.content_cipher,
+                    &subject_ids_json,
+                    &ep.branch_prefix_hex,
+                    &sensitivity,
+                    &ep.recorded_at,
+                    &ep.erased,
+                ],
+            )
+            .await?;
+            tx.commit().await?;
+            Ok(())
+        })
     }
 
     pub async fn get_episode(
@@ -907,40 +1283,40 @@ impl PostgresStore {
         tenant_id: &str,
         episode_id: &str,
     ) -> Result<Option<StoredEpisode>, StoreError> {
-        let mut client = self.client.lock().await;
-        let tx = client.transaction().await?;
-        bind_tenant_local(&tx, tenant_id).await?;
-        let row_opt = tx
-            .query_opt(
-                "SELECT tenant_id, episode_id, episode_sha256, source_uri, content_type,
-                        content_text, content_cipher, subject_ids_json, branch_prefix_hex,
-                        sensitivity, recorded_at, erased
-                 FROM episodes
-                 WHERE tenant_id = $1 AND episode_id = $2",
-                &[&tenant_id, &episode_id],
-            )
-            .await?;
-        tx.commit().await?;
-        row_opt.as_ref().map(decode_pg_episode).transpose()
+        with_pg_tx!(self, |tx| {
+            bind_tenant_local(&tx, tenant_id).await?;
+            let row_opt = tx
+                .query_opt(
+                    "SELECT tenant_id, episode_id, episode_sha256, source_uri, content_type,
+                            content_text, content_cipher, subject_ids_json, branch_prefix_hex,
+                            sensitivity, recorded_at, erased
+                     FROM episodes
+                     WHERE tenant_id = $1 AND episode_id = $2",
+                    &[&tenant_id, &episode_id],
+                )
+                .await?;
+            tx.commit().await?;
+            row_opt.as_ref().map(decode_pg_episode).transpose()
+        })
     }
 
     pub async fn list_episodes(&self, tenant_id: &str) -> Result<Vec<StoredEpisode>, StoreError> {
-        let mut client = self.client.lock().await;
-        let tx = client.transaction().await?;
-        bind_tenant_local(&tx, tenant_id).await?;
-        let rows = tx
-            .query(
-                "SELECT tenant_id, episode_id, episode_sha256, source_uri, content_type,
-                        content_text, content_cipher, subject_ids_json, branch_prefix_hex,
-                        sensitivity, recorded_at, erased
-                 FROM episodes
-                 WHERE tenant_id = $1 AND erased = FALSE
-                 ORDER BY recorded_at DESC, episode_id ASC",
-                &[&tenant_id],
-            )
-            .await?;
-        tx.commit().await?;
-        rows.iter().map(decode_pg_episode).collect()
+        with_pg_tx!(self, |tx| {
+            bind_tenant_local(&tx, tenant_id).await?;
+            let rows = tx
+                .query(
+                    "SELECT tenant_id, episode_id, episode_sha256, source_uri, content_type,
+                            content_text, content_cipher, subject_ids_json, branch_prefix_hex,
+                            sensitivity, recorded_at, erased
+                     FROM episodes
+                     WHERE tenant_id = $1 AND erased = FALSE
+                     ORDER BY recorded_at DESC, episode_id ASC",
+                    &[&tenant_id],
+                )
+                .await?;
+            tx.commit().await?;
+            rows.iter().map(decode_pg_episode).collect()
+        })
     }
 
     // -----------------------------------------------------------------------
@@ -948,12 +1324,12 @@ impl PostgresStore {
     // -----------------------------------------------------------------------
 
     pub async fn insert_quarantine(&self, item: &QuarantineItem) -> Result<(), StoreError> {
-        let mut client = self.client.lock().await;
-        let tx = client.transaction().await?;
-        bind_tenant_local(&tx, &item.tenant_id).await?;
-        insert_pg_quarantine_tx(&tx, item, false).await?;
-        tx.commit().await?;
-        Ok(())
+        with_pg_tx!(self, |tx| {
+            bind_tenant_local(&tx, &item.tenant_id).await?;
+            insert_pg_quarantine_tx(&tx, item, false).await?;
+            tx.commit().await?;
+            Ok(())
+        })
     }
 
     pub async fn list_quarantine(
@@ -961,45 +1337,45 @@ impl PostgresStore {
         tenant_id: &str,
         status: Option<QuarantineStatus>,
     ) -> Result<Vec<QuarantineItem>, StoreError> {
-        let mut client = self.client.lock().await;
-        let tx = client.transaction().await?;
-        bind_tenant_local(&tx, tenant_id).await?;
+        with_pg_tx!(self, |tx| {
+            bind_tenant_local(&tx, tenant_id).await?;
 
-        let rows = match status {
-            None => {
-                tx.query(
-                    "SELECT tenant_id, quarantine_id, kind, status, guard_code,
-                            proposed_fact_json, existing_fact_id, existing_value_json,
-                            proposed_parent_uuid, proposed_child_uuid, proposed_relation,
-                            solely_semantic, episode_sha256, span_start, span_end,
-                            extractor_id, branch_prefix_hex, created_at,
-                            decided_at, decided_by, decision_note, subject_id, erased
-                     FROM quarantine
-                     WHERE tenant_id = $1 AND erased = FALSE
-                     ORDER BY created_at DESC, quarantine_id ASC",
-                    &[&tenant_id],
-                )
-                .await?
-            }
-            Some(st) => {
-                let st_str = st.as_str();
-                tx.query(
-                    "SELECT tenant_id, quarantine_id, kind, status, guard_code,
-                            proposed_fact_json, existing_fact_id, existing_value_json,
-                            proposed_parent_uuid, proposed_child_uuid, proposed_relation,
-                            solely_semantic, episode_sha256, span_start, span_end,
-                            extractor_id, branch_prefix_hex, created_at,
-                            decided_at, decided_by, decision_note, subject_id, erased
-                     FROM quarantine
-                     WHERE tenant_id = $1 AND erased = FALSE AND status = $2
-                     ORDER BY created_at DESC, quarantine_id ASC",
-                    &[&tenant_id, &st_str],
-                )
-                .await?
-            }
-        };
-        tx.commit().await?;
-        rows.iter().map(decode_pg_quarantine).collect()
+            let rows = match status {
+                None => {
+                    tx.query(
+                        "SELECT tenant_id, quarantine_id, kind, status, guard_code,
+                                proposed_fact_json, existing_fact_id, existing_value_json,
+                                proposed_parent_uuid, proposed_child_uuid, proposed_relation,
+                                solely_semantic, episode_sha256, span_start, span_end,
+                                extractor_id, branch_prefix_hex, created_at,
+                                decided_at, decided_by, decision_note, subject_id, erased
+                         FROM quarantine
+                         WHERE tenant_id = $1 AND erased = FALSE
+                         ORDER BY created_at DESC, quarantine_id ASC",
+                        &[&tenant_id],
+                    )
+                    .await?
+                }
+                Some(st) => {
+                    let st_str = st.as_str();
+                    tx.query(
+                        "SELECT tenant_id, quarantine_id, kind, status, guard_code,
+                                proposed_fact_json, existing_fact_id, existing_value_json,
+                                proposed_parent_uuid, proposed_child_uuid, proposed_relation,
+                                solely_semantic, episode_sha256, span_start, span_end,
+                                extractor_id, branch_prefix_hex, created_at,
+                                decided_at, decided_by, decision_note, subject_id, erased
+                         FROM quarantine
+                         WHERE tenant_id = $1 AND erased = FALSE AND status = $2
+                         ORDER BY created_at DESC, quarantine_id ASC",
+                        &[&tenant_id, &st_str],
+                    )
+                    .await?
+                }
+            };
+            tx.commit().await?;
+            rows.iter().map(decode_pg_quarantine).collect()
+        })
     }
 
     pub async fn get_quarantine(
@@ -1007,24 +1383,24 @@ impl PostgresStore {
         tenant_id: &str,
         quarantine_id: &str,
     ) -> Result<Option<QuarantineItem>, StoreError> {
-        let mut client = self.client.lock().await;
-        let tx = client.transaction().await?;
-        bind_tenant_local(&tx, tenant_id).await?;
-        let row_opt = tx
-            .query_opt(
-                "SELECT tenant_id, quarantine_id, kind, status, guard_code,
-                        proposed_fact_json, existing_fact_id, existing_value_json,
-                        proposed_parent_uuid, proposed_child_uuid, proposed_relation,
-                        solely_semantic, episode_sha256, span_start, span_end,
-                        extractor_id, branch_prefix_hex, created_at,
-                        decided_at, decided_by, decision_note, subject_id, erased
-                 FROM quarantine
-                 WHERE tenant_id = $1 AND quarantine_id = $2",
-                &[&tenant_id, &quarantine_id],
-            )
-            .await?;
-        tx.commit().await?;
-        row_opt.as_ref().map(decode_pg_quarantine).transpose()
+        with_pg_tx!(self, |tx| {
+            bind_tenant_local(&tx, tenant_id).await?;
+            let row_opt = tx
+                .query_opt(
+                    "SELECT tenant_id, quarantine_id, kind, status, guard_code,
+                            proposed_fact_json, existing_fact_id, existing_value_json,
+                            proposed_parent_uuid, proposed_child_uuid, proposed_relation,
+                            solely_semantic, episode_sha256, span_start, span_end,
+                            extractor_id, branch_prefix_hex, created_at,
+                            decided_at, decided_by, decision_note, subject_id, erased
+                     FROM quarantine
+                     WHERE tenant_id = $1 AND quarantine_id = $2",
+                    &[&tenant_id, &quarantine_id],
+                )
+                .await?;
+            tx.commit().await?;
+            row_opt.as_ref().map(decode_pg_quarantine).transpose()
+        })
     }
 
     pub async fn update_quarantine_decision(
@@ -1036,27 +1412,27 @@ impl PostgresStore {
         decided_at: i64,
         decision_note: Option<&str>,
     ) -> Result<bool, StoreError> {
-        let mut client = self.client.lock().await;
-        let tx = client.transaction().await?;
-        bind_tenant_local(&tx, tenant_id).await?;
-        let status_str = new_status.as_str();
-        let changed = tx
-            .execute(
-                "UPDATE quarantine
-                 SET status = $1, decided_by = $2, decided_at = $3, decision_note = $4
-                 WHERE tenant_id = $5 AND quarantine_id = $6 AND status = 'pending'",
-                &[
-                    &status_str,
-                    &decided_by,
-                    &decided_at,
-                    &decision_note,
-                    &tenant_id,
-                    &quarantine_id,
-                ],
-            )
-            .await?;
-        tx.commit().await?;
-        Ok(changed > 0)
+        with_pg_tx!(self, |tx| {
+            bind_tenant_local(&tx, tenant_id).await?;
+            let status_str = new_status.as_str();
+            let changed = tx
+                .execute(
+                    "UPDATE quarantine
+                     SET status = $1, decided_by = $2, decided_at = $3, decision_note = $4
+                     WHERE tenant_id = $5 AND quarantine_id = $6 AND status = 'pending'",
+                    &[
+                        &status_str,
+                        &decided_by,
+                        &decided_at,
+                        &decision_note,
+                        &tenant_id,
+                        &quarantine_id,
+                    ],
+                )
+                .await?;
+            tx.commit().await?;
+            Ok(changed > 0)
+        })
     }
 
     // -----------------------------------------------------------------------
@@ -1064,33 +1440,33 @@ impl PostgresStore {
     // -----------------------------------------------------------------------
 
     pub async fn upsert_subject_key(&self, record: &SubjectKeyRecord) -> Result<(), StoreError> {
-        let mut client = self.client.lock().await;
-        let tx = client.transaction().await?;
-        bind_tenant_local(&tx, &record.tenant_id).await?;
-        let epoch_i64 = u64_to_i64(record.key_epoch, "key_epoch")?;
-        let status = record.status.as_str();
+        with_pg_tx!(self, |tx| {
+            bind_tenant_local(&tx, &record.tenant_id).await?;
+            let epoch_i64 = u64_to_i64(record.key_epoch, "key_epoch")?;
+            let status = record.status.as_str();
 
-        tx.execute(
-            "INSERT INTO subject_keys (
-                tenant_id, subject_id, key_epoch, wrapped_key, status, created_at, destroyed_at
-             ) VALUES ($1, $2, $3, $4, $5, $6, $7)
-             ON CONFLICT (tenant_id, subject_id, key_epoch) DO UPDATE SET
-                wrapped_key = EXCLUDED.wrapped_key,
-                status = EXCLUDED.status,
-                destroyed_at = EXCLUDED.destroyed_at",
-            &[
-                &record.tenant_id,
-                &record.subject_id,
-                &epoch_i64,
-                &record.wrapped_key,
-                &status,
-                &record.created_at,
-                &record.destroyed_at,
-            ],
-        )
-        .await?;
-        tx.commit().await?;
-        Ok(())
+            tx.execute(
+                "INSERT INTO subject_keys (
+                    tenant_id, subject_id, key_epoch, wrapped_key, status, created_at, destroyed_at
+                 ) VALUES ($1, $2, $3, $4, $5, $6, $7)
+                 ON CONFLICT (tenant_id, subject_id, key_epoch) DO UPDATE SET
+                    wrapped_key = EXCLUDED.wrapped_key,
+                    status = EXCLUDED.status,
+                    destroyed_at = EXCLUDED.destroyed_at",
+                &[
+                    &record.tenant_id,
+                    &record.subject_id,
+                    &epoch_i64,
+                    &record.wrapped_key,
+                    &status,
+                    &record.created_at,
+                    &record.destroyed_at,
+                ],
+            )
+            .await?;
+            tx.commit().await?;
+            Ok(())
+        })
     }
 
     pub async fn get_active_subject_key(
@@ -1098,21 +1474,21 @@ impl PostgresStore {
         tenant_id: &str,
         subject_id: &str,
     ) -> Result<Option<SubjectKeyRecord>, StoreError> {
-        let mut client = self.client.lock().await;
-        let tx = client.transaction().await?;
-        bind_tenant_local(&tx, tenant_id).await?;
-        let row_opt = tx
-            .query_opt(
-                "SELECT tenant_id, subject_id, key_epoch, wrapped_key, status, created_at, destroyed_at
-                 FROM subject_keys
-                 WHERE tenant_id = $1 AND subject_id = $2 AND status = 'active'
-                 ORDER BY key_epoch DESC
-                 LIMIT 1",
-                &[&tenant_id, &subject_id],
-            )
-            .await?;
-        tx.commit().await?;
-        row_opt.as_ref().map(decode_pg_subject_key).transpose()
+        with_pg_tx!(self, |tx| {
+            bind_tenant_local(&tx, tenant_id).await?;
+            let row_opt = tx
+                .query_opt(
+                    "SELECT tenant_id, subject_id, key_epoch, wrapped_key, status, created_at, destroyed_at
+                     FROM subject_keys
+                     WHERE tenant_id = $1 AND subject_id = $2 AND status = 'active'
+                     ORDER BY key_epoch DESC
+                     LIMIT 1",
+                    &[&tenant_id, &subject_id],
+                )
+                .await?;
+            tx.commit().await?;
+            row_opt.as_ref().map(decode_pg_subject_key).transpose()
+        })
     }
 
     pub async fn destroy_subject_key(
@@ -1121,50 +1497,51 @@ impl PostgresStore {
         subject_id: &str,
         destroyed_at: i64,
     ) -> Result<Option<u64>, StoreError> {
-        let mut client = self.client.lock().await;
-        let tx = client.transaction().await?;
-        bind_tenant_local(&tx, tenant_id).await?;
+        with_pg_tx!(self, |tx| {
+            bind_tenant_local(&tx, tenant_id).await?;
 
-        let row_opt = tx
-            .query_opt(
-                "SELECT MAX(key_epoch) FROM subject_keys
-                 WHERE tenant_id = $1 AND subject_id = $2 AND status = 'active'",
-                &[&tenant_id, &subject_id],
+            let row_opt = tx
+                .query_opt(
+                    "SELECT MAX(key_epoch) FROM subject_keys
+                     WHERE tenant_id = $1 AND subject_id = $2 AND status = 'active'",
+                    &[&tenant_id, &subject_id],
+                )
+                .await?;
+
+            let max_epoch: Option<i64> = row_opt.and_then(|r| r.get(0));
+            let Some(epoch_i64) = max_epoch else {
+                tx.commit().await?;
+                return Ok(None);
+            };
+
+            tx.execute(
+                "UPDATE subject_keys
+                 SET wrapped_key = NULL, status = 'destroyed', destroyed_at = $1
+                 WHERE tenant_id = $2 AND subject_id = $3 AND status = 'active'",
+                &[&destroyed_at, &tenant_id, &subject_id],
             )
             .await?;
-
-        let max_epoch: Option<i64> = row_opt.and_then(|r| r.get(0));
-        let Some(epoch_i64) = max_epoch else {
+            emit_pg_invalidation_notify(&tx, tenant_id, "subject_key_destroyed", None).await;
             tx.commit().await?;
-            return Ok(None);
-        };
-
-        tx.execute(
-            "UPDATE subject_keys
-             SET wrapped_key = NULL, status = 'destroyed', destroyed_at = $1
-             WHERE tenant_id = $2 AND subject_id = $3 AND status = 'active'",
-            &[&destroyed_at, &tenant_id, &subject_id],
-        )
-        .await?;
-        tx.commit().await?;
-        Ok(Some(i64_to_u64(epoch_i64, "key_epoch")?))
+            Ok(Some(i64_to_u64(epoch_i64, "key_epoch")?))
+        })
     }
 
     pub async fn list_destroyed_subjects(&self, tenant_id: &str) -> Result<Vec<String>, StoreError> {
-        let mut client = self.client.lock().await;
-        let tx = client.transaction().await?;
-        bind_tenant_local(&tx, tenant_id).await?;
-        let rows = tx
-            .query(
-                "SELECT DISTINCT subject_id
-                 FROM subject_keys
-                 WHERE tenant_id = $1 AND status = 'destroyed'
-                 ORDER BY subject_id ASC",
-                &[&tenant_id],
-            )
-            .await?;
-        tx.commit().await?;
-        Ok(rows.into_iter().map(|r| r.get(0)).collect())
+        with_pg_tx!(self, |tx| {
+            bind_tenant_local(&tx, tenant_id).await?;
+            let rows = tx
+                .query(
+                    "SELECT DISTINCT subject_id
+                     FROM subject_keys
+                     WHERE tenant_id = $1 AND status = 'destroyed'
+                     ORDER BY subject_id ASC",
+                    &[&tenant_id],
+                )
+                .await?;
+            tx.commit().await?;
+            Ok(rows.into_iter().map(|r| r.get(0)).collect())
+        })
     }
 
     pub async fn purge_subject_records(
@@ -1172,157 +1549,159 @@ impl PostgresStore {
         tenant_id: &str,
         subject_id: &str,
     ) -> Result<u64, StoreError> {
-        let mut client = self.client.lock().await;
-        let tx = client.transaction().await?;
-        bind_tenant_local(&tx, tenant_id).await?;
-        let mut total: u64 = 0;
+        with_pg_tx!(self, |tx| {
+            bind_tenant_local(&tx, tenant_id).await?;
+            let mut total: u64 = 0;
 
-        // Capture live subject fact_ids before erasing so incremental snapshot buckets stay exact.
-        let erased_live_rows = tx
-            .query(
-                "SELECT fact_id, recorded_at FROM facts_eavt
-                 WHERE tenant_id = $1 AND subject_id = $2
-                   AND erased = FALSE AND superseded_at = $3",
-                &[&tenant_id, &subject_id, &INFINITY_TS],
-            )
-            .await?;
-        let erased_live_fact_ids: Vec<(String, i64)> = erased_live_rows
-            .into_iter()
-            .map(|r| (r.get::<_, String>(0), r.get::<_, i64>(1)))
-            .collect();
-
-        total += tx
-            .execute(
-                "UPDATE facts_eavt
-                 SET value_json = NULL, value_cipher = NULL, search_text = NULL, erased = TRUE
-                 WHERE tenant_id = $1 AND subject_id = $2
-                   AND (erased = FALSE OR value_json IS NOT NULL OR value_cipher IS NOT NULL OR search_text IS NOT NULL)",
-                &[&tenant_id, &subject_id],
-            )
-            .await?;
-
-        total += tx
-            .execute(
-                "UPDATE associative_edges
-                 SET erased = TRUE
-                 WHERE tenant_id = $1 AND subject_id = $2 AND erased = FALSE",
-                &[&tenant_id, &subject_id],
-            )
-            .await?;
-
-        total += tx
-            .execute(
-                "UPDATE experience_log
-                 SET details_json = NULL, erased = TRUE
-                 WHERE tenant_id = $1 AND subject_id = $2
-                   AND (erased = FALSE OR details_json IS NOT NULL)",
-                &[&tenant_id, &subject_id],
-            )
-            .await?;
-
-        let ep_rows = tx
-            .query(
-                "SELECT episode_id, subject_ids_json
-                 FROM episodes
-                 WHERE tenant_id = $1
-                   AND (erased = FALSE OR content_text IS NOT NULL OR content_cipher IS NOT NULL)",
-                &[&tenant_id],
-            )
-            .await?;
-
-        for row in ep_rows {
-            let ep_id: String = row.get(0);
-            let raw_json: String = row.get(1);
-            let subjects: Vec<String> = serde_json::from_str(&raw_json)?;
-            if subjects.iter().any(|s| s == subject_id) {
-                total += tx
-                    .execute(
-                        "UPDATE episodes
-                         SET content_text = NULL, content_cipher = NULL, erased = TRUE
-                         WHERE tenant_id = $1 AND episode_id = $2",
-                        &[&tenant_id, &ep_id],
-                    )
-                    .await?;
-            }
-        }
-
-        // Scrub task_proposals belonging to this subject or tasks delegated for this subject.
-        total += tx
-            .execute(
-                "UPDATE task_proposals
-                 SET value_json = '\"[erased]\"', episode_sha256 = '', reason_code = 'erased', erased = TRUE
-                 WHERE tenant_id = $1
-                   AND (subject_id = $2 OR task_id IN (
-                        SELECT task_id FROM agent_tasks
-                        WHERE tenant_id = $1 AND delegated_subject_id = $2
-                   ))
-                   AND (erased = FALSE OR value_json != '\"[erased]\"' OR episode_sha256 != '' OR COALESCE(reason_code, '') != 'erased')",
-                &[&tenant_id, &subject_id],
-            )
-            .await?;
-
-        // Scrub quarantine rows matching subject_id directly or via parsed JSON payload.
-        let q_rows = tx
-            .query(
-                "SELECT quarantine_id, subject_id, proposed_fact_json
-                 FROM quarantine
-                 WHERE tenant_id = $1
-                   AND (erased = FALSE OR proposed_fact_json != '{\"erased\":true}' OR existing_value_json IS NOT NULL)",
-                &[&tenant_id],
-            )
-            .await?;
-        for row in q_rows {
-            let qid: String = row.get(0);
-            let row_sub: Option<String> = row.get(1);
-            let raw_json: String = row.get(2);
-            let matched = row_sub.as_deref() == Some(subject_id)
-                || serde_json::from_str::<Value>(&raw_json)
-                    .ok()
-                    .is_some_and(|val| json_contains_subject_id(&val, subject_id));
-            if matched {
-                total += tx
-                    .execute(
-                        "UPDATE quarantine
-                         SET proposed_fact_json = '{\"erased\":true}', existing_value_json = NULL, erased = TRUE
-                         WHERE tenant_id = $1 AND quarantine_id = $2",
-                        &[&tenant_id, &qid],
-                    )
-                    .await?;
-            }
-        }
-
-        // Scrub prepared_actions delegated to this subject.
-        total += tx
-            .execute(
-                "UPDATE prepared_actions
-                 SET preconditions_json = '[]',
-                     context_envelope_json = NULL,
-                     authorized_facts_json = NULL,
-                     status = 'erased'
-                 WHERE tenant_id = $1 AND delegated_subject_id = $2
-                   AND (status != 'erased'
-                        OR preconditions_json != '[]'
-                        OR context_envelope_json IS NOT NULL
-                        OR authorized_facts_json IS NOT NULL)",
-                &[&tenant_id, &subject_id],
-            )
-            .await?;
-
-        if !erased_live_fact_ids.is_empty() {
-            let max_ts = erased_live_fact_ids
-                .iter()
-                .map(|(_, ts)| *ts)
-                .max()
-                .unwrap_or(0);
-            let removed_refs: Vec<&str> = erased_live_fact_ids
-                .iter()
-                .map(|(fid, _)| fid.as_str())
+            // Capture live subject fact_ids before erasing so incremental snapshot buckets stay exact.
+            let erased_live_rows = tx
+                .query(
+                    "SELECT fact_id, recorded_at FROM facts_eavt
+                     WHERE tenant_id = $1 AND subject_id = $2
+                       AND erased = FALSE AND superseded_at = $3",
+                    &[&tenant_id, &subject_id, &INFINITY_TS],
+                )
+                .await?;
+            let erased_live_fact_ids: Vec<(String, i64)> = erased_live_rows
+                .into_iter()
+                .map(|r| (r.get::<_, String>(0), r.get::<_, i64>(1)))
                 .collect();
-            apply_pg_snapshot_delta(&tx, tenant_id, &[], &removed_refs, max_ts).await?;
-        }
 
-        tx.commit().await?;
-        Ok(total)
+            total += tx
+                .execute(
+                    "UPDATE facts_eavt
+                     SET value_json = NULL, value_cipher = NULL, search_text = NULL, erased = TRUE
+                     WHERE tenant_id = $1 AND subject_id = $2
+                       AND (erased = FALSE OR value_json IS NOT NULL OR value_cipher IS NOT NULL OR search_text IS NOT NULL)",
+                    &[&tenant_id, &subject_id],
+                )
+                .await?;
+
+            total += tx
+                .execute(
+                    "UPDATE associative_edges
+                     SET erased = TRUE
+                     WHERE tenant_id = $1 AND subject_id = $2 AND erased = FALSE",
+                    &[&tenant_id, &subject_id],
+                )
+                .await?;
+
+            total += tx
+                .execute(
+                    "UPDATE experience_log
+                     SET details_json = NULL, erased = TRUE
+                     WHERE tenant_id = $1 AND subject_id = $2
+                       AND (erased = FALSE OR details_json IS NOT NULL)",
+                    &[&tenant_id, &subject_id],
+                )
+                .await?;
+
+            let ep_rows = tx
+                .query(
+                    "SELECT episode_id, subject_ids_json
+                     FROM episodes
+                     WHERE tenant_id = $1
+                       AND (erased = FALSE OR content_text IS NOT NULL OR content_cipher IS NOT NULL)",
+                    &[&tenant_id],
+                )
+                .await?;
+
+            for row in ep_rows {
+                let ep_id: String = row.get(0);
+                let raw_json: String = row.get(1);
+                let subjects: Vec<String> = serde_json::from_str(&raw_json)?;
+                if subjects.iter().any(|s| s == subject_id) {
+                    total += tx
+                        .execute(
+                            "UPDATE episodes
+                             SET content_text = NULL, content_cipher = NULL, erased = TRUE
+                             WHERE tenant_id = $1 AND episode_id = $2",
+                            &[&tenant_id, &ep_id],
+                        )
+                        .await?;
+                }
+            }
+
+            // Scrub task_proposals belonging to this subject or tasks delegated for this subject.
+            total += tx
+                .execute(
+                    "UPDATE task_proposals
+                     SET value_json = '\"[erased]\"', episode_sha256 = '', reason_code = 'erased', erased = TRUE
+                     WHERE tenant_id = $1
+                       AND (subject_id = $2 OR task_id IN (
+                            SELECT task_id FROM agent_tasks
+                            WHERE tenant_id = $1 AND delegated_subject_id = $2
+                       ))
+                       AND (erased = FALSE OR value_json != '\"[erased]\"' OR episode_sha256 != '' OR COALESCE(reason_code, '') != 'erased')",
+                    &[&tenant_id, &subject_id],
+                )
+                .await?;
+
+            // Scrub quarantine rows matching subject_id directly or via parsed JSON payload.
+            let q_rows = tx
+                .query(
+                    "SELECT quarantine_id, subject_id, proposed_fact_json
+                     FROM quarantine
+                     WHERE tenant_id = $1
+                       AND (erased = FALSE OR proposed_fact_json != '{\"erased\":true}' OR existing_value_json IS NOT NULL)",
+                    &[&tenant_id],
+                )
+                .await?;
+            for row in q_rows {
+                let qid: String = row.get(0);
+                let row_sub: Option<String> = row.get(1);
+                let raw_json: String = row.get(2);
+                let matched = row_sub.as_deref() == Some(subject_id)
+                    || serde_json::from_str::<Value>(&raw_json)
+                        .ok()
+                        .is_some_and(|val| json_contains_subject_id(&val, subject_id));
+                if matched {
+                    total += tx
+                        .execute(
+                            "UPDATE quarantine
+                             SET proposed_fact_json = '{\"erased\":true}', existing_value_json = NULL, erased = TRUE
+                             WHERE tenant_id = $1 AND quarantine_id = $2",
+                            &[&tenant_id, &qid],
+                        )
+                        .await?;
+                }
+            }
+
+            // Scrub prepared_actions delegated to this subject.
+            total += tx
+                .execute(
+                    "UPDATE prepared_actions
+                     SET preconditions_json = '[]',
+                         context_envelope_json = NULL,
+                         authorized_facts_json = NULL,
+                         status = 'erased'
+                     WHERE tenant_id = $1 AND delegated_subject_id = $2
+                       AND (status != 'erased'
+                            OR preconditions_json != '[]'
+                            OR context_envelope_json IS NOT NULL
+                            OR authorized_facts_json IS NOT NULL)",
+                    &[&tenant_id, &subject_id],
+                )
+                .await?;
+
+            if !erased_live_fact_ids.is_empty() {
+                let max_ts = erased_live_fact_ids
+                    .iter()
+                    .map(|(_, ts)| *ts)
+                    .max()
+                    .unwrap_or(0);
+                let removed_refs: Vec<&str> = erased_live_fact_ids
+                    .iter()
+                    .map(|(fid, _)| fid.as_str())
+                    .collect();
+                apply_pg_snapshot_delta(&tx, tenant_id, &[], &removed_refs, max_ts).await?;
+            } else if total > 0 {
+                emit_pg_invalidation_notify(&tx, tenant_id, "subject_purged", None).await;
+            }
+
+            tx.commit().await?;
+            Ok(total)
+        })
     }
 
     pub async fn count_subject_residual_payloads(
@@ -1330,113 +1709,113 @@ impl PostgresStore {
         tenant_id: &str,
         subject_id: &str,
     ) -> Result<SubjectResidualCounts, StoreError> {
-        let mut client = self.client.lock().await;
-        let tx = client.transaction().await?;
-        bind_tenant_local(&tx, tenant_id).await?;
+        with_pg_tx!(self, |tx| {
+            bind_tenant_local(&tx, tenant_id).await?;
 
-        let facts: i64 = tx
-            .query_one(
-                "SELECT COUNT(*) FROM facts_eavt
-                 WHERE tenant_id = $1 AND subject_id = $2
-                   AND (erased = FALSE OR value_json IS NOT NULL OR value_cipher IS NOT NULL OR search_text IS NOT NULL)",
-                &[&tenant_id, &subject_id],
-            )
-            .await?
-            .get(0);
+            let facts: i64 = tx
+                .query_one(
+                    "SELECT COUNT(*) FROM facts_eavt
+                     WHERE tenant_id = $1 AND subject_id = $2
+                       AND (erased = FALSE OR value_json IS NOT NULL OR value_cipher IS NOT NULL OR search_text IS NOT NULL)",
+                    &[&tenant_id, &subject_id],
+                )
+                .await?
+                .get(0);
 
-        let edges: i64 = tx
-            .query_one(
-                "SELECT COUNT(*) FROM associative_edges
-                 WHERE tenant_id = $1 AND subject_id = $2 AND erased = FALSE",
-                &[&tenant_id, &subject_id],
-            )
-            .await?
-            .get(0);
+            let edges: i64 = tx
+                .query_one(
+                    "SELECT COUNT(*) FROM associative_edges
+                     WHERE tenant_id = $1 AND subject_id = $2 AND erased = FALSE",
+                    &[&tenant_id, &subject_id],
+                )
+                .await?
+                .get(0);
 
-        let experience: i64 = tx
-            .query_one(
-                "SELECT COUNT(*) FROM experience_log
-                 WHERE tenant_id = $1 AND subject_id = $2
-                   AND (erased = FALSE OR details_json IS NOT NULL)",
-                &[&tenant_id, &subject_id],
-            )
-            .await?
-            .get(0);
+            let experience: i64 = tx
+                .query_one(
+                    "SELECT COUNT(*) FROM experience_log
+                     WHERE tenant_id = $1 AND subject_id = $2
+                       AND (erased = FALSE OR details_json IS NOT NULL)",
+                    &[&tenant_id, &subject_id],
+                )
+                .await?
+                .get(0);
 
-        let ep_rows = tx
-            .query(
-                "SELECT subject_ids_json FROM episodes
-                 WHERE tenant_id = $1
-                   AND (erased = FALSE OR content_text IS NOT NULL OR content_cipher IS NOT NULL)",
-                &[&tenant_id],
-            )
-            .await?;
-        let mut episodes: u64 = 0;
-        for row in ep_rows {
-            let raw_json: String = row.get(0);
-            let subjects: Vec<String> = serde_json::from_str(&raw_json)?;
-            if subjects.iter().any(|s| s == subject_id) {
-                episodes += 1;
+            let ep_rows = tx
+                .query(
+                    "SELECT subject_ids_json FROM episodes
+                     WHERE tenant_id = $1
+                       AND (erased = FALSE OR content_text IS NOT NULL OR content_cipher IS NOT NULL)",
+                    &[&tenant_id],
+                )
+                .await?;
+            let mut episodes: u64 = 0;
+            for row in ep_rows {
+                let raw_json: String = row.get(0);
+                let subjects: Vec<String> = serde_json::from_str(&raw_json)?;
+                if subjects.iter().any(|s| s == subject_id) {
+                    episodes += 1;
+                }
             }
-        }
 
-        let task_proposals: i64 = tx
-            .query_one(
-                "SELECT COUNT(*) FROM task_proposals
-                 WHERE tenant_id = $1
-                   AND (subject_id = $2 OR task_id IN (
-                        SELECT task_id FROM agent_tasks
-                        WHERE tenant_id = $1 AND delegated_subject_id = $2
-                   ))
-                   AND (erased = FALSE OR value_json != '\"[erased]\"' OR episode_sha256 != '' OR COALESCE(reason_code, '') != 'erased')",
-                &[&tenant_id, &subject_id],
-            )
-            .await?
-            .get(0);
+            let task_proposals: i64 = tx
+                .query_one(
+                    "SELECT COUNT(*) FROM task_proposals
+                     WHERE tenant_id = $1
+                       AND (subject_id = $2 OR task_id IN (
+                            SELECT task_id FROM agent_tasks
+                            WHERE tenant_id = $1 AND delegated_subject_id = $2
+                       ))
+                       AND (erased = FALSE OR value_json != '\"[erased]\"' OR episode_sha256 != '' OR COALESCE(reason_code, '') != 'erased')",
+                    &[&tenant_id, &subject_id],
+                )
+                .await?
+                .get(0);
 
-        let q_rows = tx
-            .query(
-                "SELECT subject_id, proposed_fact_json FROM quarantine
-                 WHERE tenant_id = $1
-                   AND (erased = FALSE OR proposed_fact_json != '{\"erased\":true}' OR existing_value_json IS NOT NULL)",
-                &[&tenant_id],
-            )
-            .await?;
-        let mut quarantine: u64 = 0;
-        for row in q_rows {
-            let row_sub: Option<String> = row.get(0);
-            let raw_json: String = row.get(1);
-            let matched = row_sub.as_deref() == Some(subject_id)
-                || serde_json::from_str::<Value>(&raw_json)
-                    .ok()
-                    .is_some_and(|val| json_contains_subject_id(&val, subject_id));
-            if matched {
-                quarantine += 1;
+            let q_rows = tx
+                .query(
+                    "SELECT subject_id, proposed_fact_json FROM quarantine
+                     WHERE tenant_id = $1
+                       AND (erased = FALSE OR proposed_fact_json != '{\"erased\":true}' OR existing_value_json IS NOT NULL)",
+                    &[&tenant_id],
+                )
+                .await?;
+            let mut quarantine: u64 = 0;
+            for row in q_rows {
+                let row_sub: Option<String> = row.get(0);
+                let raw_json: String = row.get(1);
+                let matched = row_sub.as_deref() == Some(subject_id)
+                    || serde_json::from_str::<Value>(&raw_json)
+                        .ok()
+                        .is_some_and(|val| json_contains_subject_id(&val, subject_id));
+                if matched {
+                    quarantine += 1;
+                }
             }
-        }
 
-        let prepared_actions: i64 = tx
-            .query_one(
-                "SELECT COUNT(*) FROM prepared_actions
-                 WHERE tenant_id = $1 AND delegated_subject_id = $2
-                   AND (status != 'erased'
-                        OR preconditions_json != '[]'
-                        OR context_envelope_json IS NOT NULL
-                        OR authorized_facts_json IS NOT NULL)",
-                &[&tenant_id, &subject_id],
-            )
-            .await?
-            .get(0);
+            let prepared_actions: i64 = tx
+                .query_one(
+                    "SELECT COUNT(*) FROM prepared_actions
+                     WHERE tenant_id = $1 AND delegated_subject_id = $2
+                       AND (status != 'erased'
+                            OR preconditions_json != '[]'
+                            OR context_envelope_json IS NOT NULL
+                            OR authorized_facts_json IS NOT NULL)",
+                    &[&tenant_id, &subject_id],
+                )
+                .await?
+                .get(0);
 
-        tx.commit().await?;
-        Ok(SubjectResidualCounts {
-            facts: i64_to_u64(facts, "facts")?,
-            edges: i64_to_u64(edges, "edges")?,
-            experience: i64_to_u64(experience, "experience")?,
-            episodes,
-            task_proposals: i64_to_u64(task_proposals, "task_proposals")?,
-            quarantine,
-            prepared_actions: i64_to_u64(prepared_actions, "prepared_actions")?,
+            tx.commit().await?;
+            Ok(SubjectResidualCounts {
+                facts: i64_to_u64(facts, "facts")?,
+                edges: i64_to_u64(edges, "edges")?,
+                experience: i64_to_u64(experience, "experience")?,
+                episodes,
+                task_proposals: i64_to_u64(task_proposals, "task_proposals")?,
+                quarantine,
+                prepared_actions: i64_to_u64(prepared_actions, "prepared_actions")?,
+            })
         })
     }
 
@@ -1452,97 +1831,103 @@ impl PostgresStore {
         envelope_json: &Value,
         recorded_at: i64,
     ) -> Result<AuditChainEntry, StoreError> {
-        let mut client = self.client.lock().await;
-        let tx = client.transaction().await?;
-        bind_tenant_local(&tx, tenant_id).await?;
-
-        let latest = tx
-            .query_opt(
-                "SELECT seq, receipt_hash FROM audit_chain
-                 WHERE tenant_id = $1
-                 ORDER BY seq DESC
-                 LIMIT 1",
+        with_pg_tx!(self, |tx| {
+            bind_tenant_local(&tx, tenant_id).await?;
+            // Serialize per-tenant audit_chain seq increments across pooled connections & replicas.
+            tx.execute(
+                "SELECT pg_advisory_xact_lock(hashtextextended($1, 2))",
                 &[&tenant_id],
             )
             .await?;
 
-        let (next_seq_i64, expected_prev) = match latest {
-            Some(row) => {
-                let seq: i64 = row.get(0);
-                let hash: String = row.get(1);
-                (seq + 1, Some(hash))
-            }
-            None => (1, None),
-        };
+            let latest = tx
+                .query_opt(
+                    "SELECT seq, receipt_hash FROM audit_chain
+                     WHERE tenant_id = $1
+                     ORDER BY seq DESC
+                     LIMIT 1",
+                    &[&tenant_id],
+                )
+                .await?;
 
-        validate_audit_prev_hash(envelope_json, expected_prev.as_deref())?;
-        let receipt_hash = receipt_envelope_hash(envelope_json)?;
-        let envelope_str = serde_json::to_string(envelope_json)?;
+            let (next_seq_i64, expected_prev) = match latest {
+                Some(row) => {
+                    let seq: i64 = row.get(0);
+                    let hash: String = row.get(1);
+                    (seq + 1, Some(hash))
+                }
+                None => (1, None),
+            };
 
-        tx.execute(
-            "INSERT INTO audit_chain (
-                tenant_id, seq, receipt_id, kind, receipt_hash,
-                prev_receipt_hash, envelope_json, recorded_at
-             ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
-            &[
-                &tenant_id,
-                &next_seq_i64,
-                &receipt_id,
-                &kind,
-                &receipt_hash,
-                &expected_prev,
-                &envelope_str,
-                &recorded_at,
-            ],
-        )
-        .await?;
-        tx.commit().await?;
+            validate_audit_prev_hash(envelope_json, expected_prev.as_deref())?;
+            let receipt_hash = receipt_envelope_hash(envelope_json)?;
+            let envelope_str = serde_json::to_string(envelope_json)?;
 
-        Ok(AuditChainEntry {
-            tenant_id: tenant_id.to_string(),
-            seq: i64_to_u64(next_seq_i64, "seq")?,
-            receipt_id: receipt_id.to_string(),
-            kind: kind.to_string(),
-            receipt_hash,
-            prev_receipt_hash: expected_prev,
-            envelope_json: envelope_json.clone(),
-            recorded_at,
+            tx.execute(
+                "INSERT INTO audit_chain (
+                    tenant_id, seq, receipt_id, kind, receipt_hash,
+                    prev_receipt_hash, envelope_json, recorded_at
+                 ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
+                &[
+                    &tenant_id,
+                    &next_seq_i64,
+                    &receipt_id,
+                    &kind,
+                    &receipt_hash,
+                    &expected_prev,
+                    &envelope_str,
+                    &recorded_at,
+                ],
+            )
+            .await?;
+            tx.commit().await?;
+
+            Ok(AuditChainEntry {
+                tenant_id: tenant_id.to_string(),
+                seq: i64_to_u64(next_seq_i64, "seq")?,
+                receipt_id: receipt_id.to_string(),
+                kind: kind.to_string(),
+                receipt_hash,
+                prev_receipt_hash: expected_prev,
+                envelope_json: envelope_json.clone(),
+                recorded_at,
+            })
         })
     }
 
     pub async fn latest_audit_hash(&self, tenant_id: &str) -> Result<Option<String>, StoreError> {
-        let mut client = self.client.lock().await;
-        let tx = client.transaction().await?;
-        bind_tenant_local(&tx, tenant_id).await?;
-        let row_opt = tx
-            .query_opt(
-                "SELECT receipt_hash FROM audit_chain
-                 WHERE tenant_id = $1
-                 ORDER BY seq DESC
-                 LIMIT 1",
-                &[&tenant_id],
-            )
-            .await?;
-        tx.commit().await?;
-        Ok(row_opt.map(|r| r.get(0)))
+        with_pg_tx!(self, |tx| {
+            bind_tenant_local(&tx, tenant_id).await?;
+            let row_opt = tx
+                .query_opt(
+                    "SELECT receipt_hash FROM audit_chain
+                     WHERE tenant_id = $1
+                     ORDER BY seq DESC
+                     LIMIT 1",
+                    &[&tenant_id],
+                )
+                .await?;
+            tx.commit().await?;
+            Ok(row_opt.map(|r| r.get(0)))
+        })
     }
 
     pub async fn list_audit_chain(&self, tenant_id: &str) -> Result<Vec<AuditChainEntry>, StoreError> {
-        let mut client = self.client.lock().await;
-        let tx = client.transaction().await?;
-        bind_tenant_local(&tx, tenant_id).await?;
-        let rows = tx
-            .query(
-                "SELECT tenant_id, seq, receipt_id, kind, receipt_hash,
-                        prev_receipt_hash, envelope_json, recorded_at
-                 FROM audit_chain
-                 WHERE tenant_id = $1
-                 ORDER BY seq ASC",
-                &[&tenant_id],
-            )
-            .await?;
-        tx.commit().await?;
-        rows.iter().map(decode_pg_audit).collect()
+        with_pg_tx!(self, |tx| {
+            bind_tenant_local(&tx, tenant_id).await?;
+            let rows = tx
+                .query(
+                    "SELECT tenant_id, seq, receipt_id, kind, receipt_hash,
+                            prev_receipt_hash, envelope_json, recorded_at
+                     FROM audit_chain
+                     WHERE tenant_id = $1
+                     ORDER BY seq ASC",
+                    &[&tenant_id],
+                )
+                .await?;
+            tx.commit().await?;
+            rows.iter().map(decode_pg_audit).collect()
+        })
     }
 
     pub async fn get_receipt_by_id(
@@ -1550,20 +1935,20 @@ impl PostgresStore {
         tenant_id: &str,
         receipt_id: &str,
     ) -> Result<Option<AuditChainEntry>, StoreError> {
-        let mut client = self.client.lock().await;
-        let tx = client.transaction().await?;
-        bind_tenant_local(&tx, tenant_id).await?;
-        let row_opt = tx
-            .query_opt(
-                "SELECT tenant_id, seq, receipt_id, kind, receipt_hash,
-                        prev_receipt_hash, envelope_json, recorded_at
-                 FROM audit_chain
-                 WHERE tenant_id = $1 AND receipt_id = $2",
-                &[&tenant_id, &receipt_id],
-            )
-            .await?;
-        tx.commit().await?;
-        row_opt.as_ref().map(decode_pg_audit).transpose()
+        with_pg_tx!(self, |tx| {
+            bind_tenant_local(&tx, tenant_id).await?;
+            let row_opt = tx
+                .query_opt(
+                    "SELECT tenant_id, seq, receipt_id, kind, receipt_hash,
+                            prev_receipt_hash, envelope_json, recorded_at
+                     FROM audit_chain
+                     WHERE tenant_id = $1 AND receipt_id = $2",
+                    &[&tenant_id, &receipt_id],
+                )
+                .await?;
+            tx.commit().await?;
+            row_opt.as_ref().map(decode_pg_audit).transpose()
+        })
     }
 
     // -----------------------------------------------------------------------
@@ -1575,23 +1960,23 @@ impl PostgresStore {
         tenant_id: &str,
         fact_id: &str,
     ) -> Result<Option<StoredFact>, StoreError> {
-        let mut client = self.client.lock().await;
-        let tx = client.transaction().await?;
-        bind_tenant_local(&tx, tenant_id).await?;
-        let row_opt = tx
-            .query_opt(
-                "SELECT tenant_id, fact_id, plane, entity_id, predicate, value_json, value_cipher,
-                        authority_tier, sensitivity, subject_id, branch_prefix_hex,
-                        episode_id, episode_sha256, span_start, span_end, extractor_id,
-                        confidence, valid_from, valid_to, recorded_at, superseded_at,
-                        fact_digest, erased, search_text
-                 FROM facts_eavt
-                 WHERE tenant_id = $1 AND fact_id = $2",
-                &[&tenant_id, &fact_id],
-            )
-            .await?;
-        tx.commit().await?;
-        row_opt.as_ref().map(decode_pg_fact).transpose()
+        with_pg_tx!(self, |tx| {
+            bind_tenant_local(&tx, tenant_id).await?;
+            let row_opt = tx
+                .query_opt(
+                    "SELECT tenant_id, fact_id, plane, entity_id, predicate, value_json, value_cipher,
+                            authority_tier, sensitivity, subject_id, branch_prefix_hex,
+                            episode_id, episode_sha256, span_start, span_end, extractor_id,
+                            confidence, valid_from, valid_to, recorded_at, superseded_at,
+                            fact_digest, erased, search_text
+                     FROM facts_eavt
+                     WHERE tenant_id = $1 AND fact_id = $2",
+                    &[&tenant_id, &fact_id],
+                )
+                .await?;
+            tx.commit().await?;
+            row_opt.as_ref().map(decode_pg_fact).transpose()
+        })
     }
 
     pub async fn query_facts_scoped(
@@ -1599,25 +1984,26 @@ impl PostgresStore {
         tenant_id: &str,
         filter: &ScopedFactQuery,
     ) -> Result<Vec<StoredFact>, StoreError> {
-        let mut client = self.client.lock().await;
-        let tx = client.transaction().await?;
-        bind_tenant_local(&tx, tenant_id).await?;
+        let mut out = with_pg_tx!(self, |tx| {
+            bind_tenant_local(&tx, tenant_id).await?;
 
-        // Split `(subject_id = $N)` and `(subject_id IS NULL)` into two O(log N) indexed seeks
-        // so Postgres uses `idx_facts_eavt_tenant_subject_time` and `idx_facts_eavt_tenant_global_policy`.
-        let mut out = match (&filter.subject_id, filter.include_global_policies) {
-            (Some(sub), true) => {
-                let mut combined =
-                    run_pg_scoped_arm(&tx, tenant_id, filter, Some(Some(sub.as_str()))).await?;
-                combined.extend(run_pg_scoped_arm(&tx, tenant_id, filter, Some(None)).await?);
-                combined
-            }
-            (Some(sub), false) => {
-                run_pg_scoped_arm(&tx, tenant_id, filter, Some(Some(sub.as_str()))).await?
-            }
-            (None, _) => run_pg_scoped_arm(&tx, tenant_id, filter, None).await?,
-        };
-        tx.commit().await?;
+            // Split `(subject_id = $N)` and `(subject_id IS NULL)` into two O(log N) indexed seeks
+            // so Postgres uses `idx_facts_eavt_tenant_subject_time` and `idx_facts_eavt_tenant_global_policy`.
+            let combined = match (&filter.subject_id, filter.include_global_policies) {
+                (Some(sub), true) => {
+                    let mut combined =
+                        run_pg_scoped_arm(&tx, tenant_id, filter, Some(Some(sub.as_str()))).await?;
+                    combined.extend(run_pg_scoped_arm(&tx, tenant_id, filter, Some(None)).await?);
+                    combined
+                }
+                (Some(sub), false) => {
+                    run_pg_scoped_arm(&tx, tenant_id, filter, Some(Some(sub.as_str()))).await?
+                }
+                (None, _) => run_pg_scoped_arm(&tx, tenant_id, filter, None).await?,
+            };
+            tx.commit().await?;
+            Ok::<Vec<StoredFact>, StoreError>(combined)
+        })?;
 
         out.sort_by(|a, b| {
             b.authority_tier
@@ -1637,35 +2023,39 @@ impl PostgresStore {
         if entity_ids.is_empty() {
             return Ok(Vec::new());
         }
-        let mut client = self.client.lock().await;
-        let tx = client.transaction().await?;
-        bind_tenant_local(&tx, tenant_id).await?;
+        with_pg_tx!(self, |tx| {
+            bind_tenant_local(&tx, tenant_id).await?;
 
-        let mut out = Vec::new();
-        for chunk in entity_ids.chunks(256) {
-            let mut params: Vec<Box<dyn ToSql + Sync + Send>> = Vec::with_capacity(chunk.len() + 1);
-            params.push(Box::new(tenant_id.to_string()));
-            let mut placeholders = Vec::with_capacity(chunk.len());
-            for eid in chunk {
-                params.push(Box::new(eid.clone()));
-                placeholders.push(format!("${}", params.len()));
+            let mut out = Vec::new();
+            for chunk in entity_ids.chunks(256) {
+                let mut params: Vec<Box<dyn ToSql + Sync + Send>> =
+                    Vec::with_capacity(chunk.len() + 1);
+                params.push(Box::new(tenant_id.to_string()));
+                let mut placeholders = Vec::with_capacity(chunk.len());
+                for eid in chunk {
+                    params.push(Box::new(eid.clone()));
+                    placeholders.push(format!("${}", params.len()));
+                }
+                let sql = format!(
+                    "SELECT tenant_id, entity_id, canonical_name, aliases_json,
+                            taxonomy_node_uuid, branch_prefix_hex, entity_kind, created_at
+                     FROM entities
+                     WHERE tenant_id = $1 AND entity_id IN ({})
+                     ORDER BY entity_id ASC",
+                    placeholders.join(", ")
+                );
+                let refs: Vec<&(dyn ToSql + Sync)> = params
+                    .iter()
+                    .map(|b| b.as_ref() as &(dyn ToSql + Sync))
+                    .collect();
+                let rows = tx.query(&sql, &refs).await?;
+                for row in &rows {
+                    out.push(decode_pg_entity(row)?);
+                }
             }
-            let sql = format!(
-                "SELECT tenant_id, entity_id, canonical_name, aliases_json,
-                        taxonomy_node_uuid, branch_prefix_hex, entity_kind, created_at
-                 FROM entities
-                 WHERE tenant_id = $1 AND entity_id IN ({})
-                 ORDER BY entity_id ASC",
-                placeholders.join(", ")
-            );
-            let refs: Vec<&(dyn ToSql + Sync)> = params.iter().map(|b| b.as_ref() as &(dyn ToSql + Sync)).collect();
-            let rows = tx.query(&sql, &refs).await?;
-            for row in &rows {
-                out.push(decode_pg_entity(row)?);
-            }
-        }
-        tx.commit().await?;
-        Ok(out)
+            tx.commit().await?;
+            Ok(out)
+        })
     }
 
     pub async fn list_entities_in_branch_ranges(
@@ -1674,41 +2064,45 @@ impl PostgresStore {
         ranges: &[(String, String)],
         include_unbranched: bool,
     ) -> Result<Vec<StoredEntity>, StoreError> {
-        let mut client = self.client.lock().await;
-        let tx = client.transaction().await?;
-        bind_tenant_local(&tx, tenant_id).await?;
+        with_pg_tx!(self, |tx| {
+            bind_tenant_local(&tx, tenant_id).await?;
 
-        let mut sql = String::from(
-            "SELECT tenant_id, entity_id, canonical_name, aliases_json,
-                    taxonomy_node_uuid, branch_prefix_hex, entity_kind, created_at
-             FROM entities
-             WHERE tenant_id = $1",
-        );
-        let mut params: Vec<Box<dyn ToSql + Sync + Send>> = vec![Box::new(tenant_id.to_string())];
-        if !ranges.is_empty() {
-            let mut clauses = Vec::with_capacity(ranges.len() + 1);
-            for (lo, hi) in ranges {
-                params.push(Box::new(lo.clone()));
-                let lo_idx = params.len();
-                params.push(Box::new(hi.clone()));
-                let hi_idx = params.len();
-                clauses.push(format!(
-                    "(branch_prefix_hex >= ${lo_idx} AND branch_prefix_hex < ${hi_idx})"
-                ));
+            let mut sql = String::from(
+                "SELECT tenant_id, entity_id, canonical_name, aliases_json,
+                        taxonomy_node_uuid, branch_prefix_hex, entity_kind, created_at
+                 FROM entities
+                 WHERE tenant_id = $1",
+            );
+            let mut params: Vec<Box<dyn ToSql + Sync + Send>> =
+                vec![Box::new(tenant_id.to_string())];
+            if !ranges.is_empty() {
+                let mut clauses = Vec::with_capacity(ranges.len() + 1);
+                for (lo, hi) in ranges {
+                    params.push(Box::new(lo.clone()));
+                    let lo_idx = params.len();
+                    params.push(Box::new(hi.clone()));
+                    let hi_idx = params.len();
+                    clauses.push(format!(
+                        "(branch_prefix_hex >= ${lo_idx} AND branch_prefix_hex < ${hi_idx})"
+                    ));
+                }
+                if include_unbranched {
+                    clauses.push("branch_prefix_hex IS NULL".to_string());
+                }
+                sql.push_str(&format!(" AND ({})", clauses.join(" OR ")));
+            } else if !include_unbranched {
+                sql.push_str(" AND branch_prefix_hex IS NOT NULL");
             }
-            if include_unbranched {
-                clauses.push("branch_prefix_hex IS NULL".to_string());
-            }
-            sql.push_str(&format!(" AND ({})", clauses.join(" OR ")));
-        } else if !include_unbranched {
-            sql.push_str(" AND branch_prefix_hex IS NOT NULL");
-        }
-        sql.push_str(" ORDER BY entity_id ASC");
+            sql.push_str(" ORDER BY entity_id ASC");
 
-        let refs: Vec<&(dyn ToSql + Sync)> = params.iter().map(|b| b.as_ref() as &(dyn ToSql + Sync)).collect();
-        let rows = tx.query(&sql, &refs).await?;
-        tx.commit().await?;
-        rows.iter().map(decode_pg_entity).collect()
+            let refs: Vec<&(dyn ToSql + Sync)> = params
+                .iter()
+                .map(|b| b.as_ref() as &(dyn ToSql + Sync))
+                .collect();
+            let rows = tx.query(&sql, &refs).await?;
+            tx.commit().await?;
+            rows.iter().map(decode_pg_entity).collect()
+        })
     }
 
     pub async fn list_edges_for_entities(
@@ -1721,111 +2115,115 @@ impl PostgresStore {
         if seed_entity_ids.is_empty() {
             return Ok(Vec::new());
         }
-        let mut client = self.client.lock().await;
-        let tx = client.transaction().await?;
-        bind_tenant_local(&tx, tenant_id).await?;
+        with_pg_tx!(self, |tx| {
+            bind_tenant_local(&tx, tenant_id).await?;
 
-        let mut seen: BTreeSet<String> = BTreeSet::new();
-        let mut out = Vec::new();
-        for chunk in seed_entity_ids.chunks(128) {
-            let mut params: Vec<Box<dyn ToSql + Sync + Send>> = Vec::with_capacity(chunk.len() + 4);
-            params.push(Box::new(tenant_id.to_string()));
-            params.push(Box::new(as_of));
-            let mut placeholders = Vec::with_capacity(chunk.len());
-            for eid in chunk {
-                params.push(Box::new(eid.clone()));
-                placeholders.push(format!("${}", params.len()));
-            }
-            let in_list = placeholders.join(", ");
-            let mut sql = format!(
-                "SELECT tenant_id, edge_id, src_entity_id, dst_entity_id, relation, weight,
-                        fact_id, plane, authority_tier, sensitivity, subject_id, branch_prefix_hex,
-                        valid_from, valid_to, recorded_at, superseded_at, erased
-                 FROM associative_edges
-                 WHERE tenant_id = $1 AND erased = FALSE
-                   AND valid_from <= $2 AND $2 < valid_to
-                   AND (src_entity_id IN ({in_list}) OR dst_entity_id IN ({in_list}))"
-            );
-            match recorded_as_of {
-                None => {
-                    params.push(Box::new(INFINITY_TS));
-                    sql.push_str(&format!(" AND superseded_at = ${}", params.len()));
+            let mut seen: BTreeSet<String> = BTreeSet::new();
+            let mut out = Vec::new();
+            for chunk in seed_entity_ids.chunks(128) {
+                let mut params: Vec<Box<dyn ToSql + Sync + Send>> =
+                    Vec::with_capacity(chunk.len() + 4);
+                params.push(Box::new(tenant_id.to_string()));
+                params.push(Box::new(as_of));
+                let mut placeholders = Vec::with_capacity(chunk.len());
+                for eid in chunk {
+                    params.push(Box::new(eid.clone()));
+                    placeholders.push(format!("${}", params.len()));
                 }
-                Some(rec) => {
-                    params.push(Box::new(rec));
-                    let rec_idx = params.len();
-                    sql.push_str(&format!(
-                        " AND recorded_at <= ${rec_idx} AND ${rec_idx} < superseded_at"
-                    ));
+                let in_list = placeholders.join(", ");
+                let mut sql = format!(
+                    "SELECT tenant_id, edge_id, src_entity_id, dst_entity_id, relation, weight,
+                            fact_id, plane, authority_tier, sensitivity, subject_id, branch_prefix_hex,
+                            valid_from, valid_to, recorded_at, superseded_at, erased
+                     FROM associative_edges
+                     WHERE tenant_id = $1 AND erased = FALSE
+                       AND valid_from <= $2 AND $2 < valid_to
+                       AND (src_entity_id IN ({in_list}) OR dst_entity_id IN ({in_list}))"
+                );
+                match recorded_as_of {
+                    None => {
+                        params.push(Box::new(INFINITY_TS));
+                        sql.push_str(&format!(" AND superseded_at = ${}", params.len()));
+                    }
+                    Some(rec) => {
+                        params.push(Box::new(rec));
+                        let rec_idx = params.len();
+                        sql.push_str(&format!(
+                            " AND recorded_at <= ${rec_idx} AND ${rec_idx} < superseded_at"
+                        ));
+                    }
+                }
+                sql.push_str(" ORDER BY edge_id ASC");
+                let refs: Vec<&(dyn ToSql + Sync)> = params
+                    .iter()
+                    .map(|b| b.as_ref() as &(dyn ToSql + Sync))
+                    .collect();
+                let rows = tx.query(&sql, &refs).await?;
+                for row in &rows {
+                    let edge = decode_pg_edge(row)?;
+                    if seen.insert(edge.edge_id.clone()) {
+                        out.push(edge);
+                    }
                 }
             }
-            sql.push_str(" ORDER BY edge_id ASC");
-            let refs: Vec<&(dyn ToSql + Sync)> = params.iter().map(|b| b.as_ref() as &(dyn ToSql + Sync)).collect();
-            let rows = tx.query(&sql, &refs).await?;
-            for row in &rows {
-                let edge = decode_pg_edge(row)?;
-                if seen.insert(edge.edge_id.clone()) {
-                    out.push(edge);
-                }
-            }
-        }
-        tx.commit().await?;
-        Ok(out)
+            tx.commit().await?;
+            Ok(out)
+        })
     }
 
     pub async fn get_acl_revision(&self, tenant_id: &str) -> Result<u64, StoreError> {
-        let mut client = self.client.lock().await;
-        let tx = client.transaction().await?;
-        bind_tenant_local(&tx, tenant_id).await?;
-        let row_opt = tx
-            .query_opt(
-                "SELECT acl_revision FROM acl_revisions WHERE tenant_id = $1",
-                &[&tenant_id],
-            )
-            .await?;
-        tx.commit().await?;
-        match row_opt {
-            None => Ok(0),
-            Some(row) => {
-                let v: i64 = row.get(0);
-                i64_to_u64(v, "acl_revision")
+        with_pg_tx!(self, |tx| {
+            bind_tenant_local(&tx, tenant_id).await?;
+            let row_opt = tx
+                .query_opt(
+                    "SELECT acl_revision FROM acl_revisions WHERE tenant_id = $1",
+                    &[&tenant_id],
+                )
+                .await?;
+            tx.commit().await?;
+            match row_opt {
+                None => Ok(0),
+                Some(row) => {
+                    let v: i64 = row.get(0);
+                    i64_to_u64(v, "acl_revision")
+                }
             }
-        }
+        })
     }
 
     pub async fn get_current_snapshot(
         &self,
         tenant_id: &str,
     ) -> Result<Option<SnapshotState>, StoreError> {
-        let mut client = self.client.lock().await;
-        let tx = client.transaction().await?;
-        bind_tenant_local(&tx, tenant_id).await?;
-        let row_opt = tx
-            .query_opt(
-                "SELECT tenant_id, snapshot_seq, taxonomy_snapshot_id, incremental_root,
-                        active_fact_count, recorded_at
-                 FROM snapshot_log
-                 WHERE tenant_id = $1
-                 ORDER BY snapshot_seq DESC
-                 LIMIT 1",
-                &[&tenant_id],
-            )
-            .await?;
-        tx.commit().await?;
-        match row_opt {
-            None => Ok(None),
-            Some(row) => {
-                let count: i64 = row.get(4);
-                Ok(Some(SnapshotState {
-                    tenant_id: row.get(0),
-                    snapshot_seq: row.get(1),
-                    taxonomy_snapshot_id: row.get(2),
-                    incremental_root: row.get(3),
-                    active_fact_count: i64_to_u64(count, "active_fact_count")?,
-                    updated_at: row.get(5),
-                }))
+        with_pg_tx!(self, |tx| {
+            bind_tenant_local(&tx, tenant_id).await?;
+            let row_opt = tx
+                .query_opt(
+                    "SELECT tenant_id, snapshot_seq, taxonomy_snapshot_id, incremental_root,
+                            active_fact_count, recorded_at
+                     FROM snapshot_log
+                     WHERE tenant_id = $1
+                     ORDER BY snapshot_seq DESC
+                     LIMIT 1",
+                    &[&tenant_id],
+                )
+                .await?;
+            tx.commit().await?;
+            match row_opt {
+                None => Ok(None),
+                Some(row) => {
+                    let count: i64 = row.get(4);
+                    Ok(Some(SnapshotState {
+                        tenant_id: row.get(0),
+                        snapshot_seq: row.get(1),
+                        taxonomy_snapshot_id: row.get(2),
+                        incremental_root: row.get(3),
+                        active_fact_count: i64_to_u64(count, "active_fact_count")?,
+                        updated_at: row.get(5),
+                    }))
+                }
             }
-        }
+        })
     }
 
     pub async fn get_snapshot_as_of(
@@ -1833,35 +2231,35 @@ impl PostgresStore {
         tenant_id: &str,
         recorded_as_of: i64,
     ) -> Result<Option<SnapshotState>, StoreError> {
-        let mut client = self.client.lock().await;
-        let tx = client.transaction().await?;
-        bind_tenant_local(&tx, tenant_id).await?;
-        let row_opt = tx
-            .query_opt(
-                "SELECT tenant_id, snapshot_seq, taxonomy_snapshot_id, incremental_root,
-                        active_fact_count, recorded_at
-                 FROM snapshot_log
-                 WHERE tenant_id = $1 AND recorded_at <= $2
-                 ORDER BY recorded_at DESC, snapshot_seq DESC
-                 LIMIT 1",
-                &[&tenant_id, &recorded_as_of],
-            )
-            .await?;
-        tx.commit().await?;
-        match row_opt {
-            None => Ok(None),
-            Some(row) => {
-                let count: i64 = row.get(4);
-                Ok(Some(SnapshotState {
-                    tenant_id: row.get(0),
-                    snapshot_seq: row.get(1),
-                    taxonomy_snapshot_id: row.get(2),
-                    incremental_root: row.get(3),
-                    active_fact_count: i64_to_u64(count, "active_fact_count")?,
-                    updated_at: row.get(5),
-                }))
+        with_pg_tx!(self, |tx| {
+            bind_tenant_local(&tx, tenant_id).await?;
+            let row_opt = tx
+                .query_opt(
+                    "SELECT tenant_id, snapshot_seq, taxonomy_snapshot_id, incremental_root,
+                            active_fact_count, recorded_at
+                     FROM snapshot_log
+                     WHERE tenant_id = $1 AND recorded_at <= $2
+                     ORDER BY recorded_at DESC, snapshot_seq DESC
+                     LIMIT 1",
+                    &[&tenant_id, &recorded_as_of],
+                )
+                .await?;
+            tx.commit().await?;
+            match row_opt {
+                None => Ok(None),
+                Some(row) => {
+                    let count: i64 = row.get(4);
+                    Ok(Some(SnapshotState {
+                        tenant_id: row.get(0),
+                        snapshot_seq: row.get(1),
+                        taxonomy_snapshot_id: row.get(2),
+                        incremental_root: row.get(3),
+                        active_fact_count: i64_to_u64(count, "active_fact_count")?,
+                        updated_at: row.get(5),
+                    }))
+                }
             }
-        }
+        })
     }
 
     // -----------------------------------------------------------------------
@@ -1869,12 +2267,12 @@ impl PostgresStore {
     // -----------------------------------------------------------------------
 
     pub async fn insert_action_commit(&self, commit: &StoredActionCommit) -> Result<(), StoreError> {
-        let mut client = self.client.lock().await;
-        let tx = client.transaction().await?;
-        bind_tenant_local(&tx, &commit.tenant_id).await?;
-        insert_pg_action_commit_tx(&tx, commit).await?;
-        tx.commit().await?;
-        Ok(())
+        with_pg_tx!(self, |tx| {
+            bind_tenant_local(&tx, &commit.tenant_id).await?;
+            insert_pg_action_commit_tx(&tx, commit).await?;
+            tx.commit().await?;
+            Ok(())
+        })
     }
 
     pub async fn get_action_commit(
@@ -1882,12 +2280,12 @@ impl PostgresStore {
         tenant_id: &str,
         receipt_id: &str,
     ) -> Result<Option<StoredActionCommit>, StoreError> {
-        let mut client = self.client.lock().await;
-        let tx = client.transaction().await?;
-        bind_tenant_local(&tx, tenant_id).await?;
-        let res = get_pg_action_commit_tx(&tx, tenant_id, receipt_id).await?;
-        tx.commit().await?;
-        Ok(res)
+        with_pg_tx!(self, |tx| {
+            bind_tenant_local(&tx, tenant_id).await?;
+            let res = get_pg_action_commit_tx(&tx, tenant_id, receipt_id).await?;
+            tx.commit().await?;
+            Ok(res)
+        })
     }
 
     pub async fn list_action_commits(
@@ -1895,135 +2293,135 @@ impl PostgresStore {
         tenant_id: &str,
         limit: usize,
     ) -> Result<Vec<StoredActionCommit>, StoreError> {
-        let mut client = self.client.lock().await;
-        let tx = client.transaction().await?;
-        bind_tenant_local(&tx, tenant_id).await?;
-        let lim = i64::try_from(limit)
-            .map_err(|_| StoreError::InvalidData("limit exceeds i64::MAX".into()))?;
-        let rows = tx
-            .query(
-                "SELECT tenant_id, receipt_id, context_receipt_id, context_receipt_hash,
-                        principal_id, delegated_subject_id, action_kind, target_entity_ids_json,
-                        acl_revision_prepared, acl_revision_committed, source_enforcement_mode,
-                        outcome, external_commit_ref, abort_reason, envelope_json,
-                        context_envelope_json, committed_at_ms, prepared_action_id,
-                        received_at_ms, executed_at_ms, clock_source, supersedes_receipt_id
-                 FROM action_commits
-                 WHERE tenant_id = $1
-                 ORDER BY committed_at_ms DESC, receipt_id DESC
-                 LIMIT $2",
-                &[&tenant_id, &lim],
-            )
-            .await?;
-        tx.commit().await?;
-        rows.iter().map(decode_pg_action_commit).collect()
+        with_pg_tx!(self, |tx| {
+            bind_tenant_local(&tx, tenant_id).await?;
+            let lim = i64::try_from(limit)
+                .map_err(|_| StoreError::InvalidData("limit exceeds i64::MAX".into()))?;
+            let rows = tx
+                .query(
+                    "SELECT tenant_id, receipt_id, context_receipt_id, context_receipt_hash,
+                            principal_id, delegated_subject_id, action_kind, target_entity_ids_json,
+                            acl_revision_prepared, acl_revision_committed, source_enforcement_mode,
+                            outcome, external_commit_ref, abort_reason, envelope_json,
+                            context_envelope_json, committed_at_ms, prepared_action_id,
+                            received_at_ms, executed_at_ms, clock_source, supersedes_receipt_id
+                     FROM action_commits
+                     WHERE tenant_id = $1
+                     ORDER BY committed_at_ms DESC, receipt_id DESC
+                     LIMIT $2",
+                    &[&tenant_id, &lim],
+                )
+                .await?;
+            tx.commit().await?;
+            rows.iter().map(decode_pg_action_commit).collect()
+        })
     }
 
     pub async fn insert_prepared_action(
         &self,
         prepared: &StoredPreparedAction,
     ) -> Result<StoredPreparedAction, StoreError> {
-        let mut client = self.client.lock().await;
-        let tx = client.transaction().await?;
-        bind_tenant_local(&tx, &prepared.tenant_id).await?;
+        with_pg_tx!(self, |tx| {
+            bind_tenant_local(&tx, &prepared.tenant_id).await?;
 
-        if let Some(existing) = get_pg_prepared_action_by_idempotency_tx(
-            &tx,
-            &prepared.tenant_id,
-            &prepared.idempotency_key,
-        )
-        .await?
-        {
-            if prepared_action_matches_intent(&existing, prepared) {
-                tx.commit().await?;
-                return Ok(existing);
-            }
-            return Err(StoreError::Conflict(format!(
-                "idempotency_key '{}' in tenant '{}' is already bound to a different prepared action payload",
-                prepared.idempotency_key, prepared.tenant_id
-            )));
-        }
-
-        let targets_json = serde_json::to_string(&prepared.target_entity_ids)?;
-        let preconditions_json = serde_json::to_string(&prepared.preconditions)?;
-        let acl_rev_prep = u64_to_i64(prepared.acl_revision_prepared, "acl_revision_prepared")?;
-        let enforcement = conditional_write_as_str(prepared.source_enforcement_mode);
-        let status = prepared.status.as_str();
-
-        let changed = tx
-            .execute(
-                "INSERT INTO prepared_actions (
-                    tenant_id, prepared_action_id, idempotency_key, principal_id,
-                    delegated_subject_id, action_kind, target_entity_ids_json, args_digest,
-                    context_receipt_id, context_receipt_hash, context_envelope_json,
-                    acl_revision_prepared, taxonomy_snapshot_id, memory_snapshot_id,
-                    preconditions_json, valid_until_ms, source_enforcement_mode,
-                    status, action_receipt_id, created_at_ms, finalized_at_ms,
-                    intent_digest, authorized_facts_json, reconciled_receipt_id
-                 ) VALUES (
-                    $1, $2, $3, $4,
-                    $5, $6, $7, $8,
-                    $9, $10, $11,
-                    $12, $13, $14,
-                    $15, $16, $17,
-                    $18, $19, $20, $21,
-                    $22, $23, $24
-                 )
-                 ON CONFLICT (tenant_id, idempotency_key) DO NOTHING",
-                &[
-                    &prepared.tenant_id,
-                    &prepared.prepared_action_id,
-                    &prepared.idempotency_key,
-                    &prepared.principal_id,
-                    &prepared.delegated_subject_id,
-                    &prepared.action_kind,
-                    &targets_json,
-                    &prepared.args_digest,
-                    &prepared.context_receipt_id,
-                    &prepared.context_receipt_hash,
-                    &prepared.context_envelope_json,
-                    &acl_rev_prep,
-                    &prepared.taxonomy_snapshot_id,
-                    &prepared.memory_snapshot_id,
-                    &preconditions_json,
-                    &prepared.valid_until_ms,
-                    &enforcement,
-                    &status,
-                    &prepared.action_receipt_id,
-                    &prepared.created_at_ms,
-                    &prepared.finalized_at_ms,
-                    &prepared.intent_digest,
-                    &prepared.authorized_facts_json,
-                    &prepared.reconciled_receipt_id,
-                ],
-            )
-            .await?;
-
-        if changed == 0 {
-            let existing = get_pg_prepared_action_by_idempotency_tx(
+            if let Some(existing) = get_pg_prepared_action_by_idempotency_tx(
                 &tx,
                 &prepared.tenant_id,
                 &prepared.idempotency_key,
             )
             .await?
-            .ok_or_else(|| {
-                StoreError::Conflict(format!(
-                    "idempotency_key '{}' raced during insert_prepared_action",
-                    prepared.idempotency_key
-                ))
-            })?;
-            if prepared_action_matches_intent(&existing, prepared) {
-                tx.commit().await?;
-                return Ok(existing);
+            {
+                if prepared_action_matches_intent(&existing, prepared) {
+                    tx.commit().await?;
+                    return Ok(existing);
+                }
+                return Err(StoreError::Conflict(format!(
+                    "idempotency_key '{}' in tenant '{}' is already bound to a different prepared action payload",
+                    prepared.idempotency_key, prepared.tenant_id
+                )));
             }
-            return Err(StoreError::Conflict(format!(
-                "idempotency_key '{}' in tenant '{}' is already bound to a different prepared action payload",
-                prepared.idempotency_key, prepared.tenant_id
-            )));
-        }
 
-        tx.commit().await?;
-        Ok(prepared.clone())
+            let targets_json = serde_json::to_string(&prepared.target_entity_ids)?;
+            let preconditions_json = serde_json::to_string(&prepared.preconditions)?;
+            let acl_rev_prep = u64_to_i64(prepared.acl_revision_prepared, "acl_revision_prepared")?;
+            let enforcement = conditional_write_as_str(prepared.source_enforcement_mode);
+            let status = prepared.status.as_str();
+
+            let changed = tx
+                .execute(
+                    "INSERT INTO prepared_actions (
+                        tenant_id, prepared_action_id, idempotency_key, principal_id,
+                        delegated_subject_id, action_kind, target_entity_ids_json, args_digest,
+                        context_receipt_id, context_receipt_hash, context_envelope_json,
+                        acl_revision_prepared, taxonomy_snapshot_id, memory_snapshot_id,
+                        preconditions_json, valid_until_ms, source_enforcement_mode,
+                        status, action_receipt_id, created_at_ms, finalized_at_ms,
+                        intent_digest, authorized_facts_json, reconciled_receipt_id
+                     ) VALUES (
+                        $1, $2, $3, $4,
+                        $5, $6, $7, $8,
+                        $9, $10, $11,
+                        $12, $13, $14,
+                        $15, $16, $17,
+                        $18, $19, $20, $21,
+                        $22, $23, $24
+                     )
+                     ON CONFLICT (tenant_id, idempotency_key) DO NOTHING",
+                    &[
+                        &prepared.tenant_id,
+                        &prepared.prepared_action_id,
+                        &prepared.idempotency_key,
+                        &prepared.principal_id,
+                        &prepared.delegated_subject_id,
+                        &prepared.action_kind,
+                        &targets_json,
+                        &prepared.args_digest,
+                        &prepared.context_receipt_id,
+                        &prepared.context_receipt_hash,
+                        &prepared.context_envelope_json,
+                        &acl_rev_prep,
+                        &prepared.taxonomy_snapshot_id,
+                        &prepared.memory_snapshot_id,
+                        &preconditions_json,
+                        &prepared.valid_until_ms,
+                        &enforcement,
+                        &status,
+                        &prepared.action_receipt_id,
+                        &prepared.created_at_ms,
+                        &prepared.finalized_at_ms,
+                        &prepared.intent_digest,
+                        &prepared.authorized_facts_json,
+                        &prepared.reconciled_receipt_id,
+                    ],
+                )
+                .await?;
+
+            if changed == 0 {
+                let existing = get_pg_prepared_action_by_idempotency_tx(
+                    &tx,
+                    &prepared.tenant_id,
+                    &prepared.idempotency_key,
+                )
+                .await?
+                .ok_or_else(|| {
+                    StoreError::Conflict(format!(
+                        "idempotency_key '{}' raced during insert_prepared_action",
+                        prepared.idempotency_key
+                    ))
+                })?;
+                if prepared_action_matches_intent(&existing, prepared) {
+                    tx.commit().await?;
+                    return Ok(existing);
+                }
+                return Err(StoreError::Conflict(format!(
+                    "idempotency_key '{}' in tenant '{}' is already bound to a different prepared action payload",
+                    prepared.idempotency_key, prepared.tenant_id
+                )));
+            }
+
+            tx.commit().await?;
+            Ok(prepared.clone())
+        })
     }
 
     pub async fn get_prepared_action(
@@ -2031,12 +2429,12 @@ impl PostgresStore {
         tenant_id: &str,
         prepared_action_id: &str,
     ) -> Result<Option<StoredPreparedAction>, StoreError> {
-        let mut client = self.client.lock().await;
-        let tx = client.transaction().await?;
-        bind_tenant_local(&tx, tenant_id).await?;
-        let res = get_pg_prepared_action_tx(&tx, tenant_id, prepared_action_id, false).await?;
-        tx.commit().await?;
-        Ok(res)
+        with_pg_tx!(self, |tx| {
+            bind_tenant_local(&tx, tenant_id).await?;
+            let res = get_pg_prepared_action_tx(&tx, tenant_id, prepared_action_id, false).await?;
+            tx.commit().await?;
+            Ok(res)
+        })
     }
 
     pub async fn get_prepared_action_by_idempotency(
@@ -2044,12 +2442,13 @@ impl PostgresStore {
         tenant_id: &str,
         idempotency_key: &str,
     ) -> Result<Option<StoredPreparedAction>, StoreError> {
-        let mut client = self.client.lock().await;
-        let tx = client.transaction().await?;
-        bind_tenant_local(&tx, tenant_id).await?;
-        let res = get_pg_prepared_action_by_idempotency_tx(&tx, tenant_id, idempotency_key).await?;
-        tx.commit().await?;
-        Ok(res)
+        with_pg_tx!(self, |tx| {
+            bind_tenant_local(&tx, tenant_id).await?;
+            let res =
+                get_pg_prepared_action_by_idempotency_tx(&tx, tenant_id, idempotency_key).await?;
+            tx.commit().await?;
+            Ok(res)
+        })
     }
 
     pub async fn commit_action_atomic(
@@ -2066,161 +2465,33 @@ impl PostgresStore {
                 actual: commit.tenant_id.clone(),
             });
         }
-        let mut client = self.client.lock().await;
-        let tx = client.transaction().await?;
-        bind_tenant_local(&tx, tenant_id).await?;
+        with_pg_tx!(self, |tx| {
+            bind_tenant_local(&tx, tenant_id).await?;
 
-        let prepared = get_pg_prepared_action_tx(&tx, tenant_id, prepared_action_id, true)
-            .await?
-            .ok_or_else(|| {
-                StoreError::NotFound(format!(
-                    "prepared_action '{prepared_action_id}' not found in tenant '{tenant_id}'"
-                ))
-            })?;
-
-        if prepared.status != PreparedActionStatus::Prepared {
-            if let Some(ref existing_receipt_id) = prepared.action_receipt_id {
-                let existing_commit =
-                    get_pg_action_commit_tx(&tx, tenant_id, existing_receipt_id)
-                        .await?
-                        .ok_or_else(|| {
-                            StoreError::InvalidData(format!(
-                                "prepared_action '{prepared_action_id}' references missing action_commit '{existing_receipt_id}'"
-                            ))
-                        })?;
-                tx.commit().await?;
-                return Ok(ActionCommitTxOutcome::AlreadyFinalized(existing_commit));
-            }
-            return Err(StoreError::Conflict(format!(
-                "prepared_action '{prepared_action_id}' is already finalized with status '{}' and no action_receipt_id",
-                prepared.status.as_str()
-            )));
-        }
-
-        let status_str = final_status.as_str();
-        let changed = tx
-            .execute(
-                "UPDATE prepared_actions
-                 SET status = $1, action_receipt_id = $2, finalized_at_ms = $3
-                 WHERE tenant_id = $4 AND prepared_action_id = $5 AND status = 'prepared'",
-                &[
-                    &status_str,
-                    &commit.receipt_id,
-                    &commit.committed_at_ms,
-                    &tenant_id,
-                    &prepared_action_id,
-                ],
-            )
-            .await?;
-
-        if changed == 0 {
-            let reread = get_pg_prepared_action_tx(&tx, tenant_id, prepared_action_id, false)
+            let prepared = get_pg_prepared_action_tx(&tx, tenant_id, prepared_action_id, true)
                 .await?
                 .ok_or_else(|| {
                     StoreError::NotFound(format!(
                         "prepared_action '{prepared_action_id}' not found in tenant '{tenant_id}'"
                     ))
                 })?;
-            if let Some(ref existing_receipt_id) = reread.action_receipt_id {
-                let existing_commit =
-                    get_pg_action_commit_tx(&tx, tenant_id, existing_receipt_id)
-                        .await?
-                        .ok_or_else(|| {
-                            StoreError::InvalidData(format!(
-                                "prepared_action '{prepared_action_id}' references missing action_commit '{existing_receipt_id}'"
-                            ))
-                        })?;
-                tx.commit().await?;
-                return Ok(ActionCommitTxOutcome::AlreadyFinalized(existing_commit));
-            }
-            return Err(StoreError::Conflict(format!(
-                "prepared_action '{prepared_action_id}' raced to status '{}'",
-                reread.status.as_str()
-            )));
-        }
 
-        // Validate and append audit_chain entry atomically inside the same RLS transaction.
-        let latest = tx
-            .query_opt(
-                "SELECT seq, receipt_hash FROM audit_chain
-                 WHERE tenant_id = $1
-                 ORDER BY seq DESC
-                 LIMIT 1",
-                &[&tenant_id],
-            )
-            .await?;
-        let (next_seq_i64, expected_prev) = match latest {
-            Some(row) => {
-                let seq: i64 = row.get(0);
-                let hash: String = row.get(1);
-                (seq + 1, Some(hash))
-            }
-            None => (1, None),
-        };
-        validate_audit_prev_hash(audit_envelope_json, expected_prev.as_deref())?;
-        let receipt_hash = receipt_envelope_hash(audit_envelope_json)?;
-        let envelope_str = serde_json::to_string(audit_envelope_json)?;
-        let audit_kind = audit_envelope_json
-            .get("payload")
-            .and_then(|p| p.get("kind"))
-            .and_then(Value::as_str)
-            .unwrap_or("action_receipt");
-        tx.execute(
-            "INSERT INTO audit_chain (
-                tenant_id, seq, receipt_id, kind, receipt_hash,
-                prev_receipt_hash, envelope_json, recorded_at
-             ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
-            &[
-                &tenant_id,
-                &next_seq_i64,
-                &commit.receipt_id,
-                &audit_kind,
-                &receipt_hash,
-                &expected_prev,
-                &envelope_str,
-                &commit.committed_at_ms,
-            ],
-        )
-        .await?;
-
-        insert_pg_action_commit_tx(&tx, commit).await?;
-        tx.commit().await?;
-        Ok(ActionCommitTxOutcome::CommittedNew(commit.clone()))
-    }
-
-    pub async fn reconcile_action_atomic(
-        &self,
-        tenant_id: &str,
-        prepared_action_id: &str,
-        final_status: PreparedActionStatus,
-        audit_envelope_json: &Value,
-        commit: &StoredActionCommit,
-    ) -> Result<ActionReconcileTxOutcome, StoreError> {
-        if commit.tenant_id != tenant_id {
-            return Err(StoreError::TenantMismatch {
-                expected: tenant_id.to_string(),
-                actual: commit.tenant_id.clone(),
-            });
-        }
-        let mut client = self.client.lock().await;
-        let tx = client.transaction().await?;
-        bind_tenant_local(&tx, tenant_id).await?;
-
-        let prepared = get_pg_prepared_action_tx(&tx, tenant_id, prepared_action_id, true)
-            .await?
-            .ok_or_else(|| {
-                StoreError::NotFound(format!(
-                    "prepared_action '{prepared_action_id}' not found in tenant '{tenant_id}'"
-                ))
-            })?;
-
-        if prepared.status == PreparedActionStatus::Reconciling {
-            if prepared.action_receipt_id.is_none()
-                || commit.supersedes_receipt_id != prepared.action_receipt_id
-            {
+            if prepared.status != PreparedActionStatus::Prepared {
+                if let Some(ref existing_receipt_id) = prepared.action_receipt_id {
+                    let existing_commit =
+                        get_pg_action_commit_tx(&tx, tenant_id, existing_receipt_id)
+                            .await?
+                            .ok_or_else(|| {
+                                StoreError::InvalidData(format!(
+                                    "prepared_action '{prepared_action_id}' references missing action_commit '{existing_receipt_id}'"
+                                ))
+                            })?;
+                    tx.commit().await?;
+                    return Ok(ActionCommitTxOutcome::AlreadyFinalized(existing_commit));
+                }
                 return Err(StoreError::Conflict(format!(
-                    "reconciliation commit supersedes_receipt_id ({:?}) must match prepared action '{prepared_action_id}' action_receipt_id ({:?})",
-                    commit.supersedes_receipt_id, prepared.action_receipt_id
+                    "prepared_action '{prepared_action_id}' is already finalized with status '{}' and no action_receipt_id",
+                    prepared.status.as_str()
                 )));
             }
 
@@ -2228,8 +2499,8 @@ impl PostgresStore {
             let changed = tx
                 .execute(
                     "UPDATE prepared_actions
-                     SET status = $1, reconciled_receipt_id = $2, finalized_at_ms = $3
-                     WHERE tenant_id = $4 AND prepared_action_id = $5 AND status = 'reconciling'",
+                     SET status = $1, action_receipt_id = $2, finalized_at_ms = $3
+                     WHERE tenant_id = $4 AND prepared_action_id = $5 AND status = 'prepared'",
                     &[
                         &status_str,
                         &commit.receipt_id,
@@ -2239,13 +2510,39 @@ impl PostgresStore {
                     ],
                 )
                 .await?;
+
             if changed == 0 {
+                let reread = get_pg_prepared_action_tx(&tx, tenant_id, prepared_action_id, false)
+                    .await?
+                    .ok_or_else(|| {
+                        StoreError::NotFound(format!(
+                            "prepared_action '{prepared_action_id}' not found in tenant '{tenant_id}'"
+                        ))
+                    })?;
+                if let Some(ref existing_receipt_id) = reread.action_receipt_id {
+                    let existing_commit =
+                        get_pg_action_commit_tx(&tx, tenant_id, existing_receipt_id)
+                            .await?
+                            .ok_or_else(|| {
+                                StoreError::InvalidData(format!(
+                                    "prepared_action '{prepared_action_id}' references missing action_commit '{existing_receipt_id}'"
+                                ))
+                            })?;
+                    tx.commit().await?;
+                    return Ok(ActionCommitTxOutcome::AlreadyFinalized(existing_commit));
+                }
                 return Err(StoreError::Conflict(format!(
-                    "prepared action '{prepared_action_id}' raced out of reconciling state"
+                    "prepared_action '{prepared_action_id}' raced to status '{}'",
+                    reread.status.as_str()
                 )));
             }
 
             // Validate and append audit_chain entry atomically inside the same RLS transaction.
+            tx.execute(
+                "SELECT pg_advisory_xact_lock(hashtextextended($1, 2))",
+                &[&tenant_id],
+            )
+            .await?;
             let latest = tx
                 .query_opt(
                     "SELECT seq, receipt_hash FROM audit_chain
@@ -2291,32 +2588,144 @@ impl PostgresStore {
 
             insert_pg_action_commit_tx(&tx, commit).await?;
             tx.commit().await?;
-            return Ok(ActionReconcileTxOutcome::ReconciledNew(commit.clone()));
-        }
+            Ok(ActionCommitTxOutcome::CommittedNew(commit.clone()))
+        })
+    }
 
-        if let Some(ref existing_rid) = prepared.reconciled_receipt_id {
-            let existing = get_pg_action_commit_tx(&tx, tenant_id, existing_rid)
+    pub async fn reconcile_action_atomic(
+        &self,
+        tenant_id: &str,
+        prepared_action_id: &str,
+        final_status: PreparedActionStatus,
+        audit_envelope_json: &Value,
+        commit: &StoredActionCommit,
+    ) -> Result<ActionReconcileTxOutcome, StoreError> {
+        if commit.tenant_id != tenant_id {
+            return Err(StoreError::TenantMismatch {
+                expected: tenant_id.to_string(),
+                actual: commit.tenant_id.clone(),
+            });
+        }
+        with_pg_tx!(self, |tx| {
+            bind_tenant_local(&tx, tenant_id).await?;
+
+            let prepared = get_pg_prepared_action_tx(&tx, tenant_id, prepared_action_id, true)
                 .await?
                 .ok_or_else(|| {
-                    StoreError::InvalidData(format!(
-                        "prepared_action '{prepared_action_id}' references missing reconciled action_commit '{existing_rid}'"
+                    StoreError::NotFound(format!(
+                        "prepared_action '{prepared_action_id}' not found in tenant '{tenant_id}'"
                     ))
                 })?;
-            if existing.outcome == commit.outcome
-                && existing.external_commit_ref == commit.external_commit_ref
-            {
-                tx.commit().await?;
-                return Ok(ActionReconcileTxOutcome::AlreadyReconciled(existing));
-            }
-            return Err(StoreError::Conflict(
-                "prepared action was already reconciled with a different resolution".to_string(),
-            ));
-        }
 
-        Err(StoreError::Conflict(format!(
-            "prepared action '{prepared_action_id}' in status '{}' cannot be reconciled",
-            prepared.status.as_str()
-        )))
+            if prepared.status == PreparedActionStatus::Reconciling {
+                if prepared.action_receipt_id.is_none()
+                    || commit.supersedes_receipt_id != prepared.action_receipt_id
+                {
+                    return Err(StoreError::Conflict(format!(
+                        "reconciliation commit supersedes_receipt_id ({:?}) must match prepared action '{prepared_action_id}' action_receipt_id ({:?})",
+                        commit.supersedes_receipt_id, prepared.action_receipt_id
+                    )));
+                }
+
+                let status_str = final_status.as_str();
+                let changed = tx
+                    .execute(
+                        "UPDATE prepared_actions
+                         SET status = $1, reconciled_receipt_id = $2, finalized_at_ms = $3
+                         WHERE tenant_id = $4 AND prepared_action_id = $5 AND status = 'reconciling'",
+                        &[
+                            &status_str,
+                            &commit.receipt_id,
+                            &commit.committed_at_ms,
+                            &tenant_id,
+                            &prepared_action_id,
+                        ],
+                    )
+                    .await?;
+                if changed == 0 {
+                    return Err(StoreError::Conflict(format!(
+                        "prepared action '{prepared_action_id}' raced out of reconciling state"
+                    )));
+                }
+
+                // Validate and append audit_chain entry atomically inside the same RLS transaction.
+                tx.execute(
+                    "SELECT pg_advisory_xact_lock(hashtextextended($1, 2))",
+                    &[&tenant_id],
+                )
+                .await?;
+                let latest = tx
+                    .query_opt(
+                        "SELECT seq, receipt_hash FROM audit_chain
+                         WHERE tenant_id = $1
+                         ORDER BY seq DESC
+                         LIMIT 1",
+                        &[&tenant_id],
+                    )
+                    .await?;
+                let (next_seq_i64, expected_prev) = match latest {
+                    Some(row) => {
+                        let seq: i64 = row.get(0);
+                        let hash: String = row.get(1);
+                        (seq + 1, Some(hash))
+                    }
+                    None => (1, None),
+                };
+                validate_audit_prev_hash(audit_envelope_json, expected_prev.as_deref())?;
+                let receipt_hash = receipt_envelope_hash(audit_envelope_json)?;
+                let envelope_str = serde_json::to_string(audit_envelope_json)?;
+                let audit_kind = audit_envelope_json
+                    .get("payload")
+                    .and_then(|p| p.get("kind"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("action_receipt");
+                tx.execute(
+                    "INSERT INTO audit_chain (
+                        tenant_id, seq, receipt_id, kind, receipt_hash,
+                        prev_receipt_hash, envelope_json, recorded_at
+                     ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
+                    &[
+                        &tenant_id,
+                        &next_seq_i64,
+                        &commit.receipt_id,
+                        &audit_kind,
+                        &receipt_hash,
+                        &expected_prev,
+                        &envelope_str,
+                        &commit.committed_at_ms,
+                    ],
+                )
+                .await?;
+
+                insert_pg_action_commit_tx(&tx, commit).await?;
+                tx.commit().await?;
+                return Ok(ActionReconcileTxOutcome::ReconciledNew(commit.clone()));
+            }
+
+            if let Some(ref existing_rid) = prepared.reconciled_receipt_id {
+                let existing = get_pg_action_commit_tx(&tx, tenant_id, existing_rid)
+                    .await?
+                    .ok_or_else(|| {
+                        StoreError::InvalidData(format!(
+                            "prepared_action '{prepared_action_id}' references missing reconciled action_commit '{existing_rid}'"
+                        ))
+                    })?;
+                if existing.outcome == commit.outcome
+                    && existing.external_commit_ref == commit.external_commit_ref
+                {
+                    tx.commit().await?;
+                    return Ok(ActionReconcileTxOutcome::AlreadyReconciled(existing));
+                }
+                return Err(StoreError::Conflict(
+                    "prepared action was already reconciled with a different resolution".to_string(),
+                ));
+            }
+
+            Err(StoreError::Conflict(format!(
+                "prepared action '{prepared_action_id}' in status '{}' cannot be reconciled",
+                prepared.status.as_str()
+            )))
+        })
     }
 
     pub async fn list_action_commits_for_prepared_action(
@@ -2324,35 +2733,35 @@ impl PostgresStore {
         tenant_id: &str,
         prepared_action_id: &str,
     ) -> Result<Vec<StoredActionCommit>, StoreError> {
-        let mut client = self.client.lock().await;
-        let tx = client.transaction().await?;
-        bind_tenant_local(&tx, tenant_id).await?;
-        let rows = tx
-            .query(
-                "SELECT ac.tenant_id, ac.receipt_id, ac.context_receipt_id, ac.context_receipt_hash,
-                        ac.principal_id, ac.delegated_subject_id, ac.action_kind, ac.target_entity_ids_json,
-                        ac.acl_revision_prepared, ac.acl_revision_committed, ac.source_enforcement_mode,
-                        ac.outcome, ac.external_commit_ref, ac.abort_reason, ac.envelope_json,
-                        ac.context_envelope_json, ac.committed_at_ms, ac.prepared_action_id,
-                        ac.received_at_ms, ac.executed_at_ms, ac.clock_source, ac.supersedes_receipt_id
-                 FROM action_commits ac
-                 WHERE ac.tenant_id = $1
-                   AND (
-                     ac.prepared_action_id = $2
-                     OR ac.receipt_id IN (
-                       SELECT pa.action_receipt_id FROM prepared_actions pa
-                       WHERE pa.tenant_id = $1 AND pa.prepared_action_id = $2 AND pa.action_receipt_id IS NOT NULL
-                       UNION
-                       SELECT pa.reconciled_receipt_id FROM prepared_actions pa
-                       WHERE pa.tenant_id = $1 AND pa.prepared_action_id = $2 AND pa.reconciled_receipt_id IS NOT NULL
-                     )
-                   )
-                 ORDER BY ac.committed_at_ms ASC, ac.receipt_id ASC",
-                &[&tenant_id, &prepared_action_id],
-            )
-            .await?;
-        tx.commit().await?;
-        rows.iter().map(decode_pg_action_commit).collect()
+        with_pg_tx!(self, |tx| {
+            bind_tenant_local(&tx, tenant_id).await?;
+            let rows = tx
+                .query(
+                    "SELECT ac.tenant_id, ac.receipt_id, ac.context_receipt_id, ac.context_receipt_hash,
+                            ac.principal_id, ac.delegated_subject_id, ac.action_kind, ac.target_entity_ids_json,
+                            ac.acl_revision_prepared, ac.acl_revision_committed, ac.source_enforcement_mode,
+                            ac.outcome, ac.external_commit_ref, ac.abort_reason, ac.envelope_json,
+                            ac.context_envelope_json, ac.committed_at_ms, ac.prepared_action_id,
+                            ac.received_at_ms, ac.executed_at_ms, ac.clock_source, ac.supersedes_receipt_id
+                     FROM action_commits ac
+                     WHERE ac.tenant_id = $1
+                       AND (
+                         ac.prepared_action_id = $2
+                         OR ac.receipt_id IN (
+                           SELECT pa.action_receipt_id FROM prepared_actions pa
+                           WHERE pa.tenant_id = $1 AND pa.prepared_action_id = $2 AND pa.action_receipt_id IS NOT NULL
+                           UNION
+                           SELECT pa.reconciled_receipt_id FROM prepared_actions pa
+                           WHERE pa.tenant_id = $1 AND pa.prepared_action_id = $2 AND pa.reconciled_receipt_id IS NOT NULL
+                         )
+                       )
+                     ORDER BY ac.committed_at_ms ASC, ac.receipt_id ASC",
+                    &[&tenant_id, &prepared_action_id],
+                )
+                .await?;
+            tx.commit().await?;
+            rows.iter().map(decode_pg_action_commit).collect()
+        })
     }
 
     // -----------------------------------------------------------------------
@@ -2360,31 +2769,31 @@ impl PostgresStore {
     // -----------------------------------------------------------------------
 
     pub async fn create_task(&self, task: &StoredAgentTask) -> Result<(), StoreError> {
-        let mut client = self.client.lock().await;
-        let tx = client.transaction().await?;
-        bind_tenant_local(&tx, &task.tenant_id).await?;
-        let base_acl_rev = u64_to_i64(task.base_acl_revision, "base_acl_revision")?;
-        let status = task_status_as_str(task.status);
-        tx.execute(
-            "INSERT INTO agent_tasks (
-                tenant_id, task_id, principal_id, delegated_subject_id,
-                base_snapshot_id, base_acl_revision, status, created_at, closed_at
-             ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
-            &[
-                &task.tenant_id,
-                &task.task_id,
-                &task.principal_id,
-                &task.delegated_subject_id,
-                &task.base_snapshot_id,
-                &base_acl_rev,
-                &status,
-                &task.created_at,
-                &task.closed_at,
-            ],
-        )
-        .await?;
-        tx.commit().await?;
-        Ok(())
+        with_pg_tx!(self, |tx| {
+            bind_tenant_local(&tx, &task.tenant_id).await?;
+            let base_acl_rev = u64_to_i64(task.base_acl_revision, "base_acl_revision")?;
+            let status = task_status_as_str(task.status);
+            tx.execute(
+                "INSERT INTO agent_tasks (
+                    tenant_id, task_id, principal_id, delegated_subject_id,
+                    base_snapshot_id, base_acl_revision, status, created_at, closed_at
+                 ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
+                &[
+                    &task.tenant_id,
+                    &task.task_id,
+                    &task.principal_id,
+                    &task.delegated_subject_id,
+                    &task.base_snapshot_id,
+                    &base_acl_rev,
+                    &status,
+                    &task.created_at,
+                    &task.closed_at,
+                ],
+            )
+            .await?;
+            tx.commit().await?;
+            Ok(())
+        })
     }
 
     pub async fn get_task(
@@ -2392,20 +2801,20 @@ impl PostgresStore {
         tenant_id: &str,
         task_id: &str,
     ) -> Result<Option<StoredAgentTask>, StoreError> {
-        let mut client = self.client.lock().await;
-        let tx = client.transaction().await?;
-        bind_tenant_local(&tx, tenant_id).await?;
-        let row_opt = tx
-            .query_opt(
-                "SELECT tenant_id, task_id, principal_id, delegated_subject_id,
-                        base_snapshot_id, base_acl_revision, status, created_at, closed_at
-                 FROM agent_tasks
-                 WHERE tenant_id = $1 AND task_id = $2",
-                &[&tenant_id, &task_id],
-            )
-            .await?;
-        tx.commit().await?;
-        row_opt.as_ref().map(decode_pg_agent_task).transpose()
+        with_pg_tx!(self, |tx| {
+            bind_tenant_local(&tx, tenant_id).await?;
+            let row_opt = tx
+                .query_opt(
+                    "SELECT tenant_id, task_id, principal_id, delegated_subject_id,
+                            base_snapshot_id, base_acl_revision, status, created_at, closed_at
+                     FROM agent_tasks
+                     WHERE tenant_id = $1 AND task_id = $2",
+                    &[&tenant_id, &task_id],
+                )
+                .await?;
+            tx.commit().await?;
+            row_opt.as_ref().map(decode_pg_agent_task).transpose()
+        })
     }
 
     pub async fn update_task_status(
@@ -2415,81 +2824,81 @@ impl PostgresStore {
         status: TaskStatus,
         closed_at: Option<i64>,
     ) -> Result<bool, StoreError> {
-        let mut client = self.client.lock().await;
-        let tx = client.transaction().await?;
-        bind_tenant_local(&tx, tenant_id).await?;
-        let status_str = task_status_as_str(status);
-        let changed = tx
-            .execute(
-                "UPDATE agent_tasks
-                 SET status = $1, closed_at = $2
-                 WHERE tenant_id = $3 AND task_id = $4",
-                &[&status_str, &closed_at, &tenant_id, &task_id],
-            )
-            .await?;
-        tx.commit().await?;
-        Ok(changed > 0)
+        with_pg_tx!(self, |tx| {
+            bind_tenant_local(&tx, tenant_id).await?;
+            let status_str = task_status_as_str(status);
+            let changed = tx
+                .execute(
+                    "UPDATE agent_tasks
+                     SET status = $1, closed_at = $2
+                     WHERE tenant_id = $3 AND task_id = $4",
+                    &[&status_str, &closed_at, &tenant_id, &task_id],
+                )
+                .await?;
+            tx.commit().await?;
+            Ok(changed > 0)
+        })
     }
 
     pub async fn insert_task_proposal(
         &self,
         proposal: &StoredTaskProposal,
     ) -> Result<(), StoreError> {
-        let mut client = self.client.lock().await;
-        let tx = client.transaction().await?;
-        bind_tenant_local(&tx, &proposal.tenant_id).await?;
-        let value_str = serde_json::to_string(&proposal.value_json)?;
-        let refs_json = serde_json::to_string(&proposal.referenced_fact_ids)?;
-        let plane = proposal.plane.as_str();
-        let authority = i32::from(proposal.authority_tier.rank());
-        let sensitivity = i32::from(proposal.sensitivity.rank());
-        let span_start = proposal.span_start.map(i64::from);
-        let span_end = proposal.span_end.map(i64::from);
-        let disposition = merge_disposition_as_str(proposal.disposition);
+        with_pg_tx!(self, |tx| {
+            bind_tenant_local(&tx, &proposal.tenant_id).await?;
+            let value_str = serde_json::to_string(&proposal.value_json)?;
+            let refs_json = serde_json::to_string(&proposal.referenced_fact_ids)?;
+            let plane = proposal.plane.as_str();
+            let authority = i32::from(proposal.authority_tier.rank());
+            let sensitivity = i32::from(proposal.sensitivity.rank());
+            let span_start = proposal.span_start.map(i64::from);
+            let span_end = proposal.span_end.map(i64::from);
+            let disposition = merge_disposition_as_str(proposal.disposition);
 
-        tx.execute(
-            "INSERT INTO task_proposals (
-                tenant_id, proposal_id, task_id, entity_id, predicate, value_json,
-                plane, authority_tier, sensitivity, subject_id, branch_prefix_hex,
-                episode_sha256, span_start, span_end, extractor_id, confidence,
-                touches_guarded_predicate, referenced_fact_ids_json, disposition,
-                reason_code, created_at, created_fact_id, quarantine_id, erased
-             ) VALUES (
-                $1, $2, $3, $4, $5, $6,
-                $7, $8, $9, $10, $11,
-                $12, $13, $14, $15, $16,
-                $17, $18, $19, $20, $21, $22, $23, $24
-             )",
-            &[
-                &proposal.tenant_id,
-                &proposal.proposal_id,
-                &proposal.task_id,
-                &proposal.entity_id,
-                &proposal.predicate,
-                &value_str,
-                &plane,
-                &authority,
-                &sensitivity,
-                &proposal.subject_id,
-                &proposal.branch_prefix_hex,
-                &proposal.episode_sha256,
-                &span_start,
-                &span_end,
-                &proposal.extractor_id,
-                &proposal.confidence,
-                &proposal.touches_guarded_predicate,
-                &refs_json,
-                &disposition,
-                &proposal.reason_code,
-                &proposal.created_at,
-                &proposal.created_fact_id,
-                &proposal.quarantine_id,
-                &proposal.erased,
-            ],
-        )
-        .await?;
-        tx.commit().await?;
-        Ok(())
+            tx.execute(
+                "INSERT INTO task_proposals (
+                    tenant_id, proposal_id, task_id, entity_id, predicate, value_json,
+                    plane, authority_tier, sensitivity, subject_id, branch_prefix_hex,
+                    episode_sha256, span_start, span_end, extractor_id, confidence,
+                    touches_guarded_predicate, referenced_fact_ids_json, disposition,
+                    reason_code, created_at, created_fact_id, quarantine_id, erased
+                 ) VALUES (
+                    $1, $2, $3, $4, $5, $6,
+                    $7, $8, $9, $10, $11,
+                    $12, $13, $14, $15, $16,
+                    $17, $18, $19, $20, $21, $22, $23, $24
+                 )",
+                &[
+                    &proposal.tenant_id,
+                    &proposal.proposal_id,
+                    &proposal.task_id,
+                    &proposal.entity_id,
+                    &proposal.predicate,
+                    &value_str,
+                    &plane,
+                    &authority,
+                    &sensitivity,
+                    &proposal.subject_id,
+                    &proposal.branch_prefix_hex,
+                    &proposal.episode_sha256,
+                    &span_start,
+                    &span_end,
+                    &proposal.extractor_id,
+                    &proposal.confidence,
+                    &proposal.touches_guarded_predicate,
+                    &refs_json,
+                    &disposition,
+                    &proposal.reason_code,
+                    &proposal.created_at,
+                    &proposal.created_fact_id,
+                    &proposal.quarantine_id,
+                    &proposal.erased,
+                ],
+            )
+            .await?;
+            tx.commit().await?;
+            Ok(())
+        })
     }
 
     pub async fn list_task_proposals(
@@ -2497,12 +2906,12 @@ impl PostgresStore {
         tenant_id: &str,
         task_id: &str,
     ) -> Result<Vec<StoredTaskProposal>, StoreError> {
-        let mut client = self.client.lock().await;
-        let tx = client.transaction().await?;
-        bind_tenant_local(&tx, tenant_id).await?;
-        let out = list_pg_task_proposals_tx(&tx, tenant_id, task_id).await?;
-        tx.commit().await?;
-        Ok(out)
+        with_pg_tx!(self, |tx| {
+            bind_tenant_local(&tx, tenant_id).await?;
+            let out = list_pg_task_proposals_tx(&tx, tenant_id, task_id).await?;
+            tx.commit().await?;
+            Ok(out)
+        })
     }
 
     pub async fn update_task_proposal_disposition(
@@ -2512,21 +2921,21 @@ impl PostgresStore {
         disposition: MergeDisposition,
         reason_code: Option<&str>,
     ) -> Result<bool, StoreError> {
-        let mut client = self.client.lock().await;
-        let tx = client.transaction().await?;
-        bind_tenant_local(&tx, tenant_id).await?;
-        let disp_str = merge_disposition_as_str(disposition);
-        let changed = tx
-            .execute(
-                "UPDATE task_proposals
-                 SET disposition = $1,
-                     reason_code = CASE WHEN erased THEN 'erased' ELSE $2 END
-                 WHERE tenant_id = $3 AND proposal_id = $4",
-                &[&disp_str, &reason_code, &tenant_id, &proposal_id],
-            )
-            .await?;
-        tx.commit().await?;
-        Ok(changed > 0)
+        with_pg_tx!(self, |tx| {
+            bind_tenant_local(&tx, tenant_id).await?;
+            let disp_str = merge_disposition_as_str(disposition);
+            let changed = tx
+                .execute(
+                    "UPDATE task_proposals
+                     SET disposition = $1,
+                         reason_code = CASE WHEN erased THEN 'erased' ELSE $2 END
+                     WHERE tenant_id = $3 AND proposal_id = $4",
+                    &[&disp_str, &reason_code, &tenant_id, &proposal_id],
+                )
+                .await?;
+            tx.commit().await?;
+            Ok(changed > 0)
+        })
     }
 
     pub async fn merge_task_atomic(
@@ -2537,137 +2946,297 @@ impl PostgresStore {
         closed_at: i64,
         items: &[TaskMergeItemWrite],
     ) -> Result<Vec<StoredTaskProposal>, StoreError> {
-        let mut client = self.client.lock().await;
-        let tx = client.transaction().await?;
-        bind_tenant_local(&tx, tenant_id).await?;
+        with_pg_tx!(self, |tx| {
+            bind_tenant_local(&tx, tenant_id).await?;
 
-        let row_opt = tx
-            .query_opt(
-                "SELECT status FROM agent_tasks
-                 WHERE tenant_id = $1 AND task_id = $2
-                 FOR UPDATE",
-                &[&tenant_id, &task_id],
-            )
-            .await?;
-        let Some(row) = row_opt else {
-            return Err(StoreError::NotFound(format!(
-                "agent task '{task_id}' not found in tenant '{tenant_id}'"
-            )));
-        };
-        let status_str: String = row.get(0);
-        let current_status = task_status_from_str(&status_str)?;
-        if current_status != TaskStatus::Open {
-            let existing = list_pg_task_proposals_tx(&tx, tenant_id, task_id).await?;
-            tx.commit().await?;
-            return Ok(existing);
-        }
+            let row_opt = tx
+                .query_opt(
+                    "SELECT status FROM agent_tasks
+                     WHERE tenant_id = $1 AND task_id = $2
+                     FOR UPDATE",
+                    &[&tenant_id, &task_id],
+                )
+                .await?;
+            let Some(row) = row_opt else {
+                return Err(StoreError::NotFound(format!(
+                    "agent task '{task_id}' not found in tenant '{tenant_id}'"
+                )));
+            };
+            let status_str: String = row.get(0);
+            let current_status = task_status_from_str(&status_str)?;
+            if current_status != TaskStatus::Open {
+                let existing = list_pg_task_proposals_tx(&tx, tenant_id, task_id).await?;
+                tx.commit().await?;
+                return Ok(existing);
+            }
 
-        let mut added_for_snapshot: Vec<(&str, &str)> = Vec::new();
-        let mut max_fact_ts = closed_at;
+            let mut added_for_snapshot: Vec<(&str, &str)> = Vec::new();
+            let mut max_fact_ts = closed_at;
 
-        for item in items {
-            let mut created_fact_id: Option<&str> = None;
-            let mut quarantine_id: Option<&str> = None;
+            for item in items {
+                let mut created_fact_id: Option<&str> = None;
+                let mut quarantine_id: Option<&str> = None;
 
-            if let Some(ref fact) = item.fact_to_insert {
-                if fact.tenant_id != tenant_id {
-                    return Err(StoreError::TenantMismatch {
-                        expected: tenant_id.to_string(),
-                        actual: fact.tenant_id.clone(),
-                    });
-                }
-                let inserted = insert_pg_fact_tx(&tx, fact, true).await?;
-                if inserted > 0 && !fact.erased && fact.superseded_at == INFINITY_TS {
-                    added_for_snapshot.push((fact.fact_id.as_str(), fact.fact_digest.as_str()));
-                    if fact.recorded_at > max_fact_ts {
-                        max_fact_ts = fact.recorded_at;
+                if let Some(ref fact) = item.fact_to_insert {
+                    if fact.tenant_id != tenant_id {
+                        return Err(StoreError::TenantMismatch {
+                            expected: tenant_id.to_string(),
+                            actual: fact.tenant_id.clone(),
+                        });
                     }
+                    let inserted = insert_pg_fact_tx(&tx, fact, true).await?;
+                    if inserted > 0 && !fact.erased && fact.superseded_at == INFINITY_TS {
+                        added_for_snapshot
+                            .push((fact.fact_id.as_str(), fact.fact_digest.as_str()));
+                        if fact.recorded_at > max_fact_ts {
+                            max_fact_ts = fact.recorded_at;
+                        }
+                    }
+                    created_fact_id = Some(fact.fact_id.as_str());
                 }
-                created_fact_id = Some(fact.fact_id.as_str());
+
+                if let Some(ref q) = item.quarantine_to_insert {
+                    if q.tenant_id != tenant_id {
+                        return Err(StoreError::TenantMismatch {
+                            expected: tenant_id.to_string(),
+                            actual: q.tenant_id.clone(),
+                        });
+                    }
+                    insert_pg_quarantine_tx(&tx, q, true).await?;
+                    quarantine_id = Some(q.quarantine_id.as_str());
+                }
+
+                let disp_str = merge_disposition_as_str(item.disposition);
+                tx.execute(
+                    "UPDATE task_proposals
+                     SET disposition = $1,
+                         reason_code = CASE WHEN erased THEN 'erased' ELSE $2 END,
+                         created_fact_id = CASE WHEN erased THEN NULL ELSE $3 END,
+                         quarantine_id = CASE WHEN erased THEN NULL ELSE $4 END
+                     WHERE tenant_id = $5 AND task_id = $6 AND proposal_id = $7",
+                    &[
+                        &disp_str,
+                        &item.reason_code,
+                        &created_fact_id,
+                        &quarantine_id,
+                        &tenant_id,
+                        &task_id,
+                        &item.proposal_id,
+                    ],
+                )
+                .await?;
             }
 
-            if let Some(ref q) = item.quarantine_to_insert {
-                if q.tenant_id != tenant_id {
-                    return Err(StoreError::TenantMismatch {
-                        expected: tenant_id.to_string(),
-                        actual: q.tenant_id.clone(),
-                    });
-                }
-                insert_pg_quarantine_tx(&tx, q, true).await?;
-                quarantine_id = Some(q.quarantine_id.as_str());
+            if !added_for_snapshot.is_empty() {
+                apply_pg_snapshot_delta(&tx, tenant_id, &added_for_snapshot, &[], max_fact_ts)
+                    .await?;
             }
 
-            let disp_str = merge_disposition_as_str(item.disposition);
+            let final_status_str = task_status_as_str(final_status);
             tx.execute(
-                "UPDATE task_proposals
-                 SET disposition = $1,
-                     reason_code = CASE WHEN erased THEN 'erased' ELSE $2 END,
-                     created_fact_id = CASE WHEN erased THEN NULL ELSE $3 END,
-                     quarantine_id = CASE WHEN erased THEN NULL ELSE $4 END
-                 WHERE tenant_id = $5 AND task_id = $6 AND proposal_id = $7",
-                &[
-                    &disp_str,
-                    &item.reason_code,
-                    &created_fact_id,
-                    &quarantine_id,
-                    &tenant_id,
-                    &task_id,
-                    &item.proposal_id,
-                ],
+                "UPDATE agent_tasks
+                 SET status = $1, closed_at = $2
+                 WHERE tenant_id = $3 AND task_id = $4 AND status = 'open'",
+                &[&final_status_str, &closed_at, &tenant_id, &task_id],
             )
             .await?;
-        }
 
-        if !added_for_snapshot.is_empty() {
-            apply_pg_snapshot_delta(&tx, tenant_id, &added_for_snapshot, &[], max_fact_ts).await?;
-        }
-
-        let final_status_str = task_status_as_str(final_status);
-        tx.execute(
-            "UPDATE agent_tasks
-             SET status = $1, closed_at = $2
-             WHERE tenant_id = $3 AND task_id = $4 AND status = 'open'",
-            &[&final_status_str, &closed_at, &tenant_id, &task_id],
-        )
-        .await?;
-
-        let final_proposals = list_pg_task_proposals_tx(&tx, tenant_id, task_id).await?;
-        tx.commit().await?;
-        Ok(final_proposals)
+            let final_proposals = list_pg_task_proposals_tx(&tx, tenant_id, task_id).await?;
+            tx.commit().await?;
+            Ok(final_proposals)
+        })
     }
 
     // -----------------------------------------------------------------------
-    // 16. Multi-Tenant Discovery (Index Hydration)
+    // 16. Multi-Tenant Discovery (Index Hydration) & Freshness Tokens
     // -----------------------------------------------------------------------
 
     pub async fn list_tenants(&self) -> Result<Vec<String>, StoreError> {
-        let mut client = self.client.lock().await;
-        let tx = client.transaction().await?;
-        let res = tx
-            .query(
-                "SELECT DISTINCT tenant_id FROM (
-                    SELECT tenant_id FROM facts_eavt
-                    UNION
-                    SELECT tenant_id FROM taxonomies
-                    UNION
-                    SELECT tenant_id FROM subject_keys
-                 ) AS t
-                 ORDER BY tenant_id ASC",
-                &[],
-            )
-            .await;
-        match res {
-            Ok(rows) => {
-                tx.commit().await?;
-                Ok(rows.into_iter().map(|r| r.get(0)).collect())
+        with_pg_tx!(self, |tx| {
+            let res = tx
+                .query(
+                    "SELECT DISTINCT tenant_id FROM (
+                        SELECT tenant_id FROM facts_eavt
+                        UNION
+                        SELECT tenant_id FROM taxonomies
+                        UNION
+                        SELECT tenant_id FROM subject_keys
+                     ) AS t
+                     ORDER BY tenant_id ASC",
+                    &[],
+                )
+                .await;
+            match res {
+                Ok(rows) => {
+                    tx.commit().await?;
+                    Ok(rows.into_iter().map(|r| r.get(0)).collect())
+                }
+                Err(err) if err.code().is_some_and(|c| c.code() == "42704") => {
+                    // Non-BYPASSRLS role (e.g. `memory_app`) cannot enumerate tenants across RLS boundaries.
+                    let _ = tx.rollback().await;
+                    Ok(Vec::new())
+                }
+                Err(err) => Err(StoreError::Postgres(err)),
             }
-            Err(err) if err.code().is_some_and(|c| c.code() == "42704") => {
-                // Non-BYPASSRLS role (e.g. `memory_app`) cannot enumerate tenants across RLS boundaries.
-                let _ = tx.rollback().await;
-                Ok(Vec::new())
-            }
-            Err(err) => Err(StoreError::Postgres(err)),
+        })
+    }
+
+    /// Fetch a lightweight per-tenant freshness token in a single RLS-bound query.
+    pub async fn tenant_freshness_token(
+        &self,
+        tenant_id: &str,
+    ) -> Result<TenantFreshnessToken, StoreError> {
+        with_pg_tx!(self, |tx| {
+            bind_tenant_local(&tx, tenant_id).await?;
+            let row = tx
+                .query_one(
+                    "SELECT
+                        COALESCE((SELECT snapshot_seq FROM snapshot_log WHERE tenant_id = $1 ORDER BY snapshot_seq DESC LIMIT 1), 0::BIGINT),
+                        COALESCE((SELECT incremental_root FROM snapshot_log WHERE tenant_id = $1 ORDER BY snapshot_seq DESC LIMIT 1), ''),
+                        (SELECT COUNT(DISTINCT subject_id) FROM subject_keys WHERE tenant_id = $1 AND status = 'destroyed'),
+                        COALESCE((SELECT recorded_at FROM facts_eavt WHERE tenant_id = $1 ORDER BY recorded_at DESC LIMIT 1), 0::BIGINT),
+                        COALESCE((SELECT superseded_at FROM facts_eavt WHERE tenant_id = $1 AND superseded_at < 9007199254740991 ORDER BY superseded_at DESC LIMIT 1), 0::BIGINT)",
+                    &[&tenant_id],
+                )
+                .await?;
+            tx.commit().await?;
+            let snapshot_seq_i64: i64 = row.get(0);
+            let snapshot_root: String = row.get(1);
+            let destroyed_i64: i64 = row.get(2);
+            let latest_fact_recorded_at: i64 = row.get(3);
+            let latest_fact_superseded_at: i64 = row.get(4);
+            Ok(TenantFreshnessToken {
+                snapshot_seq: i64_to_u64(snapshot_seq_i64, "snapshot_seq")?,
+                snapshot_root,
+                destroyed_subject_count: i64_to_u64(destroyed_i64, "destroyed_subject_count")?,
+                latest_fact_recorded_at,
+                latest_fact_superseded_at,
+            })
+        })
+    }
+
+    pub async fn list_fact_deltas_since(
+        &self,
+        tenant_id: &str,
+        min_recorded_at: i64,
+        min_superseded_at: i64,
+    ) -> Result<Vec<StoredFact>, StoreError> {
+        with_pg_tx!(self, |tx| {
+            bind_tenant_local(&tx, tenant_id).await?;
+            let rows = tx
+                .query(
+                    "SELECT tenant_id, fact_id, plane, entity_id, predicate, value_json, value_cipher,
+                            authority_tier, sensitivity, subject_id, branch_prefix_hex,
+                            episode_id, episode_sha256, span_start, span_end, extractor_id,
+                            confidence, valid_from, valid_to, recorded_at, superseded_at,
+                            fact_digest, erased, search_text
+                     FROM facts_eavt
+                     WHERE tenant_id = $1 AND recorded_at >= $2
+                     UNION
+                     SELECT tenant_id, fact_id, plane, entity_id, predicate, value_json, value_cipher,
+                            authority_tier, sensitivity, subject_id, branch_prefix_hex,
+                            episode_id, episode_sha256, span_start, span_end, extractor_id,
+                            confidence, valid_from, valid_to, recorded_at, superseded_at,
+                            fact_digest, erased, search_text
+                     FROM facts_eavt
+                     WHERE tenant_id = $1 AND superseded_at >= $3 AND superseded_at < 9007199254740991",
+                    &[&tenant_id, &min_recorded_at, &min_superseded_at],
+                )
+                .await?;
+            tx.commit().await?;
+            rows.iter().map(decode_pg_fact).collect()
+        })
+    }
+
+    pub async fn insert_facts_batch(&self, facts: &[StoredFact]) -> Result<(), StoreError> {
+        if facts.is_empty() {
+            return Ok(());
         }
+        let tenant_id = facts[0].tenant_id.as_str();
+        for f in facts {
+            if f.tenant_id != tenant_id {
+                return Err(StoreError::TenantMismatch {
+                    expected: tenant_id.to_string(),
+                    actual: f.tenant_id.clone(),
+                });
+            }
+            validate_window(&geometerdb_core::bitemporal::BitemporalWindow {
+                valid_from: f.valid_from,
+                valid_to: f.valid_to,
+                recorded_at: f.recorded_at,
+                superseded_at: f.superseded_at,
+            })?;
+        }
+        with_pg_tx!(self, |tx| {
+            bind_tenant_local(&tx, tenant_id).await?;
+            let stmt = tx
+                .prepare(
+                    "INSERT INTO facts_eavt (
+                        tenant_id, fact_id, plane, entity_id, predicate, value_json, value_cipher,
+                        authority_tier, sensitivity, subject_id, branch_prefix_hex,
+                        episode_id, episode_sha256, span_start, span_end, extractor_id,
+                        confidence, valid_from, valid_to, recorded_at, superseded_at,
+                        fact_digest, erased, search_text
+                     ) VALUES (
+                        $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12,
+                        $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24
+                     )",
+                )
+                .await?;
+            let mut added: Vec<(&str, &str)> = Vec::new();
+            let mut max_recorded_at: i64 = 0;
+            for fact in facts {
+                let plane = fact.plane.as_str();
+                let value_json_str = fact
+                    .value_json
+                    .as_ref()
+                    .map(serde_json::to_string)
+                    .transpose()?;
+                let auth_i32 = i32::from(fact.authority_tier.rank());
+                let sens_i32 = i32::from(fact.sensitivity.rank());
+                let span_start = opt_u64_to_i64(fact.span_start, "span_start")?;
+                let span_end = opt_u64_to_i64(fact.span_end, "span_end")?;
+                tx.execute(
+                    &stmt,
+                    &[
+                        &fact.tenant_id,
+                        &fact.fact_id,
+                        &plane,
+                        &fact.entity_id,
+                        &fact.predicate,
+                        &value_json_str,
+                        &fact.value_cipher,
+                        &auth_i32,
+                        &sens_i32,
+                        &fact.subject_id,
+                        &fact.branch_prefix_hex,
+                        &fact.episode_id,
+                        &fact.episode_sha256,
+                        &span_start,
+                        &span_end,
+                        &fact.extractor_id,
+                        &fact.confidence,
+                        &fact.valid_from,
+                        &fact.valid_to,
+                        &fact.recorded_at,
+                        &fact.superseded_at,
+                        &fact.fact_digest,
+                        &fact.erased,
+                        &fact.search_text,
+                    ],
+                )
+                .await?;
+                if !fact.erased && fact.superseded_at == INFINITY_TS {
+                    added.push((fact.fact_id.as_str(), fact.fact_digest.as_str()));
+                }
+                max_recorded_at = max_recorded_at.max(fact.recorded_at);
+            }
+            if !added.is_empty() {
+                apply_pg_snapshot_delta(&tx, tenant_id, &added, &[], max_recorded_at).await?;
+            }
+            tx.commit().await?;
+            Ok(())
+        })
     }
 }
 
@@ -2712,10 +3281,16 @@ impl std::fmt::Debug for SyncPostgresStore {
 }
 
 impl SyncPostgresStore {
-    /// Connect to a PostgreSQL instance using a lightweight internal multi-threaded Tokio runtime.
+    /// Connect to a PostgreSQL instance with default pooling and TLS configuration, backed by a
+    /// multi-threaded Tokio runtime (`worker_threads = 4`) so concurrent callers share the pool.
     pub fn connect(url: &str) -> Result<Self, StoreError> {
+        Self::connect_with_config(url, PostgresPoolConfig::default())
+    }
+
+    /// Connect to a PostgreSQL instance with explicit pooling and TLS configuration.
+    pub fn connect_with_config(url: &str, config: PostgresPoolConfig) -> Result<Self, StoreError> {
         let rt = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(2)
+            .worker_threads(4)
             .enable_all()
             .build()
             .map_err(|e| {
@@ -2724,16 +3299,10 @@ impl SyncPostgresStore {
         let runtime = Arc::new(RuntimeHolder(Some(rt)));
         let url_owned = url.to_string();
 
-        let connect_fut = async move {
-            let (client, connection) =
-                tokio_postgres::connect(&url_owned, tokio_postgres::NoTls).await?;
-            tokio::spawn(async move {
-                let _ = connection.await;
-            });
-            Ok::<Client, StoreError>(client)
-        };
+        let connect_fut =
+            async move { PostgresStore::connect_with_config(&url_owned, config).await };
 
-        let client = if tokio::runtime::Handle::try_current().is_ok() {
+        let inner = if tokio::runtime::Handle::try_current().is_ok() {
             let rt_clone = Arc::clone(&runtime);
             std::thread::scope(|s| {
                 s.spawn(move || rt_clone.rt().block_on(connect_fut))
@@ -2744,10 +3313,12 @@ impl SyncPostgresStore {
             runtime.rt().block_on(connect_fut)?
         };
 
-        Ok(Self {
-            runtime,
-            inner: PostgresStore::new(client),
-        })
+        Ok(Self { runtime, inner })
+    }
+
+    /// Return live connection pool statistics from the underlying pooled `PostgresStore`.
+    pub fn pool_stats(&self) -> PostgresPoolStats {
+        self.inner.pool_stats()
     }
 
     /// Apply the idempotent PostgreSQL schema and `FORCE ROW LEVEL SECURITY` migration.
@@ -3279,11 +3850,69 @@ impl GeometerSqlStore for SyncPostgresStore {
     fn current_schema_version(&self) -> Result<i32, StoreError> {
         self.run_blocking(self.inner.current_schema_version())
     }
+
+    fn tenant_freshness_token(&self, tenant_id: &str) -> Result<TenantFreshnessToken, StoreError> {
+        self.run_blocking(self.inner.tenant_freshness_token(tenant_id))
+    }
+
+    fn list_fact_deltas_since(
+        &self,
+        tenant_id: &str,
+        min_recorded_at: i64,
+        min_superseded_at: i64,
+    ) -> Result<Option<Vec<StoredFact>>, StoreError> {
+        self.run_blocking(
+            self.inner
+                .list_fact_deltas_since(tenant_id, min_recorded_at, min_superseded_at),
+        )
+        .map(Some)
+    }
+
+    fn insert_facts_batch_tx(&self, facts: &[StoredFact]) -> Result<(), StoreError> {
+        self.run_blocking(self.inner.insert_facts_batch(facts))
+    }
+
+    fn pool_stats(&self) -> Option<PostgresPoolStats> {
+        Some(self.pool_stats())
+    }
 }
 
 // ---------------------------------------------------------------------------
 // PostgreSQL transaction-local internal helpers
 // ---------------------------------------------------------------------------
+
+async fn emit_pg_invalidation_notify(
+    tx: &Transaction<'_>,
+    tenant_id: &str,
+    event: &str,
+    snapshot_seq: Option<i64>,
+) {
+    let payload = serde_json::json!({
+        "tenant_id": tenant_id,
+        "event": event,
+        "snapshot_seq": snapshot_seq,
+    })
+    .to_string();
+    if payload.len() > 7500 {
+        tracing::debug!(
+            tenant_id = %tenant_id,
+            event = %event,
+            "skipping pg_notify because payload exceeds PostgreSQL NOTIFY limit"
+        );
+        return;
+    }
+    if let Err(err) = tx
+        .execute("SELECT pg_notify('geometerdb_invalidation', $1)", &[&payload])
+        .await
+    {
+        tracing::debug!(
+            error = %err,
+            tenant_id = %tenant_id,
+            event = %event,
+            "best-effort pg_notify failed"
+        );
+    }
+}
 
 async fn bump_pg_acl_revision(
     tx: &Transaction<'_>,
@@ -3316,6 +3945,13 @@ async fn apply_pg_snapshot_delta(
     removed_fact_ids: &[&str],
     recorded_at: i64,
 ) -> Result<SnapshotState, StoreError> {
+    // Serialize per-tenant snapshot bucket & snapshot_log updates across pooled connections & replicas.
+    tx.execute(
+        "SELECT pg_advisory_xact_lock(hashtextextended($1, 1))",
+        &[&tenant_id],
+    )
+    .await?;
+
     let mut touched_buckets: BTreeMap<u8, (Vec<(&str, &str)>, Vec<&str>)> = BTreeMap::new();
     for &(fid, digest) in added {
         let b = bucket_index_for_fact_id(fid);
@@ -3425,6 +4061,8 @@ async fn apply_pg_snapshot_delta(
         ],
     )
     .await?;
+
+    emit_pg_invalidation_notify(tx, tenant_id, "snapshot_delta", Some(next_seq)).await;
 
     Ok(SnapshotState {
         tenant_id: tenant_id.to_string(),
@@ -3776,7 +4414,10 @@ async fn run_pg_scoped_arm(
     match subject_arm {
         Some(Some(sub)) => {
             params.push(Box::new(sub.to_string()));
-            sql.push_str(&format!(" AND subject_id = ${}", params.len()));
+            sql.push_str(&format!(
+                " AND subject_id IS NOT NULL AND subject_id = ${}",
+                params.len()
+            ));
         }
         Some(None) => {
             sql.push_str(" AND subject_id IS NULL");
@@ -3792,8 +4433,7 @@ async fn run_pg_scoped_arm(
 
     match filter.recorded_as_of {
         None => {
-            params.push(Box::new(INFINITY_TS));
-            sql.push_str(&format!(" AND superseded_at = ${}", params.len()));
+            sql.push_str(" AND superseded_at = 9007199254740991");
         }
         Some(rec_at) => {
             params.push(Box::new(rec_at));
@@ -4223,7 +4863,18 @@ mod tests {
         // 0. Ordered versioned PostgreSQL migrations must match LATEST_SCHEMA_VERSION and never grant DELETE.
         assert_eq!(POSTGRES_MIGRATIONS.len(), LATEST_SCHEMA_VERSION as usize);
         let versions: Vec<i32> = POSTGRES_MIGRATIONS.iter().map(|(v, _, _)| *v).collect();
-        assert_eq!(versions, vec![1, 2, 3]);
+        assert_eq!(versions, vec![1, 2, 3, 4]);
+        let (_, v4_name, v4_sql) = POSTGRES_MIGRATIONS[3];
+        assert_eq!(v4_name, "0004_production_freshness_and_fts");
+        assert!(
+            v4_sql.contains("idx_facts_eavt_tenant_recorded")
+                && v4_sql.contains("ADD COLUMN IF NOT EXISTS search_tsv tsvector")
+                && v4_sql.contains("trg_facts_eavt_search_tsv")
+                && v4_sql.contains("NEW.search_tsv := NULL")
+                && v4_sql.contains("USING GIN (search_tsv)")
+                && v4_sql.contains("WHERE erased = FALSE"),
+            "v4 migration must provision tenant freshness index, erasure-safe tsvector trigger, and partial GIN index"
+        );
         assert!(
             ddl.contains("CREATE TABLE IF NOT EXISTS schema_migrations")
                 && ddl.contains("GRANT SELECT ON schema_migrations TO memory_app;"),
@@ -4312,18 +4963,14 @@ mod tests {
             return;
         };
 
-        let (client, connection) = tokio_postgres::connect(&url, tokio_postgres::NoTls)
+        let store = PostgresStore::connect(&url)
             .await
             .expect("connect to GEOMETERDB_TEST_POSTGRES_URL");
-        tokio::spawn(async move {
-            let _ = connection.await;
-        });
 
-        apply_postgres_migrations(&client)
+        store
+            .apply_migrations()
             .await
             .expect("apply postgres RLS migrations");
-
-        let store = PostgresStore::new(client);
         let run_tag = uuid::Uuid::new_v4().simple().to_string();
         let tenant_a = format!("tenant_a_{run_tag}");
         let tenant_b = format!("tenant_b_{run_tag}");

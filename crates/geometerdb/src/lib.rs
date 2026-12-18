@@ -35,8 +35,13 @@ pub use geometerdb_core::task::MergeDisposition;
 pub use geometerdb_query::{
     ActionCommitResponse, ActionExplanation, ActionPrepResponse, QueryError,
 };
-pub use geometerdb_sql::{QuarantineItem, QuarantineStatus, StoredActionCommit};
-pub use geometerdb_verify::VerifyStatus;
+pub use geometerdb_sql::{
+    PostgresPoolConfig, PostgresPoolStats, PostgresSslMode, QuarantineItem, QuarantineStatus,
+    StoredActionCommit,
+};
+pub use geometerdb_verify::{
+    key_id_for_pubkey_hex, KeyStatus, TrustedKeyEntry, TrustedKeyRing, VerifyStatus,
+};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -163,8 +168,10 @@ pub struct DbStatus {
 /// helpers.
 pub mod prelude {
     pub use crate::{
-        ActionOutcome, AskResult, CheckedAction, CommittedAction, DbStatus, Fact, GeometerDb,
-        ExternalOutcome, MergeDisposition, ProposalResult, QuarantineItem, Role, Rule, RuleOp, ValidityScope, VerifyReport,
+        key_id_for_pubkey_hex, ActionOutcome, AskResult, CheckedAction, CommittedAction, DbStatus,
+        ExternalOutcome, Fact, GeometerDb, KeyStatus, MergeDisposition, PostgresPoolConfig,
+        PostgresPoolStats, PostgresSslMode, ProposalResult, QuarantineItem, Role, Rule, RuleOp,
+        TrustedKeyEntry, TrustedKeyRing, ValidityScope, VerifyReport,
     };
     pub use serde_json::{json, Value};
 }
@@ -677,5 +684,82 @@ mod tests {
         let tenant_b = reopened.tenant("tenant_b").expect("switch to tenant_b");
         assert_eq!(tenant_b.tenant_id(), "tenant_b");
         assert!(tenant_b.list_facts(10).expect("list tenant_b facts").is_empty());
+    }
+
+    #[test]
+    fn postgres_signing_key_fails_closed_when_unset_or_blank() {
+        let missing = crate::db::load_postgres_signing_key_from_opt(None)
+            .expect_err("missing key must fail closed");
+        let missing_msg = missing.to_string();
+        assert!(missing_msg.contains("GEOMETERDB_SIGNING_KEY_HEX"));
+        assert!(missing_msg.contains("geometerdb keygen"));
+        assert!(missing_msg.contains("open_postgres_ephemeral"));
+
+        let blank = crate::db::load_postgres_signing_key_from_opt(Some("   "))
+            .expect_err("blank key must fail closed");
+        assert!(blank.to_string().contains("GEOMETERDB_SIGNING_KEY_HEX"));
+
+        assert!(
+            crate::db::load_postgres_signing_key_from_opt(Some("not-valid-hex")).is_err(),
+            "malformed hex must be rejected"
+        );
+
+        let valid_seed_hex = "ab".repeat(32);
+        let parsed = crate::db::load_postgres_signing_key_from_opt(Some(valid_seed_hex.as_str()))
+            .expect("valid 64-char hex seed should parse");
+        assert_eq!(hex::encode(parsed.as_bytes()), valid_seed_hex);
+
+        if std::env::var(crate::SIGNING_KEY_ENV_VAR).is_err() {
+            let err = GeometerDb::open_postgres("postgres://127.0.0.1:1/unused")
+                .expect_err("open_postgres must fail closed before connecting when env var is unset");
+            assert!(err.to_string().contains("GEOMETERDB_SIGNING_KEY_HEX"));
+        }
+    }
+
+    #[test]
+    fn key_id_and_verify_receipt_with_keyring_active_retired_revoked() {
+        let db = GeometerDb::in_memory().expect("open in-memory db");
+        let pubkey = db.verifying_key_hex();
+        let kid = db.key_id();
+        assert!(kid.starts_with("gdbk_"));
+        assert_eq!(kid, key_id_for_pubkey_hex(&pubkey).unwrap());
+        assert!(db.pool_stats().is_none());
+
+        db.put_fact("policy_kr", "policy.limit", json!(2500))
+            .save()
+            .expect("save policy");
+        db.allow("kr_bot").save().expect("allow bot");
+
+        let asked = db.ask("policy limit").as_agent("kr_bot").run().expect("ask");
+        let receipt_json = serde_json::to_string(&asked.receipt).expect("serialize receipt");
+
+        // 1. Active key succeeds.
+        let active_ring = TrustedKeyRing::with_active(pubkey.as_str()).expect("active ring");
+        let active_report = GeometerDb::verify_receipt_with_keyring(&receipt_json, &active_ring);
+        assert_eq!(active_report.status, VerifyStatus::ProvedForModel);
+
+        // 2. Retired key succeeds (rotation support for historical receipts).
+        let mut retired_ring = TrustedKeyRing::default();
+        retired_ring
+            .add_retired(pubkey.as_str(), Some("rotated-2026-q1".to_string()))
+            .expect("add retired");
+        let retired_report = GeometerDb::verify_receipt_with_keyring(&receipt_json, &retired_ring);
+        assert_eq!(retired_report.status, VerifyStatus::ProvedForModel);
+
+        // 3. Revoked key fails with Counterexample.
+        let mut revoked_ring = TrustedKeyRing::default();
+        revoked_ring
+            .add_revoked(pubkey.as_str(), Some("compromised".to_string()))
+            .expect("add revoked");
+        let revoked_report = GeometerDb::verify_receipt_with_keyring(&receipt_json, &revoked_ring);
+        assert_eq!(revoked_report.status, VerifyStatus::Counterexample);
+        assert!(!revoked_report.status.is_verified());
+
+        // 4. Unlisted signer fails with Counterexample.
+        let other_key = crate::db::generate_random_signing_key().expect("random key");
+        let other_pk = hex::encode(other_key.verifying_key().to_bytes());
+        let other_ring = TrustedKeyRing::with_active(other_pk).expect("other ring");
+        let unlisted_report = GeometerDb::verify_receipt_with_keyring(&receipt_json, &other_ring);
+        assert_eq!(unlisted_report.status, VerifyStatus::Counterexample);
     }
 }

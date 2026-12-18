@@ -15,8 +15,9 @@ use geometerdb_core::bitemporal::INFINITY_TS;
 use geometerdb_core::receipt::ErasureReceipt;
 use geometerdb_index::{Bm25Doc, MultiTenantIndex};
 use geometerdb_sql::{
-    FactQueryFilter, GeometerSqlStore, SqliteStore, StoreError, StoredAgentTask, StoredFact,
-    StoredTaskProposal, SyncPostgresStore, LATEST_SCHEMA_VERSION,
+    FactQueryFilter, GeometerSqlStore, PostgresPoolConfig, PostgresPoolStats, SqliteStore,
+    StoreError, StoredAgentTask, StoredFact, StoredTaskProposal, SyncPostgresStore,
+    TenantFreshnessToken, LATEST_SCHEMA_VERSION,
 };
 use hkdf::Hkdf;
 use parking_lot::{Mutex, RwLock};
@@ -58,7 +59,7 @@ pub struct IndexReadiness {
 pub struct GeometerDb {
     store: Arc<dyn GeometerSqlStore>,
     index: RwLock<MultiTenantIndex>,
-    hydrated_tenants: RwLock<HashSet<String>>,
+    tenant_sync_tokens: RwLock<HashMap<String, TenantFreshnessToken>>,
     signing_key: SigningKey,
     master_seed: [u8; 32],
     tenant_master_keys: RwLock<HashMap<String, [u8; 32]>>,
@@ -93,7 +94,17 @@ impl GeometerDb {
     /// least-privilege role connects to an un-migrated schema. Tenants behind RLS are hydrated
     /// lazily on first tenant access.
     pub fn open_postgres(url: &str, signing_key: SigningKey) -> Result<Self, QueryError> {
-        let store = SyncPostgresStore::connect(url)?;
+        Self::open_postgres_with_config(url, PostgresPoolConfig::default(), signing_key)
+    }
+
+    /// Connect to a PostgreSQL RLS-backed [`GeometerDb`] with explicit pooling and TLS
+    /// configuration ([`PostgresPoolConfig`]).
+    pub fn open_postgres_with_config(
+        url: &str,
+        config: PostgresPoolConfig,
+        signing_key: SigningKey,
+    ) -> Result<Self, QueryError> {
+        let store = SyncPostgresStore::connect_with_config(url, config)?;
         let ver = store.current_schema_version()?;
         if ver < LATEST_SCHEMA_VERSION {
             if let Err(err) = store.apply_migrations() {
@@ -124,7 +135,7 @@ impl GeometerDb {
         let db = Self {
             store,
             index: RwLock::new(MultiTenantIndex::new()),
-            hydrated_tenants: RwLock::new(HashSet::new()),
+            tenant_sync_tokens: RwLock::new(HashMap::new()),
             signing_key,
             master_seed,
             tenant_master_keys: RwLock::new(HashMap::new()),
@@ -168,9 +179,14 @@ impl GeometerDb {
         Ok(self.store.current_schema_version()?)
     }
 
+    /// Return PostgreSQL connection pool statistics when backed by a pooled Postgres store.
+    pub fn pool_stats(&self) -> Option<PostgresPoolStats> {
+        self.store.pool_stats()
+    }
+
     /// Return current BM25 hydration readiness for `tenant_id`.
     pub fn index_readiness(&self, tenant_id: &str) -> IndexReadiness {
-        let hydrated = self.hydrated_tenants.read().contains(tenant_id);
+        let hydrated = self.tenant_sync_tokens.read().contains_key(tenant_id);
         let bm25_doc_count = self.index.read().bm25().doc_count(tenant_id);
         IndexReadiness {
             tenant_id: tenant_id.to_string(),
@@ -179,29 +195,123 @@ impl GeometerDb {
         }
     }
 
-    /// Ensure `tenant_id`'s in-memory BM25 index and `ErasedSubjects` mask have been hydrated
-    /// from the persistent store. Fast read-lock no-op once hydrated; critical for PostgreSQL
-    /// RLS connections where `list_tenants()` returns `[]` outside tenant-bound transactions.
+    /// Ensure `tenant_id`'s in-memory BM25 index and `ErasedSubjects` mask have been hydrated and
+    /// synchronized with the persistent store's [`TenantFreshnessToken`].
+    ///
+    /// Fast read-lock no-op when the cached freshness token matches the live store token; on first
+    /// access or cross-replica writes, supersedes, or subject erasures, clears stale tenant BM25
+    /// state and re-hydrates active facts and destroyed subjects under a write lock.
     pub fn ensure_tenant_hydrated(&self, tenant_id: &str) -> Result<(), QueryError> {
-        if self.hydrated_tenants.read().contains(tenant_id) {
+        let live_token = self.store.tenant_freshness_token(tenant_id)?;
+        if self.tenant_sync_tokens.read().get(tenant_id) == Some(&live_token) {
             return Ok(());
         }
-        let mut hydrated_guard = self.hydrated_tenants.write();
-        if hydrated_guard.contains(tenant_id) {
-            return Ok(());
+        let mut tokens_guard = self.tenant_sync_tokens.write();
+        if let Some(prev) = tokens_guard.get(tenant_id).cloned() {
+            if prev == live_token {
+                return Ok(());
+            }
+            if self.try_incremental_sync_locked(tenant_id, &prev, &live_token)? {
+                tokens_guard.insert(tenant_id.to_string(), live_token);
+                return Ok(());
+            }
         }
         self.hydrate_tenant_locked(tenant_id)?;
-        hydrated_guard.insert(tenant_id.to_string());
+        tokens_guard.insert(tenant_id.to_string(), live_token);
         Ok(())
+    }
+
+    /// Apply an O(|delta|) incremental BM25 + erasure catch-up when another replica or direct store
+    /// writer inserted, superseded, or erased facts since `prev`. Returns `Ok(false)` to fall back
+    /// to full tenant re-hydration only when deltas are unsupported or a backdated write occurred
+    /// without advancing any monotonic watermark.
+    fn try_incremental_sync_locked(
+        &self,
+        tenant_id: &str,
+        prev: &TenantFreshnessToken,
+        live: &TenantFreshnessToken,
+    ) -> Result<bool, QueryError> {
+        let erasure_grew = live.destroyed_subject_count > prev.destroyed_subject_count;
+        let recorded_grew = live.latest_fact_recorded_at > prev.latest_fact_recorded_at;
+        let superseded_grew = live.latest_fact_superseded_at > prev.latest_fact_superseded_at;
+
+        // If snapshot_seq advanced without moving any watermark (e.g. a backdated historical write
+        // or a same-millisecond write when snapshot_seq jumped), check deltas at prev watermarks
+        // only when at least one timestamp watermark moved or an erasure happened; otherwise
+        // fall back safely to full re-hydration.
+        if !erasure_grew && !recorded_grew && !superseded_grew {
+            return Ok(false);
+        }
+
+        let delta_facts_opt = if recorded_grew || superseded_grew {
+            let min_rec = if recorded_grew {
+                prev.latest_fact_recorded_at
+            } else {
+                i64::MAX
+            };
+            let min_sup = if superseded_grew {
+                prev.latest_fact_superseded_at
+            } else {
+                i64::MAX
+            };
+            match self
+                .store
+                .list_fact_deltas_since(tenant_id, min_rec, min_sup)?
+            {
+                Some(rows) => Some(rows),
+                None => return Ok(false),
+            }
+        } else {
+            None
+        };
+
+        let destroyed = if erasure_grew {
+            Some(self.store.list_destroyed_subjects(tenant_id)?)
+        } else {
+            None
+        };
+
+        let mut index_guard = self.index.write();
+        if let Some(subjects) = destroyed {
+            for s in &subjects {
+                index_guard.erased_subjects().mark_erased(tenant_id, s);
+                index_guard.bm25_mut().purge_subject(tenant_id, s);
+            }
+        }
+        if let Some(facts) = delta_facts_opt {
+            for fact in &facts {
+                if fact.erased || fact.superseded_at != INFINITY_TS {
+                    index_guard.bm25_mut().remove_doc(tenant_id, &fact.fact_id);
+                } else {
+                    index_fact_into_bm25(&mut index_guard, fact, fact.search_text.as_deref());
+                }
+            }
+        }
+        Ok(true)
+    }
+
+    /// Alias for [`Self::ensure_tenant_hydrated`]: synchronize `tenant_id`'s in-memory BM25 index
+    /// and `ErasedSubjects` mask with the persistent store's latest freshness token.
+    pub fn ensure_tenant_fresh(&self, tenant_id: &str) -> Result<(), QueryError> {
+        self.ensure_tenant_hydrated(tenant_id)
     }
 
     /// Explicitly refresh the in-memory BM25 index and `ErasedSubjects` mask for `tenant_id` from
     /// persisted active facts (including persisted `search_text`), returning the indexed doc count.
     pub fn hydrate_bm25_for_tenant(&self, tenant_id: &str) -> Result<usize, QueryError> {
-        let mut hydrated_guard = self.hydrated_tenants.write();
+        let mut tokens_guard = self.tenant_sync_tokens.write();
+        let live_token = self.store.tenant_freshness_token(tenant_id)?;
         let count = self.hydrate_tenant_locked(tenant_id)?;
-        hydrated_guard.insert(tenant_id.to_string());
+        tokens_guard.insert(tenant_id.to_string(), live_token);
         Ok(count)
+    }
+
+    fn record_tenant_freshness_token(&self, tenant_id: &str) -> Result<(), QueryError> {
+        let live_token = self.store.tenant_freshness_token(tenant_id)?;
+        self.tenant_sync_tokens
+            .write()
+            .insert(tenant_id.to_string(), live_token);
+        Ok(())
     }
 
     fn hydrate_tenant_locked(&self, tenant_id: &str) -> Result<usize, QueryError> {
@@ -225,6 +335,7 @@ impl GeometerDb {
         }
 
         let mut index_guard = self.index.write();
+        index_guard.reset_tenant_bm25(tenant_id);
         for s in &destroyed {
             index_guard.erased_subjects().mark_erased(tenant_id, s);
         }
@@ -282,8 +393,11 @@ impl GeometerDb {
             .map(ToString::to_string)
             .or_else(|| fact.search_text.clone());
         self.store.insert_fact(&stored)?;
-        let mut index_guard = self.index.write();
-        index_fact_into_bm25(&mut index_guard, &stored, stored.search_text.as_deref());
+        {
+            let mut index_guard = self.index.write();
+            index_fact_into_bm25(&mut index_guard, &stored, stored.search_text.as_deref());
+        }
+        self.record_tenant_freshness_token(&stored.tenant_id)?;
         Ok(())
     }
 
@@ -294,6 +408,26 @@ impl GeometerDb {
         extra_search_text: Option<&str>,
     ) -> Result<(), QueryError> {
         self.insert_fact(fact, extra_search_text)
+    }
+
+    /// Supersede `fact_id` in the SQL store, remove it from the in-memory BM25 index, and refresh
+    /// the local tenant freshness token so subsequent reads avoid re-hydration.
+    pub fn supersede_fact(
+        &self,
+        tenant_id: &str,
+        fact_id: &str,
+        superseded_at: i64,
+    ) -> Result<bool, QueryError> {
+        self.ensure_tenant_hydrated(tenant_id)?;
+        let changed = self.store.supersede_fact(tenant_id, fact_id, superseded_at)?;
+        if changed {
+            {
+                let mut index_guard = self.index.write();
+                index_guard.bm25_mut().remove_doc(tenant_id, fact_id);
+            }
+            self.record_tenant_freshness_token(tenant_id)?;
+        }
+        Ok(changed)
     }
 
     /// Execute Phase 1 scoped recall (zero full-tenant scans, O(1) incremental snapshot digest).
@@ -485,16 +619,20 @@ impl GeometerDb {
         let tenant_id = &principal.effective.tenant_id;
         self.ensure_tenant_hydrated(tenant_id)?;
         let salt = self.tenant_hmac_salt(tenant_id);
-        let mut index_guard = self.index.write();
-        task_engine::merge_task(
-            self.store.as_ref(),
-            &mut index_guard,
-            &salt,
-            principal,
-            task_id,
-            as_of,
-            now,
-        )
+        let report = {
+            let mut index_guard = self.index.write();
+            task_engine::merge_task(
+                self.store.as_ref(),
+                &mut index_guard,
+                &salt,
+                principal,
+                task_id,
+                as_of,
+                now,
+            )?
+        };
+        self.record_tenant_freshness_token(tenant_id)?;
+        Ok(report)
     }
 
     /// Execute two-stage cryptographic subject erasure with fail-closed 7-table residual audit
@@ -509,21 +647,25 @@ impl GeometerDb {
         let tenant_id = &principal.effective.tenant_id;
         self.ensure_tenant_hydrated(tenant_id)?;
         let salt = self.tenant_hmac_salt(tenant_id);
-        let mut index_guard = self.index.write();
-        erasure::forget_subject(
-            self.store.as_ref(),
-            &mut index_guard,
-            &self.signing_key,
-            &self.audit_lock,
-            &salt,
-            principal,
-            subject_id,
-            request_ref,
-            now,
-            "standard-vpc".to_string(),
-            None,
-            None,
-        )
+        let receipt = {
+            let mut index_guard = self.index.write();
+            erasure::forget_subject(
+                self.store.as_ref(),
+                &mut index_guard,
+                &self.signing_key,
+                &self.audit_lock,
+                &salt,
+                principal,
+                subject_id,
+                request_ref,
+                now,
+                "standard-vpc".to_string(),
+                None,
+                None,
+            )?
+        };
+        self.record_tenant_freshness_token(tenant_id)?;
+        Ok(receipt)
     }
 
     /// Compute an ACL-pre-pruned bounded k-hop visualiser neighborhood subgraph.

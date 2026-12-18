@@ -21,9 +21,10 @@ use geometerdb_core::snapshot::compute_fact_digest;
 use geometerdb_core::taxonomy::{PrefixCode, TaxonomyNodeInput, TaxonomySkeleton};
 use geometerdb_query::{ActionExplanation, QueryError, RecallHit};
 use geometerdb_sql::{
-    validate_taxonomy_promotion, FactQueryFilter, ProposedFactSpec, QuarantineItem,
-    QuarantineKind, QuarantineStatus, StoreError, StoredActionCommit, StoredEntity, StoredFact,
-    StoredTaxonomy,
+    validate_taxonomy_promotion, FactQueryFilter, PostgresPoolConfig, PostgresPoolStats,
+    ProposedFactSpec, QuarantineItem, QuarantineKind, QuarantineStatus, StoreError,
+    StoredActionCommit, StoredEntity, StoredFact, StoredTaxonomy, SyncPostgresStore,
+    LATEST_SCHEMA_VERSION,
 };
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -103,23 +104,60 @@ impl GeometerDb {
 
     /// Connect to a PostgreSQL RLS-backed GeometerDB instance.
     ///
-    /// Signing key selection:
-    /// - If `GEOMETERDB_SIGNING_KEY_HEX` is set and non-empty, decodes the 64-character hex
-    ///   32-byte Ed25519 seed (failing fast if malformed).
-    /// - Otherwise generates a fresh ephemeral random Ed25519 signing key via `getrandom`.
-    ///   **Important:** set `GEOMETERDB_SIGNING_KEY_HEX` (or call [`Self::open_postgres_with_key`])
-    ///   in production so receipt verification keys stay stable across restarts.
+    /// Fails closed unless `GEOMETERDB_SIGNING_KEY_HEX` is set to a valid 64-character hex
+    /// 32-byte Ed25519 signing seed, ensuring receipt signing keys remain stable across restarts.
+    /// Generate a seed with `geometerdb keygen`, or use [`Self::open_postgres_with_key`] /
+    /// [`Self::open_postgres_ephemeral`] for disposable test databases.
     pub fn open_postgres(url: &str) -> Result<Self, QueryError> {
-        let signing_key = match std::env::var(SIGNING_KEY_ENV_VAR) {
-            Ok(raw) if !raw.trim().is_empty() => parse_signing_key_hex(raw.trim(), SIGNING_KEY_ENV_VAR)?,
-            _ => generate_random_signing_key()?,
-        };
+        let signing_key = load_postgres_signing_key_from_env()?;
+        Self::open_postgres_with_key(url, signing_key)
+    }
+
+    /// Connect to a PostgreSQL RLS-backed GeometerDB instance using a fresh random ephemeral
+    /// Ed25519 signing key.
+    ///
+    /// Intended explicitly for disposable test, demo, or benchmark databases where receipt
+    /// signing keys do not need to remain stable across process restarts.
+    pub fn open_postgres_ephemeral(url: &str) -> Result<Self, QueryError> {
+        let signing_key = generate_random_signing_key()?;
         Self::open_postgres_with_key(url, signing_key)
     }
 
     /// Connect to a PostgreSQL RLS-backed GeometerDB instance using an explicit [`SigningKey`].
     pub fn open_postgres_with_key(url: &str, signing_key: SigningKey) -> Result<Self, QueryError> {
         let engine = Arc::new(geometerdb_query::GeometerDb::open_postgres(url, signing_key)?);
+        Self::from_engine(engine, DEFAULT_TENANT_ID)
+    }
+
+    /// Connect to a PostgreSQL RLS-backed GeometerDB instance using explicit pooling/TLS
+    /// configuration ([`PostgresPoolConfig`]) and an explicit [`SigningKey`].
+    pub fn open_postgres_with_config(
+        url: &str,
+        config: PostgresPoolConfig,
+        signing_key: SigningKey,
+    ) -> Result<Self, QueryError> {
+        let store = SyncPostgresStore::connect_with_config(url, config)?;
+        let ver = store.current_schema_version()?;
+        if ver < LATEST_SCHEMA_VERSION {
+            if let Err(err) = store.apply_migrations() {
+                let msg = err.to_string().to_ascii_lowercase();
+                let is_permission_or_ddl_error = msg.contains("permission denied")
+                    || msg.contains("must be owner")
+                    || msg.contains("insufficient privilege")
+                    || msg.contains("42501");
+                if is_permission_or_ddl_error || ver > 0 {
+                    return Err(QueryError::Sql(StoreError::MigrationRequired {
+                        current: ver,
+                        expected: LATEST_SCHEMA_VERSION,
+                    }));
+                }
+                return Err(QueryError::Sql(err));
+            }
+        }
+        let engine = Arc::new(geometerdb_query::GeometerDb::from_store(
+            Arc::new(store),
+            signing_key,
+        )?);
         Self::from_engine(engine, DEFAULT_TENANT_ID)
     }
 
@@ -164,6 +202,18 @@ impl GeometerDb {
     /// Lowercase hex encoding of this database's Ed25519 attestation verifying key.
     pub fn verifying_key_hex(&self) -> String {
         self.engine.verifying_key_hex()
+    }
+
+    /// Canonical deterministic key identifier (`gdbk_<16 hex chars>`) derived from this
+    /// database's Ed25519 attestation verifying key.
+    pub fn key_id(&self) -> String {
+        geometerdb_verify::key_id_for_pubkey_hex(&self.verifying_key_hex()).unwrap_or_default()
+    }
+
+    /// Return live PostgreSQL connection pool statistics when backed by PostgreSQL, or `None`
+    /// for SQLite backends.
+    pub fn pool_stats(&self) -> Option<PostgresPoolStats> {
+        self.engine.store().pool_stats()
     }
 
     /// Ensure `branch_id` exists in this tenant's taxonomy tree and return its lowercase hex
@@ -682,6 +732,15 @@ impl GeometerDb {
         geometerdb_verify::verify_any_json(receipt_json, expected_pubkey_hex)
     }
 
+    /// Offline-verify any `geometer-memory-attest/1` receipt JSON document against a multi-key
+    /// [`geometerdb_verify::TrustedKeyRing`] (supporting active, retired, and revoked keys).
+    pub fn verify_receipt_with_keyring(
+        receipt_json: &str,
+        keyring: &geometerdb_verify::TrustedKeyRing,
+    ) -> VerifyReport {
+        geometerdb_verify::verify_any_json_with_keyring(receipt_json, keyring)
+    }
+
     // -----------------------------------------------------------------------
     // Internal helpers used by `db.rs` and `builders.rs`
     // -----------------------------------------------------------------------
@@ -889,11 +948,35 @@ pub(crate) fn recall_hit_to_fact(hit: RecallHit, skeleton: Option<&TaxonomySkele
     }
 }
 
-fn generate_random_signing_key() -> Result<SigningKey, QueryError> {
+/// Generate a cryptographically random 32-byte Ed25519 [`SigningKey`] via `getrandom`.
+pub fn generate_random_signing_key() -> Result<SigningKey, QueryError> {
     let mut seed = [0u8; 32];
     getrandom::fill(&mut seed)
         .map_err(|e| QueryError::InvalidArgument(format!("CSPRNG failure generating key: {e}")))?;
     Ok(SigningKey::from_bytes(&seed))
+}
+
+/// Parse a required PostgreSQL Ed25519 signing seed from an optional raw hex string, failing
+/// closed if unset or blank.
+pub fn load_postgres_signing_key_from_opt(raw: Option<&str>) -> Result<SigningKey, QueryError> {
+    match raw.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(trimmed) => parse_signing_key_hex(trimmed, SIGNING_KEY_ENV_VAR),
+        None => Err(QueryError::InvalidArgument(
+            "GEOMETERDB_SIGNING_KEY_HEX is required for PostgreSQL so receipt signing keys remain stable across restarts. Generate one with `geometerdb keygen`, or use `open_postgres_with_key` / `open_postgres_ephemeral` for disposable tests.".to_string(),
+        )),
+    }
+}
+
+/// Load and validate `GEOMETERDB_SIGNING_KEY_HEX` from the process environment, failing closed
+/// if unset, blank, non-UTF-8, or malformed.
+pub fn load_postgres_signing_key_from_env() -> Result<SigningKey, QueryError> {
+    match std::env::var(SIGNING_KEY_ENV_VAR) {
+        Ok(raw) => load_postgres_signing_key_from_opt(Some(&raw)),
+        Err(std::env::VarError::NotPresent) => load_postgres_signing_key_from_opt(None),
+        Err(std::env::VarError::NotUnicode(_)) => Err(QueryError::InvalidArgument(format!(
+            "{SIGNING_KEY_ENV_VAR} must be valid UTF-8 containing 64 hex characters. Generate one with `geometerdb keygen`."
+        ))),
+    }
 }
 
 fn parse_signing_key_hex(trimmed: &str, source_label: &str) -> Result<SigningKey, QueryError> {

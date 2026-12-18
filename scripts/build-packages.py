@@ -16,6 +16,7 @@ ROOT = Path(__file__).resolve().parents[1]
 SDK = ROOT / "sdk"
 TARGETS = {
     "x86_64-unknown-linux-gnu": ("linux", "x64", "manylinux_2_35_x86_64"),
+    "aarch64-unknown-linux-gnu": ("linux", "arm64", "manylinux_2_39_aarch64"),
     "x86_64-apple-darwin": ("darwin", "x64", "macosx_11_0_x86_64"),
     "aarch64-apple-darwin": ("darwin", "arm64", "macosx_11_0_arm64"),
 }

@@ -61,6 +61,10 @@ chrono = { version = "=0.4.45", default-features = false, features = ["std", "se
 memmap2 = "=0.9.11"
 rusqlite = { version = "=0.40.2", features = ["bundled"] }
 tokio-postgres = "=0.7.18"
+rustls = { version = "=0.23.46", default-features = false, features = ["ring", "std", "tls12"] }
+tokio-rustls = { version = "=0.26.6", default-features = false, features = ["ring", "tls12"] }
+rustls-native-certs = "=0.8.4"
+rustls-pki-types = "=1.16.0"
 tokio = { version = "=1.54.1", features = ["full"] }
 clap = { version = "=4.6.7", features = ["derive", "env"] }
 tracing = "=0.1.44"

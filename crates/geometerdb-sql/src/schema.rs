@@ -2,7 +2,7 @@
 // Architectural layer: crates/geometerdb-sql (SQL schema & migrations).
 
 /// Current latest schema version applied by `migrate_sqlite` and `apply_postgres_migrations`.
-pub const LATEST_SCHEMA_VERSION: i32 = 3;
+pub const LATEST_SCHEMA_VERSION: i32 = 4;
 
 /// Canonical list of all 17 tenant-scoped tables in GeometerDB (`schema_migrations` is global metadata, not a tenant data table).
 pub const ALL_TENANT_TABLES: [&str; 17] = [
@@ -38,6 +38,10 @@ pub const POSTGRES_MIGRATION_V2_SQL: &str =
 pub const POSTGRES_MIGRATION_V3_SQL: &str =
     include_str!("../migrations/0003_action_intent_reconciliation_and_clocks.sql");
 
+/// PostgreSQL v4 idempotent upgrade migration SQL (`migrations/0004_production_freshness_and_fts.sql`).
+pub const POSTGRES_MIGRATION_V4_SQL: &str =
+    include_str!("../migrations/0004_production_freshness_and_fts.sql");
+
 /// Ordered, versioned PostgreSQL migrations applied sequentially by `apply_postgres_migrations`.
 pub const POSTGRES_MIGRATIONS: &[(i32, &str, &str)] = &[
     (1, "0001_init_postgres_rls", POSTGRES_SCHEMA_SQL),
@@ -46,6 +50,11 @@ pub const POSTGRES_MIGRATIONS: &[(i32, &str, &str)] = &[
         3,
         "0003_action_intent_reconciliation_and_clocks",
         POSTGRES_MIGRATION_V3_SQL,
+    ),
+    (
+        4,
+        "0004_production_freshness_and_fts",
+        POSTGRES_MIGRATION_V4_SQL,
     ),
 ];
 
@@ -436,6 +445,17 @@ CREATE INDEX IF NOT EXISTS idx_action_commits_supersedes
   ON action_commits (tenant_id, supersedes_receipt_id);
 "#;
 
+/// SQLite migration v4 (`0004_production_freshness_and_fts`): creates v4 freshness index on
+/// `facts_eavt (tenant_id, recorded_at DESC)`.
+pub const SQLITE_MIGRATION_V4_INDEXES_SQL: &str = r#"
+CREATE INDEX IF NOT EXISTS idx_facts_eavt_tenant_recorded
+  ON facts_eavt (tenant_id, recorded_at DESC);
+
+CREATE INDEX IF NOT EXISTS idx_facts_eavt_tenant_superseded
+  ON facts_eavt (tenant_id, superseded_at DESC)
+  WHERE superseded_at < 9007199254740991;
+"#;
+
 /// Complete fresh-install SQLite DDL for all 17 tenant-scoped tables, `schema_migrations`,
 /// and all secondary indexes at `LATEST_SCHEMA_VERSION`.
 ///
@@ -538,6 +558,13 @@ CREATE INDEX IF NOT EXISTS idx_facts_eavt_subject
 
 CREATE INDEX IF NOT EXISTS idx_facts_eavt_branch
   ON facts_eavt (tenant_id, branch_prefix_hex);
+
+CREATE INDEX IF NOT EXISTS idx_facts_eavt_tenant_recorded
+  ON facts_eavt (tenant_id, recorded_at DESC);
+
+CREATE INDEX IF NOT EXISTS idx_facts_eavt_tenant_superseded
+  ON facts_eavt (tenant_id, superseded_at DESC)
+  WHERE superseded_at < 9007199254740991;
 
 CREATE TABLE IF NOT EXISTS associative_edges (
   tenant_id TEXT NOT NULL,

@@ -267,6 +267,95 @@ impl TenantBm25 {
         hits.truncate(k);
         hits
     }
+
+    /// Direct O(|allowed| * |query_terms|) Okapi BM25 scoring when a small pre-scoped candidate
+    /// set is provided. Uses the exact same corpus `N`, `df`, and `avgdl` as `search_with_gates`
+    /// so scores are bit-for-bit identical while avoiding O(tenant_docs) posting-list scans.
+    fn search_allowed_set(
+        &self,
+        tenant_id: &str,
+        query: &str,
+        k: usize,
+        erased: Option<&ErasedSubjects>,
+        allowed: &HashSet<String>,
+    ) -> Vec<Bm25Hit> {
+        if k == 0 || self.docs.is_empty() || allowed.is_empty() {
+            return Vec::new();
+        }
+        let query_tokens = tokenize(query);
+        if query_tokens.is_empty() {
+            return Vec::new();
+        }
+
+        let n_docs = self.docs.len() as f64;
+        let avgdl = (self.total_doc_len as f64 / n_docs).max(1.0);
+
+        // Precompute IDF per query token occurrence once (preserving duplicate query term weights
+        // identical to `search_with_gates`).
+        let mut term_idfs: Vec<(&str, f64)> = Vec::with_capacity(query_tokens.len());
+        let mut total_posting_len = 0usize;
+        for term in &query_tokens {
+            if let Some(posting) = self.postings.get(term) {
+                let df = posting.len() as f64;
+                let idf = ((n_docs - df + 0.5) / (df + 0.5) + 1.0).ln();
+                term_idfs.push((term.as_str(), idf));
+                total_posting_len = total_posting_len.saturating_add(posting.len());
+            }
+        }
+        if term_idfs.is_empty() {
+            return Vec::new();
+        }
+
+        // Fall back to posting traversal only when the candidate set is larger than the postings.
+        if allowed.len().saturating_mul(term_idfs.len()) > total_posting_len {
+            return self.search_with_gates(
+                tenant_id,
+                query,
+                k,
+                erased,
+                |doc_id| allowed.contains(doc_id),
+                |_| true,
+            );
+        }
+
+        let mut hits: Vec<Bm25Hit> = Vec::new();
+        for doc_id in allowed {
+            let Some(doc) = self.docs.get(doc_id) else {
+                continue;
+            };
+            if let Some(mask) = erased {
+                if mask.is_opt_subject_erased(tenant_id, doc.meta.subject_id.as_deref()) {
+                    continue;
+                }
+            }
+            let dl = doc.meta.doc_len as f64;
+            let mut score = 0.0f64;
+            let mut matched = false;
+            for &(term, idf) in &term_idfs {
+                if let Some(&tf_u32) = doc.term_freqs.get(term) {
+                    let tf = tf_u32 as f64;
+                    let denom = tf + BM25_K1 * (1.0 - BM25_B + BM25_B * (dl / avgdl));
+                    score += idf * (tf * (BM25_K1 + 1.0)) / denom;
+                    matched = true;
+                }
+            }
+            if matched {
+                hits.push(Bm25Hit {
+                    doc_id: doc.meta.doc_id.clone(),
+                    entity_id: doc.meta.entity_id.clone(),
+                    score,
+                });
+            }
+        }
+
+        hits.sort_by(|a, b| {
+            b.score
+                .total_cmp(&a.score)
+                .then_with(|| a.doc_id.cmp(&b.doc_id))
+        });
+        hits.truncate(k);
+        hits
+    }
 }
 
 /// Multi-tenant, per-tenant-isolated pure-Rust Okapi BM25 inverted index.
@@ -313,6 +402,13 @@ impl Bm25Index {
             self.tenants.remove(tenant_id);
         }
         purged
+    }
+
+    /// Remove the entire BM25 partition for `tenant_id` (all documents, postings, and subject
+    /// mappings), leaving other tenants untouched so multi-replica re-hydration starts cleanly
+    /// with zero stale or superseded documents.
+    pub fn clear_tenant(&mut self, tenant_id: &str) {
+        self.tenants.remove(tenant_id);
     }
 
     /// Count all live indexed BM25 documents belonging to `(tenant_id, subject_id)` by scanning
@@ -403,14 +499,10 @@ impl Bm25Index {
         let Some(t) = self.tenants.get(tenant_id) else {
             return Vec::new();
         };
-        t.search_with_gates(
-            tenant_id,
-            query,
-            k,
-            Some(erased),
-            |doc_id| allowed_doc_ids.map_or(true, |set| set.contains(doc_id)),
-            |_| true,
-        )
+        match allowed_doc_ids {
+            Some(set) => t.search_allowed_set(tenant_id, query, k, Some(erased), set),
+            None => t.search_with_gates(tenant_id, query, k, Some(erased), |_| true, |_| true),
+        }
     }
 
     /// Number of indexed documents for `tenant_id`.
@@ -640,5 +732,51 @@ mod tests {
         let cand_hits = idx.search_candidates("t1", "geometer policy", 10, &erased, Some(&allowed));
         assert_eq!(cand_hits.len(), 1);
         assert_eq!(cand_hits[0].doc_id, "doc_s3");
+    }
+
+    #[test]
+    fn bm25_clear_tenant_removes_only_target_tenant() {
+        let mut idx = Bm25Index::new();
+        let erased = ErasedSubjects::new();
+
+        idx.upsert_doc(mk_doc(
+            "a1",
+            "tenant_a",
+            Some("subj_a"),
+            b"/a",
+            "replica resync stale document",
+        ));
+        idx.upsert_doc(mk_doc(
+            "a2",
+            "tenant_a",
+            None,
+            b"/a",
+            "replica resync second document",
+        ));
+        idx.upsert_doc(mk_doc(
+            "b1",
+            "tenant_b",
+            Some("subj_b"),
+            b"/b",
+            "replica resync untouched tenant",
+        ));
+
+        assert_eq!(idx.doc_count("tenant_a"), 2);
+        assert_eq!(idx.doc_count("tenant_b"), 1);
+
+        idx.clear_tenant("tenant_a");
+
+        assert_eq!(idx.doc_count("tenant_a"), 0);
+        assert_eq!(idx.term_count("tenant_a"), 0);
+        assert!(!idx.contains_doc("tenant_a", "a1"));
+        assert!(!idx.contains_term("tenant_a", "stale"));
+        assert!(idx.search("tenant_a", "replica", 10, &erased).is_empty());
+
+        // Tenant B remains completely intact
+        assert_eq!(idx.doc_count("tenant_b"), 1);
+        assert!(idx.contains_doc("tenant_b", "b1"));
+        let b_hits = idx.search("tenant_b", "replica", 10, &erased);
+        assert_eq!(b_hits.len(), 1);
+        assert_eq!(b_hits[0].doc_id, "b1");
     }
 }

@@ -8,6 +8,7 @@ TARGETS = {
     "arm": "aarch64-apple-darwin",
     "intel": "x86_64-apple-darwin",
     "linux": "x86_64-unknown-linux-gnu",
+    "linux_arm": "aarch64-unknown-linux-gnu",
 }
 
 
@@ -51,9 +52,15 @@ def assemble(directory: Path, tag: str, repository: str) -> None:
   end
 
   on_linux do
-    depends_on arch: :x86_64
-    url "{url}/{archives['linux'].name}"
-    sha256 "{sha256(archives['linux'])}"
+    on_arm do
+      url "{url}/{archives['linux_arm'].name}"
+      sha256 "{sha256(archives['linux_arm'])}"
+    end
+
+    on_intel do
+      url "{url}/{archives['linux'].name}"
+      sha256 "{sha256(archives['linux'])}"
+    end
   end
 
   def install

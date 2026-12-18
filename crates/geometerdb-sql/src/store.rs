@@ -23,15 +23,15 @@ use crate::models::{
     merge_disposition_from_str, opt_i64_to_u64, opt_u64_to_i64, plane_from_str,
     prepared_action_matches_intent, sensitivity_from_i64, task_status_as_str, task_status_from_str,
     u64_to_i64, validate_audit_prev_hash, ActionCommitTxOutcome, ActionReconcileTxOutcome,
-    AuditChainEntry, FactQueryFilter, PreparedActionStatus, QuarantineItem, QuarantineKind,
-    QuarantineStatus, ScopedFactQuery, SnapshotState, StoreError, StoredAclGrant,
+    AuditChainEntry, FactQueryFilter, PostgresPoolStats, PreparedActionStatus, QuarantineItem,
+    QuarantineKind, QuarantineStatus, ScopedFactQuery, SnapshotState, StoreError, StoredAclGrant,
     StoredActionCommit, StoredAgentTask, StoredEdge, StoredEntity, StoredEpisode, StoredExperience,
     StoredFact, StoredPreparedAction, StoredTaskProposal, StoredTaxonomy, SubjectKeyRecord,
-    SubjectKeyStatus, SubjectResidualCounts, TaskMergeItemWrite,
+    SubjectKeyStatus, SubjectResidualCounts, TaskMergeItemWrite, TenantFreshnessToken,
 };
 use crate::schema::{
     SQLITE_MIGRATION_V1_SQL, SQLITE_MIGRATION_V2_TABLES_AND_INDEXES_SQL,
-    SQLITE_MIGRATION_V3_INDEXES_SQL,
+    SQLITE_MIGRATION_V3_INDEXES_SQL, SQLITE_MIGRATION_V4_INDEXES_SQL,
 };
 
 /// Synchronous persistence interface for GeometerDB's 17 tenant-scoped SQL tables.
@@ -299,9 +299,57 @@ pub trait GeometerSqlStore: Send + Sync {
         items: &[TaskMergeItemWrite],
     ) -> Result<Vec<StoredTaskProposal>, StoreError>;
 
-    // 16. Multi-Tenant Discovery (Index Hydration) & Schema Versioning
+    // 16. Multi-Tenant Discovery (Index Hydration), Freshness & Schema Versioning
     fn list_tenants(&self) -> Result<Vec<String>, StoreError>;
     fn current_schema_version(&self) -> Result<i32, StoreError>;
+
+    /// Return a lightweight per-tenant freshness token for cross-node index invalidation checks.
+    fn tenant_freshness_token(&self, tenant_id: &str) -> Result<TenantFreshnessToken, StoreError> {
+        let snap = self.get_current_snapshot(tenant_id)?;
+        let destroyed = self.list_destroyed_subjects(tenant_id)?;
+        let (snapshot_seq, snapshot_root, latest_fact_recorded_at) = match snap {
+            Some(s) => (
+                u64::try_from(s.snapshot_seq).unwrap_or(0),
+                s.incremental_root,
+                s.updated_at,
+            ),
+            None => (0, String::new(), 0),
+        };
+        Ok(TenantFreshnessToken {
+            snapshot_seq,
+            snapshot_root,
+            destroyed_subject_count: destroyed.len() as u64,
+            latest_fact_recorded_at,
+            latest_fact_superseded_at: 0,
+        })
+    }
+
+    /// Return facts inserted (`recorded_at >= min_recorded_at`) or superseded
+    /// (`superseded_at >= min_superseded_at AND superseded_at < INFINITY_TS`) for incremental
+    /// multi-replica BM25 synchronization. Returns `Ok(None)` if the backend does not support
+    /// incremental deltas (prompting a full tenant re-hydration).
+    fn list_fact_deltas_since(
+        &self,
+        _tenant_id: &str,
+        _min_recorded_at: i64,
+        _min_superseded_at: i64,
+    ) -> Result<Option<Vec<StoredFact>>, StoreError> {
+        Ok(None)
+    }
+
+    /// Insert a batch of facts in a single transaction (overridden with single-tx batching on
+    /// SQLite and PostgreSQL; default loops `insert_fact`).
+    fn insert_facts_batch_tx(&self, facts: &[StoredFact]) -> Result<(), StoreError> {
+        for f in facts {
+            self.insert_fact(f)?;
+        }
+        Ok(())
+    }
+
+    /// Return PostgreSQL connection pool statistics when backed by a pooled Postgres store.
+    fn pool_stats(&self) -> Option<PostgresPoolStats> {
+        None
+    }
 }
 
 fn current_unix_ms() -> i64 {
@@ -335,7 +383,7 @@ fn ensure_sqlite_column(
     Ok(())
 }
 
-/// Apply all pending ordered, versioned SQLite schema migrations (`1 -> 2 -> 3`) atomically,
+/// Apply all pending ordered, versioned SQLite schema migrations (`1 -> 2 -> 3 -> 4`) atomically,
 /// upgrading databases from previous releases (including v0.1.0-alpha 16-table SQLite files)
 /// without disturbing existing rows.
 pub fn migrate_sqlite(conn: &mut Connection) -> Result<(), StoreError> {
@@ -405,6 +453,16 @@ pub fn migrate_sqlite(conn: &mut Connection) -> Result<(), StoreError> {
                 "0003_action_intent_reconciliation_and_clocks",
                 current_unix_ms()
             ],
+        )?;
+        tx.commit()?;
+    }
+
+    if !applied_versions.contains(&4) {
+        let tx = conn.transaction()?;
+        tx.execute_batch(SQLITE_MIGRATION_V4_INDEXES_SQL)?;
+        tx.execute(
+            "INSERT INTO schema_migrations (version, name, applied_at_ms) VALUES (?1, ?2, ?3)",
+            params![4i32, "0004_production_freshness_and_fts", current_unix_ms()],
         )?;
         tx.commit()?;
     }
@@ -2730,6 +2788,72 @@ impl GeometerSqlStore for SqliteStore {
     fn current_schema_version(&self) -> Result<i32, StoreError> {
         let conn = self.conn.lock();
         sqlite_current_schema_version(&conn)
+    }
+
+    fn tenant_freshness_token(&self, tenant_id: &str) -> Result<TenantFreshnessToken, StoreError> {
+        let conn = self.conn.lock();
+        let (
+            snapshot_seq_i64,
+            snapshot_root,
+            destroyed_i64,
+            latest_fact_recorded_at,
+            latest_fact_superseded_at,
+        ): (i64, String, i64, i64, i64) = conn.query_row(
+            "SELECT
+                COALESCE((SELECT snapshot_seq FROM snapshot_log WHERE tenant_id = ?1 ORDER BY snapshot_seq DESC LIMIT 1), 0),
+                COALESCE((SELECT incremental_root FROM snapshot_log WHERE tenant_id = ?1 ORDER BY snapshot_seq DESC LIMIT 1), ''),
+                (SELECT COUNT(DISTINCT subject_id) FROM subject_keys WHERE tenant_id = ?1 AND status = 'destroyed'),
+                COALESCE((SELECT recorded_at FROM facts_eavt WHERE tenant_id = ?1 ORDER BY recorded_at DESC LIMIT 1), 0),
+                COALESCE((SELECT superseded_at FROM facts_eavt WHERE tenant_id = ?1 AND superseded_at < 9007199254740991 ORDER BY superseded_at DESC LIMIT 1), 0)",
+            params![tenant_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+        )?;
+        Ok(TenantFreshnessToken {
+            snapshot_seq: i64_to_u64(snapshot_seq_i64, "snapshot_seq")?,
+            snapshot_root,
+            destroyed_subject_count: i64_to_u64(destroyed_i64, "destroyed_subject_count")?,
+            latest_fact_recorded_at,
+            latest_fact_superseded_at,
+        })
+    }
+
+    fn list_fact_deltas_since(
+        &self,
+        tenant_id: &str,
+        min_recorded_at: i64,
+        min_superseded_at: i64,
+    ) -> Result<Option<Vec<StoredFact>>, StoreError> {
+        let conn = self.conn.lock();
+        let mut stmt = conn.prepare(
+            "SELECT tenant_id, fact_id, plane, entity_id, predicate, value_json, value_cipher,
+                    authority_tier, sensitivity, subject_id, branch_prefix_hex,
+                    episode_id, episode_sha256, span_start, span_end, extractor_id,
+                    confidence, valid_from, valid_to, recorded_at, superseded_at,
+                    fact_digest, erased, search_text
+             FROM facts_eavt
+             WHERE tenant_id = ?1 AND recorded_at >= ?2
+             UNION
+             SELECT tenant_id, fact_id, plane, entity_id, predicate, value_json, value_cipher,
+                    authority_tier, sensitivity, subject_id, branch_prefix_hex,
+                    episode_id, episode_sha256, span_start, span_end, extractor_id,
+                    confidence, valid_from, valid_to, recorded_at, superseded_at,
+                    fact_digest, erased, search_text
+             FROM facts_eavt
+             WHERE tenant_id = ?1 AND superseded_at >= ?3 AND superseded_at < 9007199254740991",
+        )?;
+        let rows = stmt.query_map(
+            params![tenant_id, min_recorded_at, min_superseded_at],
+            decode_fact_row,
+        )?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r??);
+        }
+        Ok(Some(out))
+    }
+
+    fn insert_facts_batch_tx(&self, facts: &[StoredFact]) -> Result<(), StoreError> {
+        self.insert_facts_batch(facts)
     }
 }
 

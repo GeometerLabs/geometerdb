@@ -32,7 +32,10 @@ use geometerdb_query::{
     QueryError, RecallRequest,
 };
 use geometerdb_sql::QuarantineStatus;
-use geometerdb_verify::{verify_action_receipt_with_context_json, verify_any_json};
+use geometerdb_verify::{
+    verify_action_receipt_with_context_and_keyring, verify_action_receipt_with_context_json,
+    verify_any_json, verify_any_json_with_keyring,
+};
 use serde_json::Value;
 
 use crate::bench_scoped::{
@@ -257,9 +260,18 @@ enum Commands {
         /// Optional paired ContextReceipt JSON path (cross-checked when verifying an ActionReceipt).
         #[arg(long)]
         context: Option<PathBuf>,
-        /// Optional expected Ed25519 signer public key (64-char lowercase hex).
+        /// Expected Ed25519 signer public key (64-char lowercase hex; repeatable for multi-key verification).
         #[arg(long)]
-        pubkey: Option<String>,
+        pubkey: Vec<String>,
+        /// Optional path to a TrustedKeyRing JSON file (supports active, retired, and revoked keys).
+        #[arg(long)]
+        keyring: Option<PathBuf>,
+    },
+    /// Generate a cryptographically random Ed25519 signing key for PostgreSQL or key rotation.
+    Keygen {
+        /// Emit machine-readable JSON output.
+        #[arg(long, default_value_t = false)]
+        json: bool,
     },
     /// Run reproducible GeometerDB benchmarks.
     Bench {
@@ -750,7 +762,9 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
             receipt,
             context,
             pubkey,
-        } => cmd_verify(&receipt, context.as_deref(), pubkey.as_deref()),
+            keyring,
+        } => cmd_verify(&receipt, context.as_deref(), &pubkey, keyring.as_deref()),
+        Commands::Keygen { json } => cmd_keygen(json),
         Commands::Bench { sub } => match sub {
             BenchCommands::ScopedRead {
                 scales,
@@ -868,17 +882,10 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
     }
 }
 
-// Use the same persistent signer for PostgreSQL across daily and advanced commands.
-fn cli_postgres_key(path: &Path) -> Result<(ed25519_dalek::SigningKey, PathBuf, bool), String> {
-    let name = geometerdb::SIGNING_KEY_ENV_VAR;
-    if let Some(value) = std::env::var_os(name) {
-        let raw = value.to_str().ok_or("Expected a hex signing key")?.trim();
-        let mut seed = [0u8; 32];
-        hex::decode_to_slice(raw, &mut seed).map_err(|_| format!("{name} must contain 64 hex characters"))?;
-        Ok((ed25519_dalek::SigningKey::from_bytes(&seed), PathBuf::from(name), false))
-    } else {
-        load_or_create_signing_key(path)
-    }
+// Require an explicit persistent signer via GEOMETERDB_SIGNING_KEY_HEX for PostgreSQL (fail closed).
+fn cli_postgres_key() -> Result<(ed25519_dalek::SigningKey, PathBuf, bool), String> {
+    let key = geometerdb::db::load_postgres_signing_key_from_env().map_err(format_query_error)?;
+    Ok((key, PathBuf::from(geometerdb::SIGNING_KEY_ENV_VAR), false))
 }
 
 fn open_db(
@@ -886,7 +893,7 @@ fn open_db(
     postgres_url: Option<&str>,
 ) -> Result<(GeometerDb, PathBuf, bool), String> {
     let (signing_key, key_path, key_created) = if postgres_url.is_some() {
-        cli_postgres_key(db_path)?
+        cli_postgres_key()?
     } else {
         load_or_create_signing_key(db_path)?
     };
@@ -961,7 +968,11 @@ fn cmd_init(
             "reused existing"
         }
     );
-    println!("  PublicKey:  {}", db.verifying_key_hex());
+    let pubkey_hex = db.verifying_key_hex();
+    println!("  PublicKey:  {pubkey_hex}");
+    if let Ok(kid) = geometerdb::key_id_for_pubkey_hex(&pubkey_hex) {
+        println!("  KeyID:      {kid}");
+    }
 
     let db_arg = db_path.display();
     if let Some(demo_name) = demo {
@@ -1055,7 +1066,11 @@ fn cmd_status(
     println!("  Schema Version:     v{schema_version}");
     println!("  Tenant:             {tenant}");
     println!("  Privacy Mode:       standard-vpc");
-    println!("  Signer Public Key:  {}", db.verifying_key_hex());
+    let pubkey_hex = db.verifying_key_hex();
+    println!("  Signer Public Key:  {pubkey_hex}");
+    if let Ok(kid) = geometerdb::key_id_for_pubkey_hex(&pubkey_hex) {
+        println!("  Signer Key ID:      {kid}");
+    }
     match snap {
         Some(s) => {
             println!("  Snapshot Seq:       {}", s.snapshot_seq);
@@ -1908,10 +1923,43 @@ fn cmd_task_merge(
     Ok(ExitCode::SUCCESS)
 }
 
+fn resolve_verify_keyring(
+    pubkeys: &[String],
+    keyring_path: Option<&Path>,
+) -> Result<Option<geometerdb::TrustedKeyRing>, String> {
+    let cleaned_pubkeys: Vec<String> = pubkeys
+        .iter()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .collect();
+
+    if let Some(kr_path) = keyring_path {
+        let raw_kr = std::fs::read_to_string(kr_path).map_err(|e| {
+            format!(
+                "Could not read keyring file '{}': {e}",
+                kr_path.display()
+            )
+        })?;
+        let mut kr = geometerdb::TrustedKeyRing::from_json(&raw_kr)
+            .map_err(|e| format!("Invalid keyring file '{}': {e}", kr_path.display()))?;
+        for pk in &cleaned_pubkeys {
+            kr.add_active(pk.clone(), None)
+                .map_err(|e| format!("Failed merging --pubkey '{pk}' into keyring: {e}"))?;
+        }
+        Ok(Some(kr))
+    } else if cleaned_pubkeys.len() > 1 {
+        let kr = geometerdb::TrustedKeyRing::from_pubkeys(&cleaned_pubkeys)
+            .map_err(|e| format!("Invalid --pubkey list: {e}"))?;
+        Ok(Some(kr))
+    } else {
+        Ok(None)
+    }
+}
+
 fn cmd_verify(
     receipt_path: &Path,
     context_path: Option<&Path>,
-    pubkey: Option<&str>,
+    pubkeys: &[String],
+    keyring_path: Option<&Path>,
 ) -> Result<ExitCode, String> {
     let receipt_json = std::fs::read_to_string(receipt_path).map_err(|e| {
         format!(
@@ -1920,16 +1968,31 @@ fn cmd_verify(
         )
     })?;
 
-    let report = if let Some(ctx_p) = context_path {
-        let ctx_json = std::fs::read_to_string(ctx_p).map_err(|e| {
+    let ctx_json = match context_path {
+        Some(ctx_p) => Some(std::fs::read_to_string(ctx_p).map_err(|e| {
             format!(
                 "Could not read paired context receipt file '{}': {e}",
                 ctx_p.display()
             )
-        })?;
-        verify_action_receipt_with_context_json(&receipt_json, Some(&ctx_json), pubkey)
+        })?),
+        None => None,
+    };
+
+    let resolved_keyring = resolve_verify_keyring(pubkeys, keyring_path)?;
+
+    let report = if let Some(ref kr) = resolved_keyring {
+        if let Some(ref ctx) = ctx_json {
+            verify_action_receipt_with_context_and_keyring(&receipt_json, Some(ctx.as_str()), kr)
+        } else {
+            verify_any_json_with_keyring(&receipt_json, kr)
+        }
     } else {
-        verify_any_json(&receipt_json, pubkey)
+        let single_pk = pubkeys.first().map(|s| s.trim());
+        if let Some(ref ctx) = ctx_json {
+            verify_action_receipt_with_context_json(&receipt_json, Some(ctx.as_str()), single_pk)
+        } else {
+            verify_any_json(&receipt_json, single_pk)
+        }
     };
 
     println!("OFFLINE RECEIPT VERIFICATION (geometerdb-verify)");
@@ -1972,6 +2035,48 @@ fn cmd_verify(
     } else {
         Ok(ExitCode::FAILURE)
     }
+}
+
+fn cmd_keygen(as_json: bool) -> Result<ExitCode, String> {
+    let signing_key = geometerdb::db::generate_random_signing_key().map_err(format_query_error)?;
+    let seed_hex = hex::encode(signing_key.as_bytes());
+    let pubkey_hex = hex::encode(signing_key.verifying_key().to_bytes());
+    let kid = geometerdb::key_id_for_pubkey_hex(&pubkey_hex)?;
+    let keyring_example = geometerdb::TrustedKeyRing {
+        keys: vec![geometerdb::TrustedKeyEntry {
+            kid: Some(kid.clone()),
+            pubkey_hex: pubkey_hex.clone(),
+            status: geometerdb::KeyStatus::Active,
+            label: Some("primary".to_string()),
+            not_before_ms: None,
+            not_after_ms: None,
+        }],
+    };
+
+    if as_json {
+        let out = serde_json::to_string_pretty(&serde_json::json!({
+            "signing_key_hex": seed_hex,
+            "verifying_key_hex": pubkey_hex,
+            "key_id": kid,
+            "keyring_example": keyring_example,
+        }))
+        .map_err(|e| format!("Failed to serialize keygen JSON: {e}"))?;
+        println!("{out}");
+    } else {
+        let keyring_json = serde_json::to_string_pretty(&keyring_example)
+            .map_err(|e| format!("Failed to serialize keyring example JSON: {e}"))?;
+        println!("Generated GeometerDB Ed25519 Signing Key");
+        println!("  Key ID:      {kid}");
+        println!("  Public Key:  {pubkey_hex}");
+        println!(
+            "\nExport for PostgreSQL deployments (store securely in a secrets manager; never commit):"
+        );
+        println!("  export {}=\"{seed_hex}\"", geometerdb::SIGNING_KEY_ENV_VAR);
+        println!("\nSingle-key TrustedKeyRing JSON (for `geometerdb verify --keyring` or POST /v1/verify):");
+        println!("{keyring_json}");
+    }
+
+    Ok(ExitCode::SUCCESS)
 }
 
 fn cmd_bench_scoped_read(
@@ -2026,7 +2131,7 @@ fn open_facade_db(
 ) -> Result<(geometerdb::GeometerDb, String), String> {
     let (base, backend) = match postgres_url {
         Some(url) => (
-            geometerdb::GeometerDb::open_postgres_with_key(url, cli_postgres_key(db_path)?.0).map_err(format_query_error)?,
+            geometerdb::GeometerDb::open_postgres(url).map_err(format_query_error)?,
             "postgres".to_string(),
         ),
         None => (
@@ -2372,5 +2477,83 @@ fn format_query_error(err: QueryError) -> String {
         QueryError::Io(e) => format!("File I/O error: {e}"),
         QueryError::Serialization(e) => format!("JSON formatting/parsing error: {e}"),
         other => format!("Operation failed: {other}"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cli_parses_keygen_and_multi_pubkey_or_keyring_verify() {
+        let keygen_cli = Cli::try_parse_from(["geometerdb", "keygen", "--json"])
+            .expect("parse keygen --json");
+        assert!(matches!(keygen_cli.command, Commands::Keygen { json: true }));
+
+        let pk1 = "11".repeat(32);
+        let pk2 = "22".repeat(32);
+        let verify_cli = Cli::try_parse_from([
+            "geometerdb",
+            "verify",
+            "receipt.json",
+            "--pubkey",
+            &pk1,
+            "--pubkey",
+            &pk2,
+            "--keyring",
+            "keyring.json",
+        ])
+        .expect("parse verify with repeatable pubkey and keyring");
+        match verify_cli.command {
+            Commands::Verify {
+                receipt,
+                context,
+                pubkey,
+                keyring,
+            } => {
+                assert_eq!(receipt, PathBuf::from("receipt.json"));
+                assert!(context.is_none());
+                assert_eq!(pubkey, vec![pk1, pk2]);
+                assert_eq!(keyring, Some(PathBuf::from("keyring.json")));
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn resolve_verify_keyring_merges_pubkeys_and_rejects_status_conflicts() {
+        let pk1 = "11".repeat(32);
+        let pk2 = "22".repeat(32);
+
+        // Single pubkey without keyring stays on single-key path (None).
+        assert!(resolve_verify_keyring(&[pk1.clone()], None)
+            .unwrap()
+            .is_none());
+
+        // Multiple pubkeys build an Active TrustedKeyRing.
+        let multi = resolve_verify_keyring(&[pk1.clone(), pk2.clone()], None)
+            .expect("multi-pubkey keyring")
+            .expect("some keyring");
+        assert_eq!(multi.keys.len(), 2);
+
+        // Merging a --pubkey that is revoked in the keyring file MUST error.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let kr_path = dir.path().join("keyring.json");
+        let raw_kr = serde_json::json!({
+            "keys": [
+                { "pubkey_hex": pk1, "status": "revoked" }
+            ]
+        });
+        std::fs::write(&kr_path, raw_kr.to_string()).expect("write keyring");
+
+        let err = resolve_verify_keyring(&[pk1.clone()], Some(&kr_path))
+            .expect_err("merging revoked key as active must fail");
+        assert!(err.contains("conflicting status"));
+
+        // Merging a distinct --pubkey into the keyring succeeds.
+        let merged = resolve_verify_keyring(&[pk2.clone()], Some(&kr_path))
+            .expect("merging distinct active key succeeds")
+            .expect("some keyring");
+        assert_eq!(merged.keys.len(), 2);
     }
 }

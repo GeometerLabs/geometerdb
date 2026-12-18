@@ -597,9 +597,7 @@ fn run_single_scale(
         acl_revocations_verified += 1;
 
         // Clean up by superseding the cycle fact so steady-state assertions stay crisp
-        let _ = db
-            .store()
-            .supersede_fact(BENCH_TENANT_ID, &dyn_fact_id, write_ts + 50);
+        let _ = db.supersede_fact(BENCH_TENANT_ID, &dyn_fact_id, write_ts + 50);
     }
 
     let legacy_stats = compute_stats(&mut legacy_samples);
@@ -1204,6 +1202,7 @@ fn run_single_postgres_scale(
         us_prefix.to_hex(),
         apac_prefix.to_hex(),
     ];
+    let mut batch: Vec<StoredFact> = Vec::with_capacity(1000);
     for i in 0..unrelated_facts {
         let cust_idx = i / 4;
         let cust_id = format!("customer_unrelated_{cust_idx:06}");
@@ -1233,9 +1232,19 @@ fn run_single_postgres_scale(
             DEMO_SEED_TS_MS,
             DEMO_SEED_TS_MS,
         );
+        batch.push(fact);
+        if batch.len() >= 1000 {
+            db.store()
+                .insert_facts_batch_tx(&batch)
+                .map_err(|e| format!("Failed to batch-insert unrelated PostgreSQL facts: {e}"))?;
+            batch.clear();
+        }
+    }
+    if !batch.is_empty() {
         db.store()
-            .insert_fact(&fact)
-            .map_err(|e| format!("Failed to insert unrelated PostgreSQL fact: {e}"))?;
+            .insert_facts_batch_tx(&batch)
+            .map_err(|e| format!("Failed to batch-insert unrelated PostgreSQL facts: {e}"))?;
+        batch.clear();
     }
 
     let seed_duration_ms = seed_start.elapsed().as_secs_f64() * 1000.0;
@@ -1407,9 +1416,7 @@ fn run_single_postgres_scale(
         }
         acl_revocations_verified += 1;
 
-        let _ = db
-            .store()
-            .supersede_fact(&bench_tenant, &dyn_fact_id, write_ts + 50);
+        let _ = db.supersede_fact(&bench_tenant, &dyn_fact_id, write_ts + 50);
     }
 
     let legacy_stats = compute_stats(&mut legacy_samples);
